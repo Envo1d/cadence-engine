@@ -1,6 +1,6 @@
 [package]
 name = "platform-windows"
-description = "Windows integration for cadence-engine: Media Foundation H.264/HEVC decoding with D3D11 (DXVA) acceleration."
+description = "Windows integration for cadence-engine: Media Foundation H.264, HEVC, VP9, VP8 and AV1 decoding with D3D11 (DXVA) acceleration."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -132,3 +132,39 @@ fn bgra_conversion_gpu_matches_cpu() {
     assert_eq!((small.width, small.height), (32, 24));
     assert_eq!(small.data.len(), 32 * 24 * 4);
 }
+
+/// VP9, VP8 and AV1 play through the facade with Media Foundation (the
+/// audio streams have no decoder yet and are skipped with a warning).
+#[cfg(windows)]
+#[test]
+fn plays_vp9_vp8_and_av1_to_the_end() {
+    for name in [
+        "vp9-opus.webm",
+        "vp8-vorbis.webm",
+        "av1-flac.mkv",
+        "av1.mp4",
+    ] {
+        let mut p = match Player::open_with(fixture(name), silent()) {
+            Ok(p) => p,
+            Err(e) => {
+                // Machines without the Store codec extensions.
+                eprintln!("SKIPPED {name}: {e}");
+                continue;
+            }
+        };
+        assert!(p.play().is_ok());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while p.state() != PlayerState::Ended {
+            assert!(Instant::now() < deadline, "{name}: did not finish");
+            p.update();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let Some(decoder) = p.video_decoder() else {
+            panic!("{name}: no video decoder");
+        };
+        println!("{name}: {decoder}");
+        assert_eq!((decoder.frames, decoder.errors), (25, 0), "{name}");
+        let shown = p.stats().frames_shown + p.stats().frames_dropped;
+        assert_eq!(shown, 25, "{name}: {:?}", p.stats());
+    }
+}

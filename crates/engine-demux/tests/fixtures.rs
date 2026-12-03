@@ -209,3 +209,78 @@ fn seek_mkv_without_cues_scans_clusters() {
         assert!(secs(first) <= target_ms as f64 / 1000.0 + 1e-6);
     }
 }
+
+/// Expected audio of a fixture: codec, sample rate, extra-data prefix.
+type Audio = Option<(CodecId, u32, &'static [u8])>;
+
+/// Codec, picture size, audio format and extra data of each stream of the
+/// WebM/Matroska/MP4 fixtures with VP8, VP9 and AV1.
+#[test]
+fn vp8_vp9_av1_fixtures() {
+    // (file, container, video codec, audio codec + rate, audio extra-data prefix)
+    let cases: [(&str, ContainerFormat, CodecId, Audio); 4] = [
+        (
+            "vp9-opus.webm",
+            ContainerFormat::WebM,
+            CodecId::Vp9,
+            Some((CodecId::Opus, 48_000, b"OpusHead")),
+        ),
+        (
+            "vp8-vorbis.webm",
+            ContainerFormat::WebM,
+            CodecId::Vp8,
+            Some((CodecId::Vorbis, 44_100, &[2])),
+        ),
+        (
+            "av1-flac.mkv",
+            ContainerFormat::Matroska,
+            CodecId::Av1,
+            Some((CodecId::Flac, 44_100, b"fLaC")),
+        ),
+        ("av1.mp4", ContainerFormat::Mp4, CodecId::Av1, None),
+    ];
+    for (name, format, video, audio) in cases {
+        let mut d = open(name);
+        assert_eq!(d.format(), format, "{name}");
+        let streams = d.streams().to_vec();
+        let v = &streams[0];
+        assert_eq!(v.codec.codec, video, "{name}");
+        assert_eq!(
+            v.codec.video().map(|v| (v.width, v.height)),
+            Some((64, 48)),
+            "{name}"
+        );
+        if video == CodecId::Av1 {
+            // av1C: marker/version byte 0x81.
+            assert_eq!(
+                v.codec.extra_data.as_deref().and_then(|x| x.first()),
+                Some(&0x81)
+            );
+        }
+        match audio {
+            Some((codec, rate, prefix)) => {
+                let a = &streams[1];
+                assert_eq!(a.codec.codec, codec, "{name}");
+                assert_eq!(
+                    a.codec.audio().map(|a| (a.sample_rate, a.channels)),
+                    Some((rate, 2)),
+                    "{name}"
+                );
+                let extra = a.codec.extra_data.as_deref().unwrap_or_default();
+                assert!(extra.starts_with(prefix), "{name}: extra data {extra:02x?}");
+            }
+            None => assert_eq!(streams.len(), 1, "{name}"),
+        }
+        let packets = read_all(&mut *d);
+        assert_eq!(of_stream(&packets, 0).len(), 25, "{name}");
+        assert!(of_stream(&packets, 0)[0].is_keyframe, "{name}");
+    }
+}
+
+#[test]
+fn seek_webm_and_av1() {
+    check_seek("vp9-opus.webm");
+    check_seek("vp8-vorbis.webm");
+    check_seek("av1-flac.mkv");
+    check_seek("av1.mp4");
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates the small media fixtures in tests/fixtures/ with FFmpeg.
-# The fixtures are committed (all together well under 100 KiB), so running
+# The fixtures are committed (all together under 200 KiB), so running
 # the tests does not require FFmpeg. Re-run only to change or add fixtures,
 # then update the expectations in crates/engine-demux/tests/fixtures.rs.
 set -euo pipefail
@@ -25,4 +25,16 @@ $FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libx265 -preset ultrafast \
 # Segment has an unknown size and there are no Cues, so seeking must scan.
 $FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libx264 -preset ultrafast -g 10 \
     -pix_fmt yuv420p -c:a aac -b:a 64k -shortest -f matroska pipe:1 > h264-aac-live.mkv
+# VP9 + Opus in WebM (stereo 48 kHz).
+$FF -f lavfi -i "$SRC_V" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" \
+    -c:v libvpx-vp9 -g 10 -b:v 100k -pix_fmt yuv420p -c:a libopus -b:a 48k -ac 2 -shortest \
+    vp9-opus.webm
+# VP8 + Vorbis in WebM (stereo 44.1 kHz).
+$FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libvpx -g 10 -b:v 100k -pix_fmt yuv420p \
+    -c:a libvorbis -q:a 0 -ac 2 -shortest vp8-vorbis.webm
+# AV1 + FLAC in Matroska (stereo 44.1 kHz).
+$FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libsvtav1 -svtav1-params log-level=0 -g 10 \
+    -pix_fmt yuv420p -c:a flac -ac 2 -shortest av1-flac.mkv
+# AV1 in MP4, video only (also the "file without audio" case).
+$FF -f lavfi -i "$SRC_V" -c:v libsvtav1 -svtav1-params log-level=0 -g 10 -pix_fmt yuv420p av1.mp4
 ls -l

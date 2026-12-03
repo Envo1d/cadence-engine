@@ -9,7 +9,8 @@
 //!   (default: prefer hardware, fall back to software).
 //! * `--threads` sets the worker threads of software decoders (default: auto).
 //! * `--hashes` prints a content hash per video frame in presentation order;
-//!   H.264/HEVC decoding is bit-exact, so the hashes must match FFmpeg's.
+//!   H.264, HEVC, VP8, VP9 and AV1 decoding is bit-exact, so the hashes must
+//!   match FFmpeg's.
 //! * `--wav` writes the decoded audio (32-bit float, pre-roll trimmed).
 
 use std::io::Write;

@@ -101,7 +101,7 @@ impl DecoderBackend for MfBackend {
     }
 
     fn supports(&self, codec: &CodecId) -> bool {
-        matches!(codec, CodecId::H264 | CodecId::Hevc)
+        subtype_of(codec).is_some()
     }
 
     fn open_video(
@@ -236,26 +236,31 @@ impl MfVideoDecoder {
         backend: &'static str,
     ) -> Result<Self> {
         ensure_com();
-        let (subtype, hevc) = match stream.codec.codec {
-            CodecId::H264 => (MFVideoFormat_H264, false),
-            CodecId::Hevc => (MFVideoFormat_HEVC, true),
-            ref other => {
-                return Err(DecodeError::Unsupported(format!(
-                    "{other} via Media Foundation"
-                )));
-            }
+        let codec = &stream.codec.codec;
+        let Some(subtype) = subtype_of(codec) else {
+            return Err(DecodeError::Unsupported(format!(
+                "{codec} via Media Foundation"
+            )));
         };
-        if !hevc {
-            check_h264_profile(stream.codec.extra_data.as_deref())?;
-        }
-        let converter = AnnexBConverter::from_extra_data(stream.codec.extra_data.as_deref(), hevc)?;
+        let extra = stream.codec.extra_data.as_deref();
+        let converter = match codec {
+            CodecId::H264 => {
+                check_h264_profile(extra)?;
+                AnnexBConverter::from_extra_data(extra, false)?
+            }
+            CodecId::Hevc => AnnexBConverter::from_extra_data(extra, true)?,
+            // VP8, VP9 and AV1 samples go to the decoder as stored: whole
+            // frames (VP8/VP9, superframes included) or temporal units of
+            // size-delimited OBUs (AV1), as both MP4 and Matroska store them.
+            _ => AnnexBConverter::passthrough(),
+        };
         let video =
             stream.codec.video().copied().ok_or_else(|| {
                 DecodeError::InvalidData("video stream without dimensions".into())
             })?;
 
         let runtime = MfRuntime::start().map_err(|e| mf_err(backend, "MFStartup", &e))?;
-        let (transform, activate) = find_decoder(subtype, backend)?;
+        let (transform, activate) = find_decoder(subtype, codec, backend)?;
 
         let (gpu, gpu_output) = match device {
             Device::None => (None, false),
@@ -769,7 +774,11 @@ impl Drop for MfVideoDecoder {
 }
 
 /// Finds and instantiates the system's synchronous decoder MFT for `subtype`.
-fn find_decoder(subtype: GUID, backend: &'static str) -> Result<(IMFTransform, IMFActivate)> {
+fn find_decoder(
+    subtype: GUID,
+    codec: &CodecId,
+    backend: &'static str,
+) -> Result<(IMFTransform, IMFActivate)> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
@@ -808,11 +817,37 @@ fn find_decoder(subtype: GUID, backend: &'static str) -> Result<(IMFTransform, I
     }
     Err(DecodeError::Unsupported(match last_error {
         Some(e) => format!("{backend}: decoder could not be activated: {e}"),
-        None => format!(
-            "{backend}: no decoder installed for this codec \
-             (HEVC needs the \"HEVC Video Extensions\" from the Microsoft Store)"
-        ),
+        None => match store_extension(codec) {
+            Some(package) => format!(
+                "{backend}: no {codec} decoder installed \
+                 (it comes with the \"{package}\" from the Microsoft Store)"
+            ),
+            None => format!("{backend}: no {codec} decoder installed"),
+        },
     }))
+}
+
+/// The Media Foundation subtype for a codec this backend handles.
+fn subtype_of(codec: &CodecId) -> Option<GUID> {
+    Some(match codec {
+        CodecId::H264 => MFVideoFormat_H264,
+        CodecId::Hevc => MFVideoFormat_HEVC,
+        CodecId::Av1 => MFVideoFormat_AV1,
+        CodecId::Vp9 => MFVideoFormat_VP90,
+        CodecId::Vp8 => MFVideoFormat_VP80,
+        _ => return None,
+    })
+}
+
+/// The Microsoft Store package that installs the decoder for `codec`, for
+/// codecs Windows does not ship with.
+fn store_extension(codec: &CodecId) -> Option<&'static str> {
+    match codec {
+        CodecId::Hevc => Some("HEVC Video Extensions"),
+        CodecId::Av1 => Some("AV1 Video Extension"),
+        CodecId::Vp9 | CodecId::Vp8 => Some("VP9 Video Extensions"),
+        _ => None,
+    }
 }
 
 /// The Microsoft H.264 decoder (software and DXVA) handles 8-bit 4:2:0 only:

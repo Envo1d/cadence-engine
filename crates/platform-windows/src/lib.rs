@@ -1,7 +1,7 @@
 //! Windows platform integration.
 //!
-//! Today this crate provides H.264 and HEVC decoding through **Media
-//! Foundation** (MF), registered as two [`engine_codec::DecoderBackend`]s:
+//! Today this crate provides H.264, HEVC, VP9, VP8 and AV1 decoding through
+//! **Media Foundation** (MF), registered as two [`engine_codec::DecoderBackend`]s:
 //!
 //! | Backend | Kind | How |
 //! |---|---|---|
@@ -9,9 +9,12 @@
 //! | `media-foundation` | software | the same MF decoder without a device: CPU decoding |
 //!
 //! Both use the decoder transforms (MFTs) that ship with Windows (H.264) or
-//! with the "HEVC Video Extensions" package (HEVC). If HEVC support is not
-//! installed, opening an HEVC decoder fails with a clear reason and the
-//! registry moves on to the next backend.
+//! with the Microsoft Store codec packages: "HEVC Video Extensions", "VP9
+//! Video Extensions" (VP9 and VP8) and "AV1 Video Extension". If a package is
+//! not installed, opening that decoder fails with a clear reason and the
+//! registry moves on to the next backend. Few GPUs have a DXVA VP8 decoder
+//! (AMD RDNA3 has none), so VP8 usually decodes in software. VP8/VP9 frames and AV1 temporal units go
+//! to the decoder as the container stores them.
 //!
 //! Two ways to register them:
 //!

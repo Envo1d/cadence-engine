@@ -1,7 +1,8 @@
 //! Media Foundation decoding against FFmpeg reference output.
 //!
-//! H.264 and HEVC decoding is bit-exact by specification, so every frame we
-//! decode must hash identically to FFmpeg's decode of the same fixture
+//! H.264, HEVC, VP8, VP9 and AV1 decoding is bit-exact by specification, so
+//! every frame we decode must hash identically to FFmpeg's decode of the same
+//! fixture
 //! (reference hashes generated with
 //! `ffmpeg -i <fixture> -fps_mode passthrough -f rawvideo -pix_fmt nv12`).
 #![cfg(windows)]
@@ -70,6 +71,118 @@ const HEVC_MKV: [u64; 25] = [
     0x1d124d0c41322a16,
     0x1d124d0c41322a16,
     0x1d124d0c41322a16,
+];
+
+const VP9_WEBM: [u64; 25] = [
+    0xbcfb0f28bd9dc76e,
+    0xbcfb0f28bd9dc76e,
+    0xbcfb0f28bd9dc76e,
+    0x340a5252e782dfa6,
+    0xb5541453a9ee5761,
+    0xb5541453a9ee5761,
+    0xea566eadb3cc8c28,
+    0xab51299bad6a816c,
+    0xbc7c6275d72df5d6,
+    0x21facb15cdeabd0a,
+    0xc06a94c3d3ea6aa5,
+    0xbb9c6ce95045e1e4,
+    0xbb9c6ce95045e1e4,
+    0x363fff7325ccdb9a,
+    0x4fbd90c51b6d6ef1,
+    0x7c61f6718ef031e3,
+    0x2c8c6806d08cf7ad,
+    0x2c8c6806d08cf7ad,
+    0x1cadbbadd49f02f1,
+    0x91c69bc78dde8f2b,
+    0xa4ab7f439b0b4551,
+    0x7ff132d39fecbc60,
+    0xb09feb58004068ec,
+    0x025d5d5277ca5aaa,
+    0x92d7d41b419699ff,
+];
+
+const VP8_WEBM: [u64; 25] = [
+    0x791f1092a265beee,
+    0xeed400a884c77eb8,
+    0xf270681dfb635482,
+    0xf65578b51db3e73e,
+    0xe401c9f9ede75170,
+    0xe401c9f9ede75170,
+    0x3c89140062c60980,
+    0xb3410d56fd0cfba0,
+    0x221a3c37625183b2,
+    0x2122a0769cd63638,
+    0xaa0020a3bd85dae0,
+    0xbed22f49bb1129b5,
+    0xc865df247017903e,
+    0xfaf3d546e18a33ef,
+    0xa7f35ac76c262852,
+    0xa9c7468dd491f148,
+    0x9f7a57b0319b6529,
+    0x9b088a61be20192f,
+    0x403f12fca65dd0de,
+    0x831e21d5484cb08c,
+    0x8cfe00c446f312ab,
+    0x37902898063d2d00,
+    0x3a1ac2979ba0d0bf,
+    0x7e6d78f0741aa86f,
+    0x1b5406806a29422f,
+];
+
+const AV1_MKV: [u64; 25] = [
+    0xe11c09f19fac89cb,
+    0xe11c09f19fac89cb,
+    0xe11c09f19fac89cb,
+    0x442e9740dc80f708,
+    0x104ba0ff40084d8b,
+    0x104ba0ff40084d8b,
+    0x104ba0ff40084d8b,
+    0x104ba0ff40084d8b,
+    0x3df4a5ad12f61cf8,
+    0x3df4a5ad12f61cf8,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x73a82b5b8a9b8dc4,
+    0x73a82b5b8a9b8dc4,
+    0x73a82b5b8a9b8dc4,
+    0x73a82b5b8a9b8dc4,
+    0x8f3849c4aac561a8,
+    0x8f3849c4aac561a8,
+    0x3eaacbae4e819887,
+    0xcdea2af499e7b701,
+    0xcdea2af499e7b701,
+];
+
+const AV1_MP4: [u64; 25] = [
+    0xe11c09f19fac89cb,
+    0xe11c09f19fac89cb,
+    0xe11c09f19fac89cb,
+    0x442e9740dc80f708,
+    0x104ba0ff40084d8b,
+    0x104ba0ff40084d8b,
+    0x104ba0ff40084d8b,
+    0x104ba0ff40084d8b,
+    0x3df4a5ad12f61cf8,
+    0x3df4a5ad12f61cf8,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x7110bc62d3574138,
+    0x73a82b5b8a9b8dc4,
+    0x73a82b5b8a9b8dc4,
+    0x73a82b5b8a9b8dc4,
+    0x73a82b5b8a9b8dc4,
+    0x8f3849c4aac561a8,
+    0x8f3849c4aac561a8,
+    0x3eaacbae4e819887,
+    0xcdea2af499e7b701,
+    0xcdea2af499e7b701,
 ];
 
 fn fixture(name: &str) -> PathBuf {
@@ -299,4 +412,63 @@ fn flush_after_seek_resumes_at_keyframe() {
     };
     let hashes: Vec<u64> = frames.iter().filter_map(VideoFrame::content_hash).collect();
     assert_eq!(hashes, H264_MP4[10..].to_vec());
+}
+
+#[test]
+fn vp9_software_matches_ffmpeg() {
+    check("vp9-opus.webm", HardwarePolicy::Disable, &VP9_WEBM);
+}
+
+#[test]
+fn vp9_hardware_matches_ffmpeg() {
+    check("vp9-opus.webm", HardwarePolicy::Require, &VP9_WEBM);
+}
+
+#[test]
+fn vp9_gpu_frames_match_ffmpeg() {
+    check_gpu("vp9-opus.webm", &VP9_WEBM);
+}
+
+/// VP8 has no DXVA decoder on most GPUs; the software one must match.
+#[test]
+fn vp8_software_matches_ffmpeg() {
+    check("vp8-vorbis.webm", HardwarePolicy::Disable, &VP8_WEBM);
+}
+
+#[test]
+fn vp8_prefers_hardware_but_falls_back_to_software() {
+    check("vp8-vorbis.webm", HardwarePolicy::Prefer, &VP8_WEBM);
+}
+
+#[test]
+fn av1_software_matches_ffmpeg() {
+    check("av1-flac.mkv", HardwarePolicy::Disable, &AV1_MKV);
+    check("av1.mp4", HardwarePolicy::Disable, &AV1_MP4);
+}
+
+#[test]
+fn av1_hardware_matches_ffmpeg() {
+    check("av1-flac.mkv", HardwarePolicy::Require, &AV1_MKV);
+    check("av1.mp4", HardwarePolicy::Require, &AV1_MP4);
+}
+
+#[test]
+fn av1_gpu_frames_match_ffmpeg() {
+    check_gpu("av1-flac.mkv", &AV1_MKV);
+}
+
+#[test]
+fn vp9_and_av1_flush_after_seek_resume_at_keyframe() {
+    // Keyframes every 10 frames: seeking to 0.5 s resumes at frame 10.
+    for (name, expected) in [("vp9-opus.webm", &VP9_WEBM), ("av1-flac.mkv", &AV1_MKV)] {
+        let Some((_, frames)) = decode(
+            name,
+            HardwarePolicy::Prefer,
+            Some(Duration::from_millis(500)),
+        ) else {
+            continue;
+        };
+        let hashes: Vec<u64> = frames.iter().filter_map(VideoFrame::content_hash).collect();
+        assert_eq!(hashes, expected[10..].to_vec(), "{name}");
+    }
 }

@@ -36,7 +36,7 @@ crates/
   engine-codec      decoder traits, backend registry, PCM/MP3/AAC backends, Annex B conversion
   engine-pipeline   demux/decode threads, bounded queues, generation-based seeking
   engine-player     high-level player: play, pause, seek, clock selection, frame to show
-  platform-windows  Media Foundation H.264/HEVC decoding (D3D11/DXVA or software), shared D3D11 device
+  platform-windows  Media Foundation H.264/HEVC/VP9/VP8/AV1 decoding (D3D11/DXVA or software), shared D3D11 device
   audio-output      sound card output through cpal (WASAPI on Windows)
   video-renderer    D3D11 video-processor rendering to windows and textures
   cadence           facade for applications: one dependency, Player::open, BGRA frame conversion
