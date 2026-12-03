@@ -13,7 +13,7 @@
 //! devices. Frames in system memory, and GPU frames of another kind, are
 //! uploaded into a texture first.
 
-use engine_video::{FrameData, PixelFormat, VideoFrame};
+use engine_video::{FrameData, PixelFormat, VideoFrame, to_semi_planar};
 use platform_windows::{D3D11Surface, GpuContext};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -308,19 +308,15 @@ impl VideoRenderer {
     }
 
     fn upload_frame(&mut self, frame: &VideoFrame) -> Result<(ID3D11Texture2D, u32)> {
-        let Some(planes) = frame.planes() else {
-            return Err(RenderError::Frame("no planes".into()));
-        };
         // Planar YUV textures need even dimensions.
         let size = (
             frame.width.next_multiple_of(2),
             frame.height.next_multiple_of(2),
         );
-        let format = match frame.format {
-            PixelFormat::P010 => PixelFormat::P010,
-            PixelFormat::Nv12 | PixelFormat::Yuv420p => PixelFormat::Nv12,
-        };
-        let data = pack_semiplanar(frame, planes, size)?;
+        // Any CPU layout becomes NV12 (8-bit) or P010 (deeper), the two
+        // inputs every D3D11 video processor accepts.
+        let packed = to_semi_planar(frame, size).map_err(RenderError::Frame)?;
+        let (format, data) = (packed.format, packed.data);
         let reuse = self
             .upload
             .as_ref()
@@ -339,7 +335,7 @@ impl VideoRenderer {
         let Some(upload) = &self.upload else {
             return Err(RenderError::Api("upload texture missing".into()));
         };
-        let pitch = size.0 as usize * format.bytes_per_sample();
+        let pitch = packed.pitch;
         // SAFETY: `data` holds `size.1` luma rows plus `size.1 / 2` chroma
         // rows of `pitch` bytes, the layout D3D11 expects for a planar
         // NV12/P010 subresource; it outlives the call, which copies it.
@@ -507,64 +503,6 @@ impl VideoRenderer {
     fn release_output(&mut self) {
         self.output = None;
     }
-}
-
-/// Packs `planes` into one buffer: `size.1` luma rows, then `size.1 / 2`
-/// interleaved chroma rows, each `size.0 * bytes_per_sample` bytes. Odd
-/// picture sizes repeat the last column/row. YUV 4:2:0 with separate U and
-/// V planes is interleaved into NV12.
-fn pack_semiplanar(
-    frame: &VideoFrame,
-    planes: &[engine_video::Plane],
-    size: (u32, u32),
-) -> Result<Vec<u8>> {
-    let bad = || RenderError::Frame("plane smaller than the frame size".into());
-    let b = frame.format.bytes_per_sample();
-    let (w, h) = (frame.width as usize, frame.height as usize);
-    let (tw, th) = (size.0 as usize, size.1 as usize);
-    let pitch = tw * b;
-    let mut out = vec![0u8; pitch * th + pitch * (th / 2)];
-    fn row(plane: &engine_video::Plane, r: usize, len: usize) -> Result<&[u8]> {
-        let start = r * plane.stride;
-        plane
-            .data
-            .get(start..start + len)
-            .ok_or_else(|| RenderError::Frame("plane smaller than the frame size".into()))
-    }
-    let luma = planes.first().ok_or_else(bad)?;
-    for r in 0..th {
-        let src = row(luma, r.min(h - 1), w * b)?;
-        let dst = &mut out[r * pitch..(r + 1) * pitch];
-        dst[..w * b].copy_from_slice(src);
-        for x in w * b..pitch {
-            dst[x] = dst[x - b];
-        }
-    }
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let chroma = &mut out[pitch * th..];
-    for r in 0..th / 2 {
-        let sr = r.min(ch - 1);
-        let dst = &mut chroma[r * pitch..(r + 1) * pitch];
-        match frame.format {
-            PixelFormat::Nv12 | PixelFormat::P010 => {
-                let uv = planes.get(1).ok_or_else(bad)?;
-                dst[..cw * 2 * b].copy_from_slice(row(uv, sr, cw * 2 * b)?);
-            }
-            PixelFormat::Yuv420p => {
-                let u = row(planes.get(1).ok_or_else(bad)?, sr, cw)?;
-                let v = row(planes.get(2).ok_or_else(bad)?, sr, cw)?;
-                for x in 0..cw {
-                    dst[2 * x] = u[x];
-                    dst[2 * x + 1] = v[x];
-                }
-            }
-        }
-        // Even width: tw / 2 == cw, nothing to pad. Kept general anyway.
-        for x in cw * 2 * b..pitch {
-            dst[x] = dst[x - 2 * b];
-        }
-    }
-    Ok(out)
 }
 
 fn create_input_texture(

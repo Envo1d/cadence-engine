@@ -57,33 +57,45 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return Err("empty frame or output size".into());
     }
+    let format = frame.format;
     let need = |i: usize| planes.get(i).ok_or_else(|| format!("missing plane {i}"));
     let (y_plane, p1) = (need(0)?, need(1)?);
-    let p2 = if frame.format == PixelFormat::Yuv420p {
-        Some(need(2)?)
-    } else {
+    let p2 = if format.is_semi_planar() {
         None
+    } else {
+        Some(need(2)?)
     };
-    let b = frame.format.bytes_per_sample();
-    // High byte of a little-endian 16-bit sample, or the byte itself.
-    let hi = b - 1;
+    let b = format.bytes_per_sample();
+    // Reduce to 8 bits: P010 keeps its value in the high bits (the high
+    // byte is enough); planar 10/12-bit keeps it in the low bits.
+    let shift = if b == 1 || format == PixelFormat::P010 {
+        0
+    } else {
+        format.bit_depth() - 8
+    };
     let sample = |plane: &crate::Plane, row: usize, col: usize| -> Result<u8, String> {
-        plane
+        let at = row * plane.stride + col * b;
+        let bytes = plane
             .data
-            .get(row * plane.stride + col * b + hi)
-            .copied()
-            .ok_or_else(|| "plane smaller than the frame size".to_string())
+            .get(at..at + b)
+            .ok_or_else(|| "plane smaller than the frame size".to_string())?;
+        Ok(match (b, shift) {
+            (1, _) => bytes[0],
+            (_, 0) => bytes[1],
+            _ => (u16::from_le_bytes([bytes[0], bytes[1]]) >> shift).min(255) as u8,
+        })
     };
+    let (shx, shy) = format.chroma().shifts();
     let (cr_r, cb_g, cr_g, cb_b) = ColorMatrix::for_frame(frame).coefficients();
 
     let mut out = vec![0u8; dw * dh * 4];
     for (oy, row) in out.chunks_exact_mut(dw * 4).enumerate() {
         // Sample at pixel centres.
         let sy = ((oy * 2 + 1) * sh / (dh * 2)).min(sh - 1);
-        let cy = sy / 2;
+        let cy = sy >> shy;
         for (ox, px) in row.chunks_exact_mut(4).enumerate() {
             let sx = ((ox * 2 + 1) * sw / (dw * 2)).min(sw - 1);
-            let cx = sx / 2;
+            let cx = sx >> shx;
             let y = sample(y_plane, sy, sx)?;
             let (cb, cr) = match p2 {
                 Some(v) => (sample(p1, cy, cx)?, sample(v, cy, cx)?),
@@ -108,44 +120,40 @@ mod tests {
     use crate::{FrameData, Plane};
     use engine_core::Rational;
 
+    /// A flat frame of 8-bit studio values `y`, `cb`, `cr`, stored in the
+    /// format's own depth and layout (with row padding).
     fn flat(format: PixelFormat, w: u32, h: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
+        let b = format.bytes_per_sample();
+        let enc = |v8: u8| -> Vec<u8> {
+            let v = u16::from(v8);
+            match (b, format) {
+                (1, _) => vec![v8],
+                (_, PixelFormat::P010) => (v << 8).to_le_bytes().to_vec(),
+                _ => (v << (format.bit_depth() - 8)).to_le_bytes().to_vec(),
+            }
+        };
+        let plane = |samples: usize, rows: usize, unit: Vec<u8>| {
+            let stride = samples * b + 2;
+            let mut row = unit.repeat(samples * b / unit.len());
+            row.extend([0xEE, 0xEE]);
+            Plane {
+                data: row.repeat(rows),
+                stride,
+            }
+        };
+        let (cw, ch) = format.chroma_size(w, h);
         let (wu, hu) = (w as usize, h as usize);
-        let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
-        let planes = match format {
-            PixelFormat::Nv12 => vec![
-                Plane {
-                    data: vec![y; wu * hu],
-                    stride: wu,
-                },
-                Plane {
-                    data: [cb, cr].repeat(cw * ch),
-                    stride: cw * 2,
-                },
-            ],
-            PixelFormat::P010 => vec![
-                Plane {
-                    data: [0, y].repeat(wu * hu),
-                    stride: wu * 2,
-                },
-                Plane {
-                    data: [0, cb, 0, cr].repeat(cw * ch),
-                    stride: cw * 4,
-                },
-            ],
-            PixelFormat::Yuv420p => vec![
-                Plane {
-                    data: vec![y; wu * hu],
-                    stride: wu,
-                },
-                Plane {
-                    data: vec![cb; cw * ch],
-                    stride: cw,
-                },
-                Plane {
-                    data: vec![cr; cw * ch],
-                    stride: cw,
-                },
-            ],
+        let planes = if format.is_semi_planar() {
+            vec![
+                plane(wu, hu, enc(y)),
+                plane(cw * 2, ch, [enc(cb), enc(cr)].concat()),
+            ]
+        } else {
+            vec![
+                plane(wu, hu, enc(y)),
+                plane(cw, ch, enc(cb)),
+                plane(cw, ch, enc(cr)),
+            ]
         };
         VideoFrame {
             pts: Some(0),
@@ -163,7 +171,7 @@ mod tests {
 
     #[test]
     fn studio_range_and_bt601_red_in_every_format() {
-        for format in [PixelFormat::Nv12, PixelFormat::P010, PixelFormat::Yuv420p] {
+        for format in PixelFormat::ALL {
             let white = to_bgra(&flat(format, 6, 4, 235, 128, 128), 3, 2);
             assert!(
                 white

@@ -11,8 +11,10 @@
 //! of its platform crate, e.g. `platform_windows::D3D11Surface`.
 
 mod bgra;
+mod semiplanar;
 
 pub use bgra::{ColorMatrix, to_bgra};
+pub use semiplanar::{SemiPlanar, to_semi_planar};
 
 use std::any::Any;
 use std::sync::Arc;
@@ -20,7 +22,23 @@ use std::sync::Arc;
 use engine_core::{Rational, Timestamp};
 
 /// Memory layout of a decoded picture.
+///
+/// Two families:
+///
+/// * **Semi-planar** ([`Nv12`](Self::Nv12), [`P010`](Self::P010)): a luma
+///   plane and one plane of interleaved Cb/Cr pairs. What hardware decoders
+///   produce and what GPU video processors consume.
+/// * **Planar** (`Yuv4xxp*`): separate Y, Cb and Cr planes, what software
+///   decoders produce. Samples deeper than 8 bits are stored in
+///   little-endian `u16`s holding the value in the *low* bits (0..=1023 for
+///   10-bit, 0..=4095 for 12-bit), the same convention as FFmpeg's
+///   `yuv420p10le`. Note that [`P010`](Self::P010) is the opposite: its value
+///   sits in the *high* 10 bits.
+///
+/// The enum is `#[non_exhaustive]`: more formats (alpha, monochrome) can be
+/// added without breaking callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PixelFormat {
     /// 8-bit 4:2:0: a full-resolution Y plane, then one half-resolution plane
     /// of interleaved U and V bytes. The native output of almost every
@@ -31,35 +49,152 @@ pub enum PixelFormat {
     P010,
     /// 8-bit 4:2:0 with three separate planes (Y, U, V).
     Yuv420p,
+    /// 8-bit 4:2:2, three planes; chroma has full height, half width.
+    Yuv422p,
+    /// 8-bit 4:4:4, three full-resolution planes.
+    Yuv444p,
+    /// 10-bit 4:2:0, three planes of low-bit-aligned `u16` samples.
+    Yuv420p10,
+    /// 10-bit 4:2:2, three planes of low-bit-aligned `u16` samples.
+    Yuv422p10,
+    /// 10-bit 4:4:4, three planes of low-bit-aligned `u16` samples.
+    Yuv444p10,
+    /// 12-bit 4:2:0, three planes of low-bit-aligned `u16` samples.
+    Yuv420p12,
+    /// 12-bit 4:2:2, three planes of low-bit-aligned `u16` samples.
+    Yuv422p12,
+    /// 12-bit 4:4:4, three planes of low-bit-aligned `u16` samples.
+    Yuv444p12,
+}
+
+/// How chroma is subsampled relative to luma.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChromaSubsampling {
+    /// Half width, half height.
+    Yuv420,
+    /// Half width, full height.
+    Yuv422,
+    /// Full resolution.
+    Yuv444,
+}
+
+impl ChromaSubsampling {
+    /// (horizontal, vertical) shift: chroma size = (luma + (1 << s) - 1) >> s.
+    pub fn shifts(self) -> (u32, u32) {
+        match self {
+            Self::Yuv420 => (1, 1),
+            Self::Yuv422 => (1, 0),
+            Self::Yuv444 => (0, 0),
+        }
+    }
 }
 
 impl PixelFormat {
+    /// Every format, for tests and capability listings.
+    pub const ALL: [PixelFormat; 11] = [
+        Self::Nv12,
+        Self::P010,
+        Self::Yuv420p,
+        Self::Yuv422p,
+        Self::Yuv444p,
+        Self::Yuv420p10,
+        Self::Yuv422p10,
+        Self::Yuv444p10,
+        Self::Yuv420p12,
+        Self::Yuv422p12,
+        Self::Yuv444p12,
+    ];
+
+    /// The planar format with this subsampling and bit depth (8, 10 or 12).
+    pub fn planar(chroma: ChromaSubsampling, bit_depth: u32) -> Option<Self> {
+        use ChromaSubsampling::{Yuv420, Yuv422, Yuv444};
+        Some(match (chroma, bit_depth) {
+            (Yuv420, 8) => Self::Yuv420p,
+            (Yuv422, 8) => Self::Yuv422p,
+            (Yuv444, 8) => Self::Yuv444p,
+            (Yuv420, 10) => Self::Yuv420p10,
+            (Yuv422, 10) => Self::Yuv422p10,
+            (Yuv444, 10) => Self::Yuv444p10,
+            (Yuv420, 12) => Self::Yuv420p12,
+            (Yuv422, 12) => Self::Yuv422p12,
+            (Yuv444, 12) => Self::Yuv444p12,
+            _ => return None,
+        })
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Nv12 => "nv12",
             Self::P010 => "p010",
             Self::Yuv420p => "yuv420p",
+            Self::Yuv422p => "yuv422p",
+            Self::Yuv444p => "yuv444p",
+            Self::Yuv420p10 => "yuv420p10",
+            Self::Yuv422p10 => "yuv422p10",
+            Self::Yuv444p10 => "yuv444p10",
+            Self::Yuv420p12 => "yuv420p12",
+            Self::Yuv422p12 => "yuv422p12",
+            Self::Yuv444p12 => "yuv444p12",
         }
     }
 
-    /// Bytes per sample (1 for 8-bit formats, 2 for 10-bit in 16-bit containers).
-    pub fn bytes_per_sample(self) -> usize {
+    /// Significant bits per sample: 8, 10 or 12.
+    pub fn bit_depth(self) -> u32 {
         match self {
-            Self::Nv12 | Self::Yuv420p => 1,
-            Self::P010 => 2,
+            Self::Nv12 | Self::Yuv420p | Self::Yuv422p | Self::Yuv444p => 8,
+            Self::P010 | Self::Yuv420p10 | Self::Yuv422p10 | Self::Yuv444p10 => 10,
+            Self::Yuv420p12 | Self::Yuv422p12 | Self::Yuv444p12 => 12,
         }
+    }
+
+    pub fn chroma(self) -> ChromaSubsampling {
+        match self {
+            Self::Nv12 | Self::P010 | Self::Yuv420p | Self::Yuv420p10 | Self::Yuv420p12 => {
+                ChromaSubsampling::Yuv420
+            }
+            Self::Yuv422p | Self::Yuv422p10 | Self::Yuv422p12 => ChromaSubsampling::Yuv422,
+            Self::Yuv444p | Self::Yuv444p10 | Self::Yuv444p12 => ChromaSubsampling::Yuv444,
+        }
+    }
+
+    /// `true` for the semi-planar formats (NV12, P010): Cb and Cr
+    /// interleaved in one plane.
+    pub fn is_semi_planar(self) -> bool {
+        matches!(self, Self::Nv12 | Self::P010)
+    }
+
+    /// Bytes per sample (1 for 8-bit formats, 2 for deeper ones).
+    pub fn bytes_per_sample(self) -> usize {
+        if self.bit_depth() > 8 { 2 } else { 1 }
+    }
+
+    /// Size of the chroma planes for a `width` x `height` picture, in samples
+    /// (for semi-planar formats: in Cb/Cr *pairs*).
+    pub fn chroma_size(self, width: u32, height: u32) -> (usize, usize) {
+        let (sx, sy) = self.chroma().shifts();
+        (
+            (width as usize).div_ceil(1 << sx),
+            (height as usize).div_ceil(1 << sy),
+        )
     }
 
     /// Visible bytes per row and row count of each plane for a `width` x
     /// `height` picture.
     pub fn plane_sizes(self, width: u32, height: u32) -> Vec<(usize, usize)> {
         let (w, h) = (width as usize, height as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (cw, ch) = self.chroma_size(width, height);
         let b = self.bytes_per_sample();
-        match self {
-            Self::Nv12 | Self::P010 => vec![(w * b, h), (cw * 2 * b, ch)],
-            Self::Yuv420p => vec![(w, h), (cw, ch), (cw, ch)],
+        if self.is_semi_planar() {
+            vec![(w * b, h), (cw * 2 * b, ch)]
+        } else {
+            vec![(w * b, h), (cw * b, ch), (cw * b, ch)]
         }
+    }
+}
+
+impl std::fmt::Display for PixelFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 

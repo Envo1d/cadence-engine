@@ -31,7 +31,9 @@ pub use engine_player::{
     AudioMode, DecoderInfo, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats,
     Source,
 };
-pub use engine_video::{ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame};
+pub use engine_video::{
+    ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
+};
 pub use video_renderer::{Rect, RenderError, fit_rect, output_size};
 
 /// Windows: the D3D11 device, decoded-texture type, renderer, and the
