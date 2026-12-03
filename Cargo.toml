@@ -9,6 +9,8 @@ members = [
     "crates/engine-audio",
     "crates/engine-video",
     "crates/engine-codec",
+    "crates/codec-vp9",
+    "crates/codec-av1",
     "crates/engine-sync",
     "crates/engine-pipeline",
     "crates/engine-player",
@@ -39,6 +41,8 @@ engine-metadata = { path = "crates/engine-metadata" }
 engine-audio = { path = "crates/engine-audio" }
 engine-video = { path = "crates/engine-video" }
 engine-codec = { path = "crates/engine-codec" }
+codec-vp9 = { path = "crates/codec-vp9" }
+codec-av1 = { path = "crates/codec-av1" }
 engine-sync = { path = "crates/engine-sync" }
 engine-pipeline = { path = "crates/engine-pipeline" }
 engine-player = { path = "crates/engine-player" }
@@ -49,6 +53,9 @@ cadence = { path = "crates/cadence" }
 thiserror = "2"
 rusty_mp3 = "=1.2.2"
 rusty_aac = "=2.3.0"
+vp9-mt = "=0.1.1"
+rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+libc = "0.2"
 windows = "0.62.2"
 rubato = { version = "5.1.0", default-features = false, features = ["fft_resampler"] }
 cpal = "0.18.2"

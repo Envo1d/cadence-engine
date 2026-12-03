@@ -32,11 +32,13 @@ crates/
   engine-metadata   media inspection (probe_file)
   engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, lock-free ring
   engine-sync       audio master clock, system clock, frame selection for A/V sync
-  engine-video      decoded video frames (CPU planes or GPU surfaces), pixel formats
+  engine-video      decoded video frames (CPU planes or GPU surfaces), pixel formats, YUV conversion
   engine-codec      decoder traits, backend registry, PCM/MP3/AAC backends, Annex B conversion
   engine-pipeline   demux/decode threads, bounded queues, generation-based seeking
   engine-player     high-level player: play, pause, seek, clock selection, frame to show
   platform-windows  Media Foundation H.264/HEVC/VP9/VP8/AV1 decoding (D3D11/DXVA or software), shared D3D11 device
+  codec-av1         software AV1 decoding through rav1d (Rust port of dav1d)
+  codec-vp9         software VP9 decoding through vp9-mt (pure Rust, multi-threaded)
   audio-output      sound card output through cpal (WASAPI on Windows)
   video-renderer    D3D11 video-processor rendering to windows and textures
   cadence           facade for applications: one dependency, Player::open, BGRA frame conversion
@@ -95,7 +97,8 @@ let config = PlayerConfig {
 let player = cadence::Player::open_with(Source::file("movie.mkv"), config)?;
 ```
 
-Rust 1.87 or newer is required. On Linux, audio output needs the ALSA
+Rust 1.87 or newer is required. On Windows, rav1d's assembly is built with the NASM
+in `build-tools/` (wired up in `.cargo/config.toml`). On Linux, audio output needs the ALSA
 development package (`libasound2-dev` / `alsa-lib-devel`).
 
 ## Checks

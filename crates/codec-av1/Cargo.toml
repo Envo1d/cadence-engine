@@ -1,0 +1,28 @@
+[package]
+name = "codec-av1"
+description = "Software AV1 decoding for cadence-engine through rav1d, the Rust port of dav1d."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-codec.workspace = true
+engine-core.workspace = true
+engine-media.workspace = true
+engine-video.workspace = true
+libc.workspace = true
+rav1d.workspace = true
+
+# dav1d's hand-written x86 assembly makes decoding several times faster. It
+# needs NASM at build time: `.cargo/config.toml` points the build at the copy
+# in `build-tools/`. Other platforms build the pure-Rust paths for now.
+[target.'cfg(windows)'.dependencies]
+rav1d = { workspace = true, features = ["asm"] }
+
+[dev-dependencies]
+engine-demux.workspace = true
+
+[lints]
+workspace = true

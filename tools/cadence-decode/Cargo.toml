@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+codec-av1.workspace = true
+codec-vp9.workspace = true
 engine-audio.workspace = true
 engine-codec.workspace = true
 engine-demux.workspace = true

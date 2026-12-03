@@ -1,12 +1,9 @@
 //! The facade opens real files with the platform's decoders.
 
 use std::path::PathBuf;
-#[cfg(windows)]
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use cadence::PlayerState;
-use cadence::{AudioMode, Player, PlayerConfig};
+use cadence::{AudioMode, HardwarePolicy, Player, PlayerConfig, PlayerState};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -166,5 +163,42 @@ fn plays_vp9_vp8_and_av1_to_the_end() {
         assert_eq!((decoder.frames, decoder.errors), (25, 0), "{name}");
         let shown = p.stats().frames_shown + p.stats().frames_dropped;
         assert_eq!(shown, 25, "{name}: {:?}", p.stats());
+    }
+}
+
+/// Without hardware decoding, AV1 and VP9 use the pure-Rust decoders, which
+/// need no system codec packages; frames arrive in system memory as planar
+/// YUV.
+#[test]
+fn software_av1_and_vp9_use_the_rust_decoders() {
+    for (name, backend) in [
+        ("av1-flac.mkv", "rav1d"),
+        ("av1.mp4", "rav1d"),
+        ("vp9-opus.webm", "vp9-mt"),
+    ] {
+        let config = PlayerConfig {
+            hardware: HardwarePolicy::Disable,
+            ..silent()
+        };
+        let mut p = Player::open_with(fixture(name), config).unwrap_or_else(|e| panic!("{e}"));
+        assert!(p.play().is_ok());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut checked = false;
+        while p.state() != PlayerState::Ended {
+            assert!(Instant::now() < deadline, "{name}: did not finish");
+            p.update();
+            if let Some(f) = p.current_frame() {
+                assert_eq!(f.format, cadence::PixelFormat::Yuv420p, "{name}");
+                assert!(!f.is_gpu(), "{name}");
+                checked = true;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(checked, "{name}: no frame shown");
+        let Some(decoder) = p.video_decoder() else {
+            panic!("{name}: no video decoder");
+        };
+        assert_eq!(decoder.backend, backend, "{name}");
+        assert_eq!((decoder.frames, decoder.errors), (25, 0), "{name}");
     }
 }

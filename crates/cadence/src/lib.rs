@@ -74,6 +74,10 @@ impl Player {
     /// arrive in system memory.
     pub fn open_with(source: impl Into<Source>, config: PlayerConfig) -> Result<Self, PlayerError> {
         let mut registry = Registry::with_builtin();
+        // Pure-Rust software decoders rank before the platform's software
+        // decoders; hardware decoders are still tried first.
+        codec_av1::register(&mut registry);
+        codec_vp9::register(&mut registry);
         #[cfg(windows)]
         let gpu = if config.gpu_frames && config.hardware != HardwarePolicy::Disable {
             platform_windows::GpuContext::new().ok()

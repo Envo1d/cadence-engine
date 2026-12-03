@@ -1,0 +1,3 @@
+[env]
+# NASM for rav1d's x86 assembly (crates/codec-av1), used on Windows only.
+NASM = { value = "build-tools/nasm-3.02/nasm.exe", relative = true }
