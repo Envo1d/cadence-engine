@@ -89,7 +89,12 @@ development package (`libasound2-dev` / `alsa-lib-devel`).
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features
 cargo test --workspace
+cargo deny check            # licenses, advisories, sources (needs cargo-deny)
 ```
+
+Dependencies must be under permissive licenses compatible with
+MIT OR Apache-2.0; `deny.toml` lists what is allowed and the few scoped
+exceptions.
 
 ### In a gpui application
 

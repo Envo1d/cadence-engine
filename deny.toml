@@ -1,0 +1,68 @@
+# cargo-deny configuration: `cargo deny check`
+#
+# The engine is licensed MIT OR Apache-2.0, so every dependency must be
+# compatible with permissive redistribution. Copyleft licenses (GPL, LGPL,
+# MPL, ...) are not allowed; add an exception here only after a deliberate
+# decision, scoped to the one crate that needs it.
+
+[graph]
+all-features = false
+
+[advisories]
+# Unmaintained crates are reported for workspace dependencies only; there is
+# nothing to act on for a transitive one but to wait for the parent crate.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "BSL-1.0",
+]
+
+# Exceptions. All of them come in through gpui, which only `cadence-gpui`
+# depends on; no engine crate pulls them.
+exceptions = [
+    # MPL-2.0 is file-level copyleft: using the unmodified crate as a
+    # dependency puts no obligation on our own code.
+    { crate = "dwrote", allow = ["MPL-2.0"] },      # DirectWrite bindings (gpui text)
+    { crate = "option-ext", allow = ["MPL-2.0"] },  # via dirs-sys
+    { crate = "cbindgen", allow = ["MPL-2.0"] },    # build-time tool, not linked
+    # NCSA is a permissive BSD-style license (via image -> ravif -> rav1e).
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+[licenses.private]
+# Workspace crates are not published; their license is checked by review.
+ignore = true
+
+[bans]
+# Several versions of one crate slip in through the GUI stack (gpui, winit);
+# report them without failing the check.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+# The GUI stacks bring their own duplicate trees; we cannot fix those, and
+# their noise would hide a duplicate the engine itself introduces.
+skip-tree = [
+    { crate = "gpui", reason = "GUI stack, only used by cadence-gpui" },
+    { crate = "winit", reason = "windowing for the cadence-player tool" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
