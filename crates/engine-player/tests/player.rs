@@ -241,3 +241,81 @@ fn queue_sizes_are_configurable() {
     }
     assert!(p.current_frame().is_some());
 }
+
+/// A "hardware" decoder that accepts the stream but fails on every picture.
+#[derive(Debug)]
+struct BrokenHardware;
+
+#[derive(Debug)]
+struct BrokenDecoder;
+
+impl DecoderBackend for BrokenHardware {
+    fn name(&self) -> &'static str {
+        "broken-hw"
+    }
+    fn kind(&self) -> BackendKind {
+        BackendKind::Hardware
+    }
+    fn supports(&self, codec: &CodecId) -> bool {
+        *codec == CodecId::H264
+    }
+    fn open_video(
+        &self,
+        _: &StreamInfo,
+        _: &DecoderOptions,
+    ) -> engine_codec::Result<Box<dyn VideoDecoder>> {
+        Ok(Box::new(BrokenDecoder))
+    }
+}
+
+impl VideoDecoder for BrokenDecoder {
+    fn send_packet(&mut self, _: &Packet) -> engine_codec::Result<()> {
+        Ok(())
+    }
+    fn receive_frame(&mut self) -> engine_codec::Result<Option<VideoFrame>> {
+        Err(engine_codec::DecodeError::Backend {
+            backend: "broken-hw",
+            message: "CopyDecodedFrame failed".into(),
+        })
+    }
+    fn send_eof(&mut self) -> engine_codec::Result<()> {
+        Ok(())
+    }
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn failing_hardware_decoder_falls_back_and_plays_every_frame() {
+    let mut registry = fake_registry();
+    registry.register(BrokenHardware);
+    let mut p = Player::open_with_registry(fixture("h264-aac.mp4"), silent(), registry)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.play().is_ok());
+    let mut shown = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline, "did not finish");
+        if p.update() {
+            shown.push(frame_secs(&p));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let events: Vec<_> = std::iter::from_fn(|| p.poll_event()).collect();
+    assert!(
+        matches!(
+            events.first(),
+            Some(PlayerEvent::DecoderChanged {
+                from: "broken-hw",
+                to: "fake-video",
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    assert_eq!(p.video_decoder().map(|d| d.backend), Some("fake-video"));
+    // Nothing lost or repeated across the switch.
+    assert!(shown.windows(2).all(|w| w[0] < w[1]), "{shown:?}");
+    assert_eq!(shown.first().copied(), Some(0.0));
+    assert!((frame_secs(&p) - 0.96).abs() < 1e-9);
+    assert_eq!(p.stats().frames_dropped + p.stats().frames_shown, 25);
+}

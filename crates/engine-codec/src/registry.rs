@@ -85,6 +85,18 @@ impl Registry {
         stream: &StreamInfo,
         options: &DecoderOptions,
     ) -> Result<Opened<Box<dyn VideoDecoder>>> {
+        self.open_video_excluding(stream, options, &[])
+    }
+
+    /// Like [`open_video`](Self::open_video), skipping the backends named in
+    /// `exclude`. Used to fall back after a decoder failed mid-stream: the
+    /// caller excludes every backend it has already tried.
+    pub fn open_video_excluding(
+        &self,
+        stream: &StreamInfo,
+        options: &DecoderOptions,
+        exclude: &[&str],
+    ) -> Result<Opened<Box<dyn VideoDecoder>>> {
         if stream.media_type != MediaType::Video {
             return Err(DecodeError::Unsupported(format!(
                 "stream {} is not video",
@@ -99,6 +111,7 @@ impl Registry {
                 HardwarePolicy::Disable => b.kind() == BackendKind::Software,
                 HardwarePolicy::Require => b.kind() == BackendKind::Hardware,
             })
+            .filter(|b| !exclude.contains(&b.name()))
             .collect();
         // Stable: keeps registration order within each kind.
         candidates.sort_by_key(|b| b.kind() != BackendKind::Hardware);
@@ -241,6 +254,21 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn excluded_backends_are_skipped() -> Result<()> {
+        let r = registry(true);
+        let prefer = with(HardwarePolicy::Prefer);
+        assert_eq!(
+            r.open_video_excluding(&h264(), &prefer, &["hw"])?.backend,
+            "sw"
+        );
+        assert!(
+            r.open_video_excluding(&h264(), &prefer, &["hw", "sw"])
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

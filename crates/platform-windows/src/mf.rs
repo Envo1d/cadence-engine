@@ -245,6 +245,9 @@ impl MfVideoDecoder {
                 )));
             }
         };
+        if !hevc {
+            check_h264_profile(stream.codec.extra_data.as_deref())?;
+        }
         let converter = AnnexBConverter::from_extra_data(stream.codec.extra_data.as_deref(), hevc)?;
         let video =
             stream.codec.video().copied().ok_or_else(|| {
@@ -812,6 +815,27 @@ fn find_decoder(subtype: GUID, backend: &'static str) -> Result<(IMFTransform, I
     }))
 }
 
+/// The Microsoft H.264 decoder (software and DXVA) handles 8-bit 4:2:0 only:
+/// Baseline, Main and High. Higher profiles are refused up front with a
+/// clear reason, instead of failing on the first decoded frame.
+fn check_h264_profile(extra_data: Option<&[u8]>) -> Result<()> {
+    // AVCDecoderConfigurationRecord: version 1, then AVCProfileIndication.
+    let profile = match extra_data {
+        Some([1, profile, ..]) => *profile,
+        _ => return Ok(()),
+    };
+    let name = match profile {
+        110 => "High 10",
+        122 => "High 4:2:2",
+        244 => "High 4:4:4 Predictive",
+        44 => "CAVLC 4:4:4 Intra",
+        _ => return Ok(()),
+    };
+    Err(DecodeError::Unsupported(format!(
+        "H.264 {name} profile (only 8-bit 4:2:0 is supported)"
+    )))
+}
+
 /// Sets the number of worker threads of a software decoder. Best effort:
 /// a decoder without `ICodecAPI` or without the property keeps its default.
 fn set_worker_threads(transform: &IMFTransform, threads: usize) {
@@ -863,5 +887,30 @@ fn attach_device(
                     &e,
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h264_profiles_beyond_high_are_refused() {
+        let avcc = |profile: u8| vec![1, profile, 0, 30, 0xff, 0xe1];
+        for ok in [66, 77, 100] {
+            assert!(check_h264_profile(Some(&avcc(ok))).is_ok(), "{ok}");
+        }
+        for bad in [110, 122, 244, 44] {
+            assert!(
+                matches!(
+                    check_h264_profile(Some(&avcc(bad))),
+                    Err(DecodeError::Unsupported(_))
+                ),
+                "{bad}"
+            );
+        }
+        // Annex B or missing configuration: nothing to check.
+        assert!(check_h264_profile(Some(&[0, 0, 0, 1, 0x67])).is_ok());
+        assert!(check_h264_profile(None).is_ok());
     }
 }

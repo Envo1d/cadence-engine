@@ -9,6 +9,7 @@ use gpui::{
 
 /// Events a [`VideoPlayer`] emits; subscribe with `cx.subscribe(&player, ...)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VideoPlayerEvent {
     /// Playback reached the end of the file.
     Ended,
@@ -16,6 +17,13 @@ pub enum VideoPlayerEvent {
     Warning(String),
     /// The audio device failed; playback continues without sound.
     AudioLost(String),
+    /// A decoder failed mid-stream and another backend took over.
+    DecoderChanged {
+        media: cadence::MediaType,
+        from: &'static str,
+        to: &'static str,
+        reason: String,
+    },
     /// Play/pause/ended state changed.
     StateChanged(PlayerState),
     /// The position crossed into a new second (for time labels), or a seek
@@ -172,6 +180,18 @@ impl VideoPlayer {
                 PlayerEvent::Ended => VideoPlayerEvent::Ended,
                 PlayerEvent::Warning(w) => VideoPlayerEvent::Warning(w),
                 PlayerEvent::AudioLost(e) => VideoPlayerEvent::AudioLost(e),
+                PlayerEvent::DecoderChanged {
+                    media,
+                    from,
+                    to,
+                    reason,
+                } => VideoPlayerEvent::DecoderChanged {
+                    media,
+                    from,
+                    to,
+                    reason,
+                },
+                other => VideoPlayerEvent::Warning(format!("{other:?}")),
             });
         }
         let state = self.player.state();

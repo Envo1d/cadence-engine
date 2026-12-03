@@ -153,6 +153,17 @@ impl DecoderStats {
         }
     }
 
+    /// Records that another backend took over the stream. The pixel format
+    /// is unknown again until the new decoder delivers a frame.
+    pub(crate) fn switched(&self, backend: &'static str, kind: BackendKind) {
+        *lock(&self.identity) = Identity {
+            backend,
+            kind,
+            pixel_format: None,
+            gpu_frames: None,
+        };
+    }
+
     pub(crate) fn snapshot(&self) -> DecoderInfo {
         let id = *lock(&self.identity);
         DecoderInfo {

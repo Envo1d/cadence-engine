@@ -254,6 +254,12 @@ mod app {
                     PlayerEvent::Ended => println!("end of file"),
                     PlayerEvent::Warning(w) => eprintln!("warning: {w}"),
                     PlayerEvent::AudioLost(e) => eprintln!("audio lost: {e}"),
+                    PlayerEvent::DecoderChanged {
+                        from, to, reason, ..
+                    } => {
+                        eprintln!("decoder: {from} failed ({reason}), now {to}");
+                    }
+                    other => eprintln!("{other:?}"),
                 }
             }
             // Present blocks until vsync, which paces this loop at the

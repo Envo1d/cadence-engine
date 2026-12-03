@@ -63,10 +63,10 @@ mod app {
                         VideoPlayerEvent::AudioLost(e) => {
                             this.status = format!("audio lost: {e}").into();
                         }
-                        VideoPlayerEvent::StateChanged(_)
-                        | VideoPlayerEvent::PositionChanged(_) => {
-                            return;
+                        VideoPlayerEvent::DecoderChanged { from, to, .. } => {
+                            this.status = format!("decoder {from} failed, now {to}").into();
                         }
+                        _ => return,
                     }
                     cx.notify();
                 }),

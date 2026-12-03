@@ -27,6 +27,7 @@
 //! * **Shutdown** is deterministic: dropping the [`Pipeline`] raises a stop
 //!   flag, wakes every waiting thread and joins them.
 
+mod fallback;
 mod queue;
 mod stats;
 mod threads;
@@ -97,6 +98,14 @@ pub enum PipelineEvent {
     StreamSkipped { media: MediaType, reason: String },
     /// A packet failed to decode; playback continues.
     DecodeError { media: MediaType, message: String },
+    /// A decoder failed mid-stream and another backend took over (e.g. a
+    /// hardware decoder that cannot handle the stream, or a lost GPU).
+    DecoderChanged {
+        media: MediaType,
+        from: &'static str,
+        to: &'static str,
+        reason: String,
+    },
     /// Reading the file failed; treated as end of file.
     ReadError(String),
 }
@@ -247,11 +256,20 @@ impl Pipeline {
             )?;
             pipeline.threads.push(t);
         }
-        if let Some((_, opened)) = video {
+        if let Some((stream, opened)) = video {
             let (sh, ev) = (Arc::clone(&shared), events_tx.clone());
+            let decoding = fallback::VideoDecoding::new(
+                opened.decoder,
+                opened.backend,
+                fallback::Reopen {
+                    registry: config.registry.clone(),
+                    options: config.decoder,
+                    stream,
+                },
+            );
             let t = spawn(
                 "cadence-video",
-                Box::new(move || threads::video(&sh, opened.decoder, &ev)),
+                Box::new(move || threads::video(&sh, decoding, &ev)),
             )?;
             pipeline.threads.push(t);
         }

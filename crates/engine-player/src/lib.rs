@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use audio_output::{AudioOutput, OutputConfig, OutputError};
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Timestamp};
-use engine_media::StreamInfo;
+use engine_media::{MediaType, StreamInfo};
 use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
@@ -128,12 +128,22 @@ pub enum PlayerState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlayerEvent {
     /// Playback reached the end of the file.
     Ended,
     /// Something went wrong but playback continues (a stream was skipped,
     /// a packet failed to decode, no audio device).
     Warning(String),
+    /// A decoder failed mid-stream and another backend took over; playback
+    /// continues. `from` and `to` are backend names, as in
+    /// [`DecoderInfo::backend`].
+    DecoderChanged {
+        media: MediaType,
+        from: &'static str,
+        to: &'static str,
+        reason: String,
+    },
     /// The audio device failed (e.g. unplugged). Playback continues on the
     /// system clock without sound.
     AudioLost(String),
@@ -485,6 +495,20 @@ impl Player {
     fn collect_events(&mut self) {
         while let Some(e) = self.pipeline.poll_event() {
             let text = match e {
+                PipelineEvent::DecoderChanged {
+                    media,
+                    from,
+                    to,
+                    reason,
+                } => {
+                    self.events.push_back(PlayerEvent::DecoderChanged {
+                        media,
+                        from,
+                        to,
+                        reason,
+                    });
+                    continue;
+                }
                 PipelineEvent::StreamSkipped { media, reason } => {
                     format!("{media:?} stream skipped: {reason}")
                 }

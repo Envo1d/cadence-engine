@@ -5,12 +5,13 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use engine_audio::{AudioConverter, AudioSink};
-use engine_codec::{AudioDecoder, VideoDecoder};
+use engine_codec::AudioDecoder;
 use engine_core::{Rational, Timestamp};
 use engine_demux::Demuxer;
 use engine_media::MediaType;
 use engine_video::VideoFrame;
 
+use crate::fallback::{Output, VideoDecoding};
 use crate::queue::Item;
 use crate::stats::DecoderStats;
 use crate::{Command, PipelineEvent, Shared};
@@ -35,12 +36,12 @@ fn stopped(shared: &Shared) -> bool {
 
 /// Feeds a stream's [`DecoderStats`], if the pipeline keeps them.
 #[derive(Clone, Copy)]
-struct Meter<'a>(Option<&'a DecoderStats>);
+pub(crate) struct Meter<'a>(pub(crate) Option<&'a DecoderStats>);
 
 impl Meter<'_> {
     /// Runs a decoder call, adding its duration to the decode time and
     /// counting a failure as an error.
-    fn call<T, E>(self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    pub(crate) fn call<T, E>(self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let start = Instant::now();
         let result = f();
         if let Some(s) = self.0 {
@@ -52,13 +53,13 @@ impl Meter<'_> {
         result
     }
 
-    fn packet(self) {
+    pub(crate) fn packet(self) {
         if let Some(s) = self.0 {
             s.packet();
         }
     }
 
-    fn frame(self) {
+    pub(crate) fn frame(self) {
         if let Some(s) = self.0 {
             s.frame();
         }
@@ -270,21 +271,18 @@ fn write_all(shared: &Shared, sink: &mut dyn AudioSink, mut data: &[f32], genera
 /// Decodes video into the frame queue, implementing exact seeking.
 pub(crate) fn video(
     shared: &Shared,
-    mut decoder: Box<dyn VideoDecoder>,
+    mut decoding: VideoDecoding,
     events: &mpsc::Sender<PipelineEvent>,
 ) {
     let Some(queue) = shared.video_q.as_ref() else {
         return;
     };
-    let report = |message: String| {
-        let _ = events.send(PipelineEvent::DecodeError {
-            media: MediaType::Video,
-            message,
-        });
-    };
     let stats = shared.video_stats.as_ref();
-    let meter = Meter(stats);
-    let mut seen = None;
+    let out = Output {
+        meter: Meter(stats),
+        stats,
+        events,
+    };
     let mut seek = SeekFilter::new(Duration::ZERO);
     seek.active = false;
 
@@ -293,51 +291,29 @@ pub(crate) fn video(
         if generation < current(shared) {
             continue;
         }
-        let at_eof = match item {
-            Item::Flush { target, .. } => {
-                decoder.flush();
-                seek = SeekFilter::new(target);
-                continue;
-            }
-            Item::Packet { packet, .. } => {
-                meter.packet();
-                if let Err(e) = meter.call(|| decoder.send_packet(&packet)) {
-                    report(e.to_string());
+        // Frames of a superseded generation are refused by the queue; the
+        // rest of the batch is then dropped too.
+        let mut stale = false;
+        let mut emit = |frame: VideoFrame| {
+            for f in seek.accept(frame) {
+                if stale || !shared.frames.push(generation, f, shared) {
+                    stale = true;
                 }
-                false
-            }
-            Item::Eof { .. } => {
-                if let Err(e) = meter.call(|| decoder.send_eof()) {
-                    report(e.to_string());
-                }
-                true
             }
         };
-        loop {
-            match meter.call(|| decoder.receive_frame()) {
-                Ok(Some(frame)) => {
-                    meter.frame();
-                    if let Some(s) = stats {
-                        s.video_frame(&frame, &mut seen);
-                    }
-                    for f in seek.accept(frame) {
-                        if !shared.frames.push(generation, f, shared) {
-                            break;
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    report(e.to_string());
-                    break;
-                }
+        match item {
+            Item::Flush { target, .. } => {
+                decoding.flush();
+                seek = SeekFilter::new(target);
             }
-        }
-        if at_eof {
-            if let Some(f) = seek.finish() {
-                shared.frames.push(generation, f, shared);
+            Item::Packet { packet, .. } => decoding.packet(packet, &out, &mut emit),
+            Item::Eof { .. } => {
+                decoding.eof(&out, &mut emit);
+                if let Some(f) = seek.finish() {
+                    shared.frames.push(generation, f, shared);
+                }
+                shared.video_done.store(generation, Ordering::Release);
             }
-            shared.video_done.store(generation, Ordering::Release);
         }
     }
 }
