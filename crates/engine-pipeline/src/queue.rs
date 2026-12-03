@@ -52,7 +52,7 @@ impl Item {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // A poisoned lock means another pipeline thread panicked while holding
     // it. The data (a queue) is still structurally valid, so keep going
     // rather than cascading the panic.

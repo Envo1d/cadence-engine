@@ -189,7 +189,7 @@ fn wait(cond: impl Fn() -> bool) {
 fn audio_only_file_reaches_the_sink_resampled() {
     let (p, state) = open("sine-8k-s16.wav", true);
     assert!(p.video_stream().is_none());
-    assert_eq!(p.audio_stream().map(|a| a.backend), Some("pcm"));
+    assert_eq!(p.audio_decoder().map(|a| a.backend), Some("pcm"));
     wait(|| p.audio_finished());
     let s = state.lock().map(|s| (s.samples_since_flush, s.finished));
     // 1 s of 8 kHz audio becomes exactly 1 s at 48 kHz, stereo.
@@ -199,9 +199,14 @@ fn audio_only_file_reaches_the_sink_resampled() {
 #[test]
 fn video_frames_arrive_in_presentation_order() {
     let (p, state) = open("h264-aac.mp4", true);
-    assert_eq!(p.video_stream().map(|v| v.backend), Some("fake-video"));
+    assert_eq!(p.video_decoder().map(|v| v.backend), Some("fake-video"));
     let frames = drain_frames(&p);
     assert_eq!(frames.len(), 25);
+    let decoder = p.video_decoder();
+    assert_eq!(
+        decoder.map(|d| (d.packets, d.frames, d.errors, d.pixel_format)),
+        Some((25, 25, 0, Some(PixelFormat::Nv12)))
+    );
     assert!(frames.windows(2).all(|w| w[0] < w[1]), "{frames:?}");
     assert!((frames[0] - 0.0).abs() < 1e-9);
     wait(|| p.audio_finished());

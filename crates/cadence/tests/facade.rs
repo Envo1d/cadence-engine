@@ -52,10 +52,19 @@ fn plays_h264_to_the_end_with_gpu_frames() {
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let backend = p.video_stream().map(|s| s.backend);
-    println!(
-        "backend {backend:?}, gpu frames {gpu_frames}, stats {:?}",
-        p.stats()
+    let Some(decoder) = p.video_decoder() else {
+        panic!("no video decoder");
+    };
+    println!("{decoder}; gpu frames {gpu_frames}, stats {:?}", p.stats());
+    let backend = Some(decoder.backend);
+    assert_eq!(
+        (decoder.packets, decoder.frames, decoder.errors),
+        (25, 25, 0)
+    );
+    assert_eq!(decoder.pixel_format, Some(cadence::PixelFormat::Nv12));
+    assert_eq!(
+        decoder.gpu_frames,
+        Some(p.gpu().is_some() && decoder.kind == cadence::BackendKind::Hardware)
     );
     assert!(last.is_some_and(|t| (t.as_secs_f64() - 0.96).abs() < 1e-6));
     if p.gpu().is_some() && backend == Some("media-foundation-d3d11") {

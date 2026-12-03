@@ -39,12 +39,13 @@ use std::time::{Duration, Instant};
 use audio_output::{AudioOutput, OutputConfig, OutputError};
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Timestamp};
-use engine_pipeline::{ActiveStream, Pipeline, PipelineConfig, PipelineError, PipelineEvent};
+use engine_media::StreamInfo;
+use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
 
 pub use engine_io::Source;
-pub use engine_pipeline::ActiveStream as StreamDecoder;
+pub use engine_pipeline::DecoderInfo;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -274,12 +275,26 @@ impl Player {
         self.pipeline.duration()
     }
 
-    pub fn audio_stream(&self) -> Option<&ActiveStream> {
+    /// The audio stream being played, if any.
+    pub fn audio_stream(&self) -> Option<&StreamInfo> {
         self.pipeline.audio_stream()
     }
 
-    pub fn video_stream(&self) -> Option<&ActiveStream> {
+    /// The video stream being played, if any.
+    pub fn video_stream(&self) -> Option<&StreamInfo> {
         self.pipeline.video_stream()
+    }
+
+    /// Which backend decodes the audio, with counters (see [`DecoderInfo`]).
+    pub fn audio_decoder(&self) -> Option<DecoderInfo> {
+        self.pipeline.audio_decoder()
+    }
+
+    /// Which backend decodes the video: hardware or software, pixel format,
+    /// GPU or system memory, frame and error counts, decode time. Its
+    /// `Display` is one line meant for a log.
+    pub fn video_decoder(&self) -> Option<DecoderInfo> {
+        self.pipeline.video_decoder()
     }
 
     /// `true` if sound is playing through a device (as opposed to an
@@ -296,7 +311,7 @@ impl Player {
             .as_ref()
             .map(|f| (f.width, f.height))
             .or_else(|| {
-                let v = self.video_stream()?.info.codec.video()?;
+                let v = self.video_stream()?.codec.video()?;
                 (v.width > 0 && v.height > 0).then_some((v.width, v.height))
             })
     }
@@ -306,7 +321,7 @@ impl Player {
     pub fn display_aspect(&self) -> Option<f64> {
         let declared = self
             .video_stream()
-            .and_then(|s| s.info.codec.video())
+            .and_then(|s| s.codec.video())
             .and_then(|v| Some((v.display_width?, v.display_height?)));
         let (w, h) = declared.or_else(|| self.video_size())?;
         (w > 0 && h > 0).then(|| f64::from(w) / f64::from(h))

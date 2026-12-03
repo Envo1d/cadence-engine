@@ -28,7 +28,10 @@
 //!   flag, wakes every waiting thread and joins them.
 
 mod queue;
+mod stats;
 mod threads;
+
+pub use stats::DecoderInfo;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +47,7 @@ use engine_media::{MediaType, StreamInfo};
 use engine_video::VideoFrame;
 
 use queue::{FrameQueue, PacketQueue};
+use stats::DecoderStats;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
@@ -86,14 +90,6 @@ impl Default for PipelineConfig {
     }
 }
 
-/// A decoder chosen for a stream.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActiveStream {
-    pub info: StreamInfo,
-    pub backend: &'static str,
-    pub kind: BackendKind,
-}
-
 /// Something the caller may want to know about; never blocks the pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineEvent {
@@ -113,6 +109,8 @@ pub(crate) struct Shared {
     pub(crate) audio_q: Option<PacketQueue>,
     pub(crate) video_q: Option<PacketQueue>,
     pub(crate) frames: FrameQueue,
+    pub(crate) audio_stats: Option<DecoderStats>,
+    pub(crate) video_stats: Option<DecoderStats>,
     /// Generation whose audio has fully reached the sink (`u64::MAX`: none).
     pub(crate) audio_done: AtomicU64,
     /// Generation whose last video frame has been queued (`u64::MAX`: none).
@@ -135,8 +133,8 @@ pub struct Pipeline {
     commands: Option<mpsc::Sender<Command>>,
     events: mpsc::Receiver<PipelineEvent>,
     threads: Vec<JoinHandle<()>>,
-    audio: Option<ActiveStream>,
-    video: Option<ActiveStream>,
+    audio: Option<StreamInfo>,
+    video: Option<StreamInfo>,
     duration: Option<Duration>,
 }
 
@@ -208,6 +206,12 @@ impl Pipeline {
                 .as_ref()
                 .map(|_| PacketQueue::new(config.packet_queue)),
             frames: FrameQueue::new(config.frame_queue),
+            audio_stats: audio
+                .as_ref()
+                .map(|(s, o, _)| stats_for(MediaType::Audio, s, o.backend, o.kind)),
+            video_stats: video
+                .as_ref()
+                .map(|(s, o)| stats_for(MediaType::Video, s, o.backend, o.kind)),
             audio_done: AtomicU64::new(u64::MAX),
             video_done: AtomicU64::new(u64::MAX),
         });
@@ -217,16 +221,8 @@ impl Pipeline {
             commands: Some(commands),
             events,
             threads: Vec::new(),
-            audio: audio.as_ref().map(|(s, o, _)| ActiveStream {
-                info: s.clone(),
-                backend: o.backend,
-                kind: o.kind,
-            }),
-            video: video.as_ref().map(|(s, o)| ActiveStream {
-                info: s.clone(),
-                backend: o.backend,
-                kind: o.kind,
-            }),
+            audio: audio.as_ref().map(|(s, _, _)| s.clone()),
+            video: video.as_ref().map(|(s, _)| s.clone()),
             duration,
         };
 
@@ -268,12 +264,25 @@ impl Pipeline {
         Ok(pipeline)
     }
 
-    pub fn audio_stream(&self) -> Option<&ActiveStream> {
+    /// The audio stream being decoded, if any.
+    pub fn audio_stream(&self) -> Option<&StreamInfo> {
         self.audio.as_ref()
     }
 
-    pub fn video_stream(&self) -> Option<&ActiveStream> {
+    /// The video stream being decoded, if any.
+    pub fn video_stream(&self) -> Option<&StreamInfo> {
         self.video.as_ref()
+    }
+
+    /// Which backend decodes the audio stream, with counters.
+    pub fn audio_decoder(&self) -> Option<DecoderInfo> {
+        self.shared.audio_stats.as_ref().map(DecoderStats::snapshot)
+    }
+
+    /// Which backend decodes the video stream (hardware or software, pixel
+    /// format, GPU or system memory), with counters.
+    pub fn video_decoder(&self) -> Option<DecoderInfo> {
+        self.shared.video_stats.as_ref().map(DecoderStats::snapshot)
     }
 
     pub fn duration(&self) -> Option<Duration> {
@@ -389,4 +398,13 @@ impl Drop for Pipeline {
 fn frame_ns(f: &VideoFrame) -> i64 {
     f.pts_timestamp()
         .map_or(i64::MIN, |t| t.rescale(Rational::NANOSECOND).ticks)
+}
+
+fn stats_for(
+    media: MediaType,
+    stream: &StreamInfo,
+    backend: &'static str,
+    kind: BackendKind,
+) -> DecoderStats {
+    DecoderStats::new(media, stream.codec.codec.clone(), backend, kind)
 }

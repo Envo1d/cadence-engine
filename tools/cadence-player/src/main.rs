@@ -296,16 +296,11 @@ mod app {
     }
 
     fn describe(player: &Player) {
-        for (kind, s) in [
-            ("audio", player.audio_stream()),
-            ("video", player.video_stream()),
-        ] {
-            if let Some(s) = s {
-                println!(
-                    "{kind}: #{} {} via {}",
-                    s.info.index, s.info.codec.codec, s.backend
-                );
-            }
+        for info in [player.audio_decoder(), player.video_decoder()]
+            .into_iter()
+            .flatten()
+        {
+            println!("{info}");
         }
         println!(
             "output: {}, frames {}",

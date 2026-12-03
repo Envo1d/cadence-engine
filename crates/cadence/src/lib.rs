@@ -24,12 +24,12 @@
 //! API (`play`, `pause`, `seek`, `position`, `current_frame`, ...) is
 //! available on it.
 
-pub use engine_codec::{HardwarePolicy, Registry};
+pub use engine_codec::{BackendKind, HardwarePolicy, Registry};
 pub use engine_core::{Rational, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
-    AudioMode, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, Source,
-    StreamDecoder,
+    AudioMode, DecoderInfo, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats,
+    Source,
 };
 pub use engine_video::{ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame};
 pub use video_renderer::{Rect, RenderError, fit_rect, output_size};

@@ -111,6 +111,12 @@ impl VideoPlayer {
         self.player.volume()
     }
 
+    /// Which backend decodes the video, with counters; its `Display` is a
+    /// log line.
+    pub fn video_decoder(&self) -> Option<cadence::DecoderInfo> {
+        self.player.video_decoder()
+    }
+
     /// The last frame conversion error, if converting failed (the view
     /// then shows the previous frame).
     pub fn last_error(&self) -> Option<&str> {

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine_audio::{AudioConverter, AudioSink};
 use engine_codec::{AudioDecoder, VideoDecoder};
@@ -12,6 +12,7 @@ use engine_media::MediaType;
 use engine_video::VideoFrame;
 
 use crate::queue::Item;
+use crate::stats::DecoderStats;
 use crate::{Command, PipelineEvent, Shared};
 
 /// How long the audio thread sleeps while the sink is full. A tenth of the
@@ -30,6 +31,38 @@ fn current(shared: &Shared) -> u64 {
 
 fn stopped(shared: &Shared) -> bool {
     shared.stop.load(Ordering::Acquire)
+}
+
+/// Feeds a stream's [`DecoderStats`], if the pipeline keeps them.
+#[derive(Clone, Copy)]
+struct Meter<'a>(Option<&'a DecoderStats>);
+
+impl Meter<'_> {
+    /// Runs a decoder call, adding its duration to the decode time and
+    /// counting a failure as an error.
+    fn call<T, E>(self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let start = Instant::now();
+        let result = f();
+        if let Some(s) = self.0 {
+            s.busy(start.elapsed());
+            if result.is_err() {
+                s.error();
+            }
+        }
+        result
+    }
+
+    fn packet(self) {
+        if let Some(s) = self.0 {
+            s.packet();
+        }
+    }
+
+    fn frame(self) {
+        if let Some(s) = self.0 {
+            s.frame();
+        }
+    }
 }
 
 fn ns(d: Duration) -> Timestamp {
@@ -130,6 +163,7 @@ pub(crate) fn audio(
     let Some(queue) = shared.audio_q.as_ref() else {
         return;
     };
+    let meter = Meter(shared.audio_stats.as_ref());
     let mut converter = match AudioConverter::new(sink.sample_rate(), sink.channels()) {
         Ok(c) => c,
         Err(e) => {
@@ -165,13 +199,14 @@ pub(crate) fn audio(
                 continue;
             }
             Item::Packet { packet, .. } => {
-                if let Err(e) = decoder.send_packet(&packet) {
+                meter.packet();
+                if let Err(e) = meter.call(|| decoder.send_packet(&packet)) {
                     report(e.to_string());
                 }
                 false
             }
             Item::Eof { .. } => {
-                if let Err(e) = decoder.send_eof() {
+                if let Err(e) = meter.call(|| decoder.send_eof()) {
                     report(e.to_string());
                 }
                 true
@@ -179,8 +214,9 @@ pub(crate) fn audio(
         };
         out.clear();
         loop {
-            match decoder.receive_frame() {
+            match meter.call(|| decoder.receive_frame()) {
                 Ok(Some(frame)) => {
+                    meter.frame();
                     let rate = f64::from(frame.sample_rate);
                     let from = (trim.as_secs_f64() * rate).round() as i64;
                     // Encoders pad the last frame; the container's duration
@@ -246,6 +282,9 @@ pub(crate) fn video(
             message,
         });
     };
+    let stats = shared.video_stats.as_ref();
+    let meter = Meter(stats);
+    let mut seen = None;
     let mut seek = SeekFilter::new(Duration::ZERO);
     seek.active = false;
 
@@ -261,21 +300,26 @@ pub(crate) fn video(
                 continue;
             }
             Item::Packet { packet, .. } => {
-                if let Err(e) = decoder.send_packet(&packet) {
+                meter.packet();
+                if let Err(e) = meter.call(|| decoder.send_packet(&packet)) {
                     report(e.to_string());
                 }
                 false
             }
             Item::Eof { .. } => {
-                if let Err(e) = decoder.send_eof() {
+                if let Err(e) = meter.call(|| decoder.send_eof()) {
                     report(e.to_string());
                 }
                 true
             }
         };
         loop {
-            match decoder.receive_frame() {
+            match meter.call(|| decoder.receive_frame()) {
                 Ok(Some(frame)) => {
+                    meter.frame();
+                    if let Some(s) = stats {
+                        s.video_frame(&frame, &mut seen);
+                    }
                     for f in seek.accept(frame) {
                         if !shared.frames.push(generation, f, shared) {
                             break;
