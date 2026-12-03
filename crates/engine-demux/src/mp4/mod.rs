@@ -1,0 +1,257 @@
+//! ISO Base Media File Format (MP4, M4A, MOV) demuxer.
+//!
+//! An MP4 file is a tree of *boxes*. The `moov` box holds the index: for
+//! every track (`trak`) a *sample table* (`stbl`) that lists where each
+//! sample lives in the file, how big it is, its timestamps and whether it is
+//! a keyframe. The media bytes themselves sit in `mdat`.
+//!
+//! Because the index is complete up front, this demuxer reads `moov` into
+//! memory once, flattens each sample table into a `Vec<Sample>`, and then
+//! serves packets by seeking straight to their offsets. Seeking is a binary
+//! search over that table; no scanning of media data is ever needed.
+
+mod boxes;
+mod meta;
+mod track;
+
+use std::io::SeekFrom;
+use std::time::Duration;
+
+use engine_core::Rational;
+use engine_io::{MediaSource, ReadBytesExt};
+use engine_media::{ContainerFormat, MediaType, Packet, StreamInfo, Tags};
+
+use self::boxes::{Boxes, FMT, find, full_box};
+use self::track::Track;
+use crate::{DemuxError, Demuxer, Result};
+
+pub(crate) use self::track::{h264_profile, hevc_profile};
+
+/// The `moov` box is read whole. Real files keep it to a few MiB even for
+/// hours of video; this cap rejects corrupt sizes before allocating.
+const MAX_MOOV_SIZE: u64 = 256 * 1024 * 1024;
+
+pub(crate) struct Mp4Demuxer {
+    source: Box<dyn MediaSource>,
+    tracks: Vec<Track>,
+    streams: Vec<StreamInfo>,
+    tags: Tags,
+    duration: Option<Duration>,
+    /// Next sample index per track.
+    cursors: Vec<usize>,
+}
+
+impl std::fmt::Debug for Mp4Demuxer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mp4Demuxer")
+            .field("streams", &self.streams.len())
+            .field("cursors", &self.cursors)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Mp4Demuxer {
+    pub(crate) fn open(mut source: Box<dyn MediaSource>) -> Result<Self> {
+        let file_len = source.byte_len();
+        let mut moov: Option<Vec<u8>> = None;
+        let mut pos = 0u64;
+        source.seek(SeekFrom::Start(0))?;
+
+        // Walk the top-level boxes, reading only `moov`.
+        loop {
+            if file_len.is_some_and(|l| pos + 8 > l) {
+                break;
+            }
+            source.seek(SeekFrom::Start(pos))?;
+            let Ok(size32) = source.read_u32_be() else {
+                break;
+            };
+            let kind: [u8; 4] = source.read_byte_array()?;
+            let (header, size) = match size32 {
+                0 => (8, file_len.map_or(u64::MAX, |l| l - pos)),
+                1 => (16, source.read_u64_be()?),
+                n => (8, u64::from(n)),
+            };
+            if size < header {
+                return Err(DemuxError::invalid(
+                    FMT,
+                    "top-level box smaller than its header",
+                ));
+            }
+            match &kind {
+                b"moov" => {
+                    let body = size - header;
+                    if body > MAX_MOOV_SIZE {
+                        return Err(DemuxError::invalid(FMT, "moov box is implausibly large"));
+                    }
+                    moov = Some(source.read_vec(body)?);
+                }
+                b"moof" => {
+                    return Err(DemuxError::unsupported(FMT, "fragmented MP4 (moof)"));
+                }
+                _ => {}
+            }
+            pos = match pos.checked_add(size) {
+                Some(p) => p,
+                None => break,
+            };
+        }
+        let moov = moov.ok_or_else(|| DemuxError::invalid(FMT, "no moov box"))?;
+        if find(&moov, b"mvex")?.is_some() {
+            return Err(DemuxError::unsupported(FMT, "fragmented MP4 (mvex)"));
+        }
+
+        let (movie_timescale, movie_duration) = match find(&moov, b"mvhd")? {
+            Some(mvhd) => {
+                let (v, _, mut r) = full_box(mvhd)?;
+                if v == 1 {
+                    r.skip(16)?;
+                    (r.u32_be()?, r.u64_be()?)
+                } else {
+                    r.skip(8)?;
+                    (r.u32_be()?, u64::from(r.u32_be()?))
+                }
+            }
+            None => (0, 0),
+        };
+
+        let mut tracks = Vec::new();
+        for b in Boxes::new(&moov) {
+            let (kind, payload) = b?;
+            if &kind == b"trak" {
+                if let Some(t) = track::parse_trak(payload, tracks.len(), movie_timescale)? {
+                    tracks.push(t);
+                }
+            }
+        }
+        if tracks.is_empty() {
+            return Err(DemuxError::invalid(FMT, "no playable tracks"));
+        }
+        mark_defaults(&mut tracks);
+
+        let tags = meta::parse_movie_tags(&moov)?;
+        let duration = Rational::per_second(u64::from(movie_timescale))
+            .filter(|_| movie_duration > 0 && movie_duration != u64::from(u32::MAX))
+            .and_then(|tb| tb.ticks_to_duration(i64::try_from(movie_duration).ok()?))
+            .or_else(|| tracks.iter().filter_map(|t| t.info.duration_as()).max());
+
+        let streams = tracks.iter().map(|t| t.info.clone()).collect();
+        let cursors = vec![0; tracks.len()];
+        Ok(Self {
+            source,
+            tracks,
+            streams,
+            tags,
+            duration,
+            cursors,
+        })
+    }
+
+    /// The track that drives seeking: the first video track, else the first track.
+    fn reference_track(&self) -> usize {
+        self.tracks
+            .iter()
+            .position(|t| t.info.media_type == MediaType::Video)
+            .unwrap_or(0)
+    }
+}
+
+/// MP4 has no "default track" flag that players honour consistently; treat
+/// the first track of each media type as the default.
+fn mark_defaults(tracks: &mut [Track]) {
+    let mut seen = Vec::new();
+    for t in tracks {
+        if !seen.contains(&t.info.media_type) {
+            seen.push(t.info.media_type);
+            t.info.is_default = true;
+        }
+    }
+}
+
+impl Demuxer for Mp4Demuxer {
+    fn format(&self) -> ContainerFormat {
+        ContainerFormat::Mp4
+    }
+
+    fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    fn tags(&self) -> &Tags {
+        &self.tags
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        self.duration
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        // Serve samples in file order: pick the track whose next sample has
+        // the lowest byte offset. This matches the interleaving the muxer
+        // chose and keeps reads mostly sequential.
+        let next = self
+            .tracks
+            .iter()
+            .zip(&self.cursors)
+            .enumerate()
+            .filter_map(|(i, (t, &c))| t.samples.get(c).map(|s| (i, *s)))
+            .min_by_key(|(_, s)| s.offset);
+        let Some((ti, sample)) = next else {
+            return Ok(None);
+        };
+        self.cursors[ti] += 1;
+
+        self.source.seek(SeekFrom::Start(sample.offset))?;
+        let data = self.source.read_vec(u64::from(sample.size))?;
+        let info = &self.tracks[ti].info;
+        Ok(Some(Packet {
+            stream_index: ti,
+            pts: Some(sample.pts),
+            dts: Some(sample.dts),
+            duration: Some(i64::from(sample.duration)),
+            time_base: info.time_base,
+            is_keyframe: sample.keyframe,
+            byte_pos: Some(sample.offset),
+            data,
+        }))
+    }
+
+    fn seek(&mut self, target: Duration) -> Result<()> {
+        let rt = self.reference_track();
+        let reference = &self.tracks[rt];
+        let ticks = reference.info.time_base.duration_to_ticks(target);
+
+        // Last sample whose decode time is at or before the target, then back
+        // to the keyframe that starts its group of pictures.
+        let samples = &reference.samples;
+        let at = samples.partition_point(|s| s.dts <= ticks);
+        if at == samples.len()
+            && ticks >= samples.last().map_or(0, |s| s.dts + i64::from(s.duration))
+        {
+            for (i, t) in self.tracks.iter().enumerate() {
+                self.cursors[i] = t.samples.len();
+            }
+            return Ok(());
+        }
+        let mut k = at.saturating_sub(1);
+        while k > 0 && !samples[k].keyframe {
+            k -= 1;
+        }
+        let anchor = samples[k].dts;
+        let anchor_tb = reference.info.time_base;
+        self.cursors[rt] = k;
+
+        for (i, t) in self.tracks.iter().enumerate() {
+            if i == rt {
+                continue;
+            }
+            let local = engine_core::rescale(anchor, anchor_tb, t.info.time_base);
+            let at = t.samples.partition_point(|s| s.dts <= local);
+            self.cursors[i] = at.saturating_sub(1);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

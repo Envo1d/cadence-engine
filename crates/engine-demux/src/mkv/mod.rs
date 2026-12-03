@@ -1,0 +1,857 @@
+//! Matroska and WebM demuxer (RFC 9559).
+//!
+//! Matroska is built on EBML, a binary XML-like format. The file is one
+//! `Segment` holding level-1 elements: `Info` (timestamp scale, duration),
+//! `Tracks`, optional `Cues` (a seek index) and `Tags`, and a long run of
+//! `Cluster`s carrying the media. Each cluster has a base timestamp and a
+//! list of blocks; a block holds one frame (or several, "laced") of one
+//! track, timestamped relative to its cluster.
+//!
+//! Unlike MP4, there is no complete per-frame index, so packets are read by
+//! walking clusters sequentially. To also support live-written files whose
+//! clusters have an *unknown size*, the reader does not recurse into
+//! clusters: it reads elements one after another, treating `Cluster` as a
+//! marker that resets the cluster timestamp and descending into its children
+//! as if they were siblings.
+
+mod ebml;
+mod ids;
+mod tracks;
+
+use std::collections::{HashMap, VecDeque};
+use std::io::SeekFrom;
+use std::time::Duration;
+
+use engine_core::Rational;
+use engine_io::{MediaSource, ReadBytesExt};
+use engine_media::{ContainerFormat, MediaType, Packet, StreamInfo, TagKey, Tags};
+
+use self::ebml::{Elements, FMT, float, read_id, read_size, string, uint, vint};
+use self::ids::*;
+use self::tracks::{ContentEncoding, TrackEntry};
+use crate::{DemuxError, Demuxer, Result};
+
+/// Header elements (Info, Tracks, Tags, Cues) are read into memory whole.
+const MAX_HEADER_ELEMENT: u64 = 64 * 1024 * 1024;
+/// Largest single block accepted; a 4K intra frame is a few MiB.
+const MAX_BLOCK_SIZE: u64 = 256 * 1024 * 1024;
+const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct CuePoint {
+    /// In segment ticks (TimestampScale units).
+    time: u64,
+    track: u64,
+    /// Relative to the start of the segment data.
+    cluster_pos: u64,
+}
+
+pub(crate) struct MkvDemuxer {
+    source: Box<dyn MediaSource>,
+    format: ContainerFormat,
+    streams: Vec<StreamInfo>,
+    tracks: Vec<TrackEntry>,
+    /// Matroska track number to stream index.
+    by_number: HashMap<u64, usize>,
+    tags: Tags,
+    duration: Option<Duration>,
+    time_base: Rational,
+    segment_start: u64,
+    segment_end: Option<u64>,
+    first_cluster: Option<u64>,
+    cues: Vec<CuePoint>,
+    cluster_ts: Option<i64>,
+    pending: VecDeque<Packet>,
+    /// Set after a cue-based seek: `(stream index, keyframe time)`. Packets
+    /// that end before the keyframe are dropped until the keyframe arrives.
+    skip_until: Option<(usize, i64)>,
+}
+
+impl std::fmt::Debug for MkvDemuxer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MkvDemuxer")
+            .field("format", &self.format)
+            .field("streams", &self.streams.len())
+            .field("cues", &self.cues.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Raw header elements collected before the first cluster.
+#[derive(Default)]
+struct Header {
+    info: Option<Vec<u8>>,
+    tracks: Option<Vec<u8>>,
+    tags: Option<Vec<u8>>,
+    cues: Option<Vec<u8>>,
+    seek_head: Vec<(u32, u64)>,
+}
+
+impl MkvDemuxer {
+    pub(crate) fn open(mut source: Box<dyn MediaSource>) -> Result<Self> {
+        source.seek(SeekFrom::Start(0))?;
+        let file_len = source.byte_len();
+
+        // --- EBML header
+        if read_id(&mut *source)? != EBML {
+            return Err(DemuxError::invalid(FMT, "missing EBML header"));
+        }
+        let size = read_size(&mut *source)?
+            .ok_or_else(|| DemuxError::invalid(FMT, "EBML header of unknown size"))?;
+        let ebml_header = source.read_vec(size.min(4096))?;
+        let mut format = ContainerFormat::Matroska;
+        for el in Elements::new(&ebml_header) {
+            let (id, body) = el?;
+            if id == DOC_TYPE {
+                format = match string(body).as_str() {
+                    "webm" => ContainerFormat::WebM,
+                    "matroska" => ContainerFormat::Matroska,
+                    other => {
+                        return Err(DemuxError::unsupported(FMT, format!("DocType '{other}'")));
+                    }
+                };
+            }
+        }
+
+        // --- Segment
+        // Skip anything (e.g. Void) between the EBML header and the Segment.
+        let (segment_start, segment_end) = loop {
+            let id = read_id(&mut *source)?;
+            let size = read_size(&mut *source)?;
+            if id == SEGMENT {
+                let start = source.position()?;
+                let end = size.map(|s| start + s);
+                break (
+                    start,
+                    end.or(file_len).map(|e| file_len.map_or(e, |l| e.min(l))),
+                );
+            }
+            let size = size
+                .ok_or_else(|| DemuxError::invalid(FMT, "unknown-size element before Segment"))?;
+            source.skip(size)?;
+        };
+
+        // --- Level-1 elements up to the first cluster
+        let mut header = Header::default();
+        let mut first_cluster = None;
+        let mut pos = segment_start;
+        loop {
+            if segment_end.is_some_and(|e| pos >= e) {
+                break;
+            }
+            source.seek(SeekFrom::Start(pos))?;
+            let Ok(id) = read_id(&mut *source) else { break };
+            let Ok(size) = read_size(&mut *source) else {
+                break;
+            };
+            if id == CLUSTER {
+                first_cluster = Some(pos);
+                break;
+            }
+            let size = size.ok_or_else(|| {
+                DemuxError::invalid(FMT, format!("unknown-size level-1 element {id:#x}"))
+            })?;
+            Self::collect(&mut *source, id, size, &mut header)?;
+            pos = source.position()? + if Self::is_collected(id) { 0 } else { size };
+        }
+
+        // Cues and Tags are usually written after the clusters; the SeekHead
+        // tells where. Read them now so seeking and tags work.
+        for (target, rel) in header.seek_head.clone() {
+            let wanted = match target {
+                CUES => header.cues.is_none(),
+                TAGS => header.tags.is_none(),
+                TRACKS => header.tracks.is_none(),
+                INFO => header.info.is_none(),
+                _ => false,
+            };
+            let abs = segment_start + rel;
+            if !wanted || file_len.is_some_and(|l| abs >= l) {
+                continue;
+            }
+            source.seek(SeekFrom::Start(abs))?;
+            let id = read_id(&mut *source)?;
+            if id != target {
+                continue; // stale SeekHead entry: ignore rather than fail
+            }
+            if let Some(size) = read_size(&mut *source)? {
+                Self::collect(&mut *source, id, size, &mut header)?;
+            }
+        }
+
+        // --- Info
+        let mut timestamp_scale = DEFAULT_TIMESTAMP_SCALE;
+        let mut duration_ticks = None;
+        let mut tags = Tags::new();
+        let mut writing_app = None;
+        if let Some(info) = &header.info {
+            for el in Elements::new(info) {
+                let (id, body) = el?;
+                match id {
+                    TIMESTAMP_SCALE => timestamp_scale = uint(body)?.max(1),
+                    DURATION => duration_ticks = Some(float(body)?),
+                    TITLE => tags.push(TagKey::Title, string(body)),
+                    WRITING_APP => writing_app = Some(string(body)),
+                    MUXING_APP if writing_app.is_none() => {
+                        writing_app = Some(string(body));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let time_base = Rational::new(timestamp_scale, 1_000_000_000)
+            .ok_or_else(|| DemuxError::invalid(FMT, "zero timestamp scale"))?;
+        let duration = duration_ticks
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| Duration::from_secs_f64(d * timestamp_scale as f64 / 1e9));
+
+        // --- Tracks
+        let tracks_raw = header
+            .tracks
+            .as_deref()
+            .ok_or_else(|| DemuxError::invalid(FMT, "no Tracks element"))?;
+        let tracks = tracks::parse_tracks(tracks_raw)?;
+        if tracks.is_empty() {
+            return Err(DemuxError::invalid(FMT, "no tracks"));
+        }
+
+        let mut streams = Vec::with_capacity(tracks.len());
+        let mut by_number = HashMap::new();
+        for (i, t) in tracks.iter().enumerate() {
+            let mut s = StreamInfo::new(i, t.codec.clone(), time_base);
+            s.container_id = t.number;
+            s.media_type = t.media_type;
+            s.language = t.language.clone();
+            s.title = t.name.clone();
+            s.is_default = t.is_default;
+            if t.media_type == MediaType::Video {
+                s.frame_rate = t
+                    .default_duration_ns
+                    .and_then(|d| Rational::new(1_000_000_000, d));
+            }
+            by_number.insert(t.number, i);
+            streams.push(s);
+        }
+
+        // --- Tags
+        if let Some(raw) = &header.tags {
+            parse_tags(raw, &tracks, &mut tags, &mut streams)?;
+        }
+        if tags.get(&TagKey::Encoder).is_none() {
+            if let Some(app) = writing_app {
+                tags.push(TagKey::Encoder, app);
+            }
+        }
+
+        // --- Cues
+        let cues = match &header.cues {
+            Some(raw) => parse_cues(raw)?,
+            None => Vec::new(),
+        };
+
+        if let Some(fc) = first_cluster {
+            source.seek(SeekFrom::Start(fc))?;
+        }
+        Ok(Self {
+            source,
+            format,
+            streams,
+            tracks,
+            by_number,
+            tags,
+            duration,
+            time_base,
+            segment_start,
+            segment_end,
+            first_cluster,
+            cues,
+            cluster_ts: None,
+            pending: VecDeque::new(),
+            skip_until: None,
+        })
+    }
+
+    fn is_collected(id: u32) -> bool {
+        matches!(id, INFO | TRACKS | TAGS | CUES | SEEK_HEAD)
+    }
+
+    /// Reads a header element body into `header` if it is one we need,
+    /// leaving the source positioned after it; otherwise leaves the source
+    /// right after the element header.
+    fn collect(src: &mut dyn MediaSource, id: u32, size: u64, header: &mut Header) -> Result<()> {
+        if !Self::is_collected(id) {
+            return Ok(());
+        }
+        if size > MAX_HEADER_ELEMENT {
+            return Err(DemuxError::invalid(
+                FMT,
+                format!("element {id:#x} is implausibly large"),
+            ));
+        }
+        let body = src.read_vec(size)?;
+        match id {
+            INFO => header.info = Some(body),
+            TRACKS => header.tracks = Some(body),
+            TAGS => header.tags = Some(body),
+            CUES => header.cues = Some(body),
+            SEEK_HEAD => {
+                for el in Elements::new(&body) {
+                    let (eid, seek) = el?;
+                    if eid != SEEK {
+                        continue;
+                    }
+                    let (mut target, mut position) = (None, None);
+                    for el in Elements::new(seek) {
+                        let (sid, v) = el?;
+                        match sid {
+                            SEEK_ID => target = u32::try_from(uint(v)?).ok(),
+                            SEEK_POSITION => position = Some(uint(v)?),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(t), Some(p)) = (target, position) {
+                        header.seek_head.push((t, p));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Decodes a block (from a SimpleBlock or a BlockGroup) into packets.
+    fn push_block(
+        &mut self,
+        block: &[u8],
+        byte_pos: u64,
+        keyframe_hint: Option<bool>,
+        block_duration: Option<u64>,
+    ) -> Result<()> {
+        let (track_number, n) = vint(block)?;
+        if block.len() < n + 3 {
+            return Err(DemuxError::invalid(FMT, "truncated block header"));
+        }
+        let Some(&stream_index) = self.by_number.get(&track_number) else {
+            return Ok(()); // block for an undeclared track: skip
+        };
+        let rel = i64::from(i16::from_be_bytes([block[n], block[n + 1]]));
+        let flags = block[n + 2];
+        let payload = &block[n + 3..];
+        let cluster_ts = self
+            .cluster_ts
+            .ok_or_else(|| DemuxError::invalid(FMT, "block before cluster timestamp"))?;
+        let track = &self.tracks[stream_index];
+        let delay = engine_core::rescale(
+            i64::try_from(track.codec_delay_ns).unwrap_or(0),
+            Rational::NANOSECOND,
+            self.time_base,
+        );
+        let pts = cluster_ts + rel - delay;
+        let keyframe = keyframe_hint.unwrap_or(flags & 0x80 != 0);
+
+        if let ContentEncoding::Unsupported(what) = &track.encoding {
+            return Err(DemuxError::unsupported(
+                FMT,
+                format!("track content encoding: {what}"),
+            ));
+        }
+        let default_dur = track
+            .default_duration_ns
+            .map(|ns| engine_core::rescale(ns as i64, Rational::NANOSECOND, self.time_base));
+
+        let frames = split_lacing(payload, (flags >> 1) & 0x03)?;
+        let count = frames.len();
+        for (k, frame) in frames.into_iter().enumerate() {
+            let data = match &track.encoding {
+                ContentEncoding::HeaderStripping(prefix) => {
+                    let mut d = Vec::with_capacity(prefix.len() + frame.len());
+                    d.extend_from_slice(prefix);
+                    d.extend_from_slice(frame);
+                    d
+                }
+                _ => frame.to_vec(),
+            };
+            let frame_pts = match (k, default_dur) {
+                (0, _) => Some(pts),
+                (k, Some(d)) => Some(pts + d * k as i64),
+                (_, None) => None,
+            };
+            let duration = match (count, block_duration) {
+                (1, Some(d)) => i64::try_from(d).ok(),
+                _ => default_dur,
+            };
+            self.pending.push_back(Packet {
+                stream_index,
+                pts: frame_pts,
+                dts: None,
+                duration,
+                time_base: self.time_base,
+                is_keyframe: keyframe,
+                byte_pos: Some(byte_pos),
+                data,
+            });
+        }
+        Ok(())
+    }
+
+    fn reference_track(&self) -> Option<u64> {
+        self.tracks
+            .iter()
+            .find(|t| t.media_type == MediaType::Video)
+            .or_else(|| self.tracks.first())
+            .map(|t| t.number)
+    }
+
+    /// Without cues: walk cluster headers from the first cluster and return
+    /// the position of the last cluster starting at or before `target`.
+    fn scan_for_cluster(&mut self, target: i64) -> Result<Option<u64>> {
+        let Some(mut pos) = self.first_cluster else {
+            return Ok(None);
+        };
+        let mut best = pos;
+        loop {
+            if self.segment_end.is_some_and(|e| pos >= e) {
+                break;
+            }
+            self.source.seek(SeekFrom::Start(pos))?;
+            let Ok(id) = read_id(&mut *self.source) else {
+                break;
+            };
+            let Ok(size) = read_size(&mut *self.source) else {
+                break;
+            };
+            let Some(size) = size else { break }; // unknown size: cannot skip
+            if id == CLUSTER {
+                let body_start = self.source.position()?;
+                // ClusterTimestamp is required to be the first child in practice.
+                let ts = match (read_id(&mut *self.source), read_size(&mut *self.source)) {
+                    (Ok(CLUSTER_TIMESTAMP), Ok(Some(n))) if n <= 8 => {
+                        Some(uint(&self.source.read_vec(n)?)?)
+                    }
+                    _ => None,
+                };
+                match ts {
+                    Some(ts) if ts as i64 <= target => best = pos,
+                    Some(_) => break,
+                    None => {}
+                }
+                pos = body_start + size;
+            } else {
+                pos = self.source.position()? + size;
+            }
+        }
+        Ok(Some(best))
+    }
+}
+
+/// Splits a block payload into frames according to its lacing mode
+/// (RFC 9559 §10.3): 0 none, 1 Xiph, 2 fixed-size, 3 EBML.
+fn split_lacing(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>> {
+    if lacing == 0 {
+        return Ok(vec![payload]);
+    }
+    let (&count_minus_one, mut rest) = payload
+        .split_first()
+        .ok_or_else(|| DemuxError::invalid(FMT, "laced block without frame count"))?;
+    let count = usize::from(count_minus_one) + 1;
+    let mut sizes = Vec::with_capacity(count);
+    match lacing {
+        1 => {
+            for _ in 0..count - 1 {
+                let mut size = 0usize;
+                loop {
+                    let (&b, r) = rest
+                        .split_first()
+                        .ok_or_else(|| DemuxError::invalid(FMT, "truncated Xiph lacing"))?;
+                    rest = r;
+                    size += usize::from(b);
+                    if b != 0xFF {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+        }
+        2 => {
+            if rest.len() % count != 0 {
+                return Err(DemuxError::invalid(
+                    FMT,
+                    "fixed lacing with uneven frame sizes",
+                ));
+            }
+            sizes.resize(count - 1, rest.len() / count);
+        }
+        _ => {
+            let (first, n) = vint(rest)?;
+            rest = &rest[n..];
+            let mut prev =
+                i64::try_from(first).map_err(|_| DemuxError::invalid(FMT, "lace size"))?;
+            sizes.push(prev as usize);
+            for _ in 1..count - 1 {
+                let (raw, n) = vint(rest)?;
+                rest = &rest[n..];
+                // Signed VINT: subtract the bias 2^(7n-1) - 1.
+                let bias = (1i64 << (7 * n - 1)) - 1;
+                prev += raw as i64 - bias;
+                if prev < 0 {
+                    return Err(DemuxError::invalid(FMT, "negative EBML lace size"));
+                }
+                sizes.push(prev as usize);
+            }
+        }
+    }
+    let mut frames = Vec::with_capacity(count);
+    for size in sizes {
+        if size > rest.len() {
+            return Err(DemuxError::invalid(FMT, "lace sizes exceed block"));
+        }
+        let (f, r) = rest.split_at(size);
+        frames.push(f);
+        rest = r;
+    }
+    frames.push(rest);
+    Ok(frames)
+}
+
+fn parse_cues(raw: &[u8]) -> Result<Vec<CuePoint>> {
+    let mut cues = Vec::new();
+    for el in Elements::new(raw) {
+        let (id, body) = el?;
+        if id != CUE_POINT {
+            continue;
+        }
+        let mut time = None;
+        for el in Elements::new(body) {
+            let (id, body) = el?;
+            match id {
+                CUE_TIME => time = Some(uint(body)?),
+                CUE_TRACK_POSITIONS => {
+                    let (mut track, mut pos) = (None, None);
+                    for el in Elements::new(body) {
+                        let (id, v) = el?;
+                        match id {
+                            CUE_TRACK => track = Some(uint(v)?),
+                            CUE_CLUSTER_POSITION => pos = Some(uint(v)?),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(time), Some(track), Some(cluster_pos)) = (time, track, pos) {
+                        cues.push(CuePoint {
+                            time,
+                            track,
+                            cluster_pos,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cues.sort_by_key(|c| c.time);
+    Ok(cues)
+}
+
+fn parse_tags(
+    raw: &[u8],
+    tracks: &[TrackEntry],
+    global: &mut Tags,
+    streams: &mut [StreamInfo],
+) -> Result<()> {
+    for el in Elements::new(raw) {
+        let (id, tag) = el?;
+        if id != TAG {
+            continue;
+        }
+        let mut track_uids = Vec::new();
+        let mut simple = Vec::new();
+        for el in Elements::new(tag) {
+            let (id, body) = el?;
+            match id {
+                TARGETS => {
+                    for el in Elements::new(body) {
+                        let (id, v) = el?;
+                        if id == TAG_TRACK_UID {
+                            track_uids.push(uint(v)?);
+                        }
+                    }
+                }
+                SIMPLE_TAG => {
+                    let (mut name, mut value) = (None, None);
+                    for el in Elements::new(body) {
+                        let (id, v) = el?;
+                        match id {
+                            TAG_NAME => name = Some(string(v)),
+                            TAG_STRING => value = Some(string(v)),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(n), Some(v)) = (name, value) {
+                        simple.push((n, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        track_uids.retain(|&u| u != 0);
+        for (name, value) in simple {
+            if track_uids.is_empty() {
+                global.push(tag_key(&name), value);
+                continue;
+            }
+            for uid in &track_uids {
+                let Some(i) = tracks.iter().position(|t| t.uid == *uid) else {
+                    continue;
+                };
+                let s = &mut streams[i];
+                // mkvmerge and FFmpeg write a per-track DURATION tag
+                // ("HH:MM:SS.nnnnnnnnn"); it is the only per-track duration
+                // Matroska offers without scanning the file.
+                if name.eq_ignore_ascii_case("DURATION") && s.duration.is_none() {
+                    if let Some(d) = parse_hms(&value) {
+                        s.duration = Some(s.time_base.duration_to_ticks(d));
+                    }
+                }
+                s.tags.push(tag_key(&name), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tag_key(name: &str) -> TagKey {
+    match name.to_ascii_uppercase().as_str() {
+        "TITLE" => TagKey::Title,
+        "ARTIST" | "PERFORMER" => TagKey::Artist,
+        "ALBUM" => TagKey::Album,
+        "ALBUM_ARTIST" => TagKey::AlbumArtist,
+        "COMPOSER" => TagKey::Composer,
+        "GENRE" => TagKey::Genre,
+        "DATE_RELEASED" | "DATE_RECORDED" | "DATE" => TagKey::Date,
+        "PART_NUMBER" | "TRACK" => TagKey::TrackNumber,
+        "COMMENT" => TagKey::Comment,
+        "COPYRIGHT" => TagKey::Copyright,
+        "ENCODER" => TagKey::Encoder,
+        _ => TagKey::Other(name.to_owned()),
+    }
+}
+
+/// Parses `HH:MM:SS(.fraction)`.
+fn parse_hms(s: &str) -> Option<Duration> {
+    let mut parts = s.trim().splitn(3, ':');
+    let h: u64 = parts.next()?.parse().ok()?;
+    let m: u64 = parts.next()?.parse().ok()?;
+    let sec = parts.next()?;
+    let (whole, frac) = sec.split_once('.').unwrap_or((sec, ""));
+    let whole: u64 = whole.parse().ok()?;
+    let frac_digits: String = frac.chars().take(9).collect();
+    let nanos: u32 = if frac_digits.is_empty() {
+        0
+    } else {
+        format!("{frac_digits:0<9}").parse().ok()?
+    };
+    Some(Duration::new(h * 3600 + m * 60 + whole, nanos))
+}
+
+impl Demuxer for MkvDemuxer {
+    fn format(&self) -> ContainerFormat {
+        self.format
+    }
+
+    fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    fn tags(&self) -> &Tags {
+        &self.tags
+    }
+
+    fn duration(&self) -> Option<Duration> {
+        self.duration
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            let Some(p) = self.next_packet()? else {
+                return Ok(None);
+            };
+            let Some((stream, key_time)) = self.skip_until else {
+                return Ok(Some(p));
+            };
+            let pts = p.pts.unwrap_or(i64::MIN);
+            if p.stream_index == stream {
+                if p.is_keyframe && pts >= key_time {
+                    self.skip_until = None;
+                    return Ok(Some(p));
+                }
+            } else if pts.saturating_add(p.duration.unwrap_or(0)) > key_time {
+                return Ok(Some(p));
+            }
+        }
+    }
+
+    fn seek(&mut self, target: Duration) -> Result<()> {
+        self.seek_impl(target)
+    }
+}
+
+impl MkvDemuxer {
+    /// Reads the next packet in file order, without seek filtering.
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            if let Some(p) = self.pending.pop_front() {
+                return Ok(Some(p));
+            }
+            let pos = self.source.position()?;
+            if self.segment_end.is_some_and(|e| pos >= e) {
+                return Ok(None);
+            }
+            // A clean end of file between elements is the normal end.
+            let id = match read_id(&mut *self.source) {
+                Ok(id) => id,
+                Err(DemuxError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
+            let size = read_size(&mut *self.source)?;
+            match (id, size) {
+                (CLUSTER, _) => {
+                    // Descend: the cluster's children follow as a flat list.
+                    self.cluster_ts = None;
+                }
+                (EBML | SEGMENT, _) => return Ok(None), // chained segment: stop
+                (_, None) => {
+                    return Err(DemuxError::invalid(
+                        FMT,
+                        format!("unknown-size element {id:#x}"),
+                    ));
+                }
+                (CLUSTER_TIMESTAMP, Some(n)) => {
+                    let v = uint(&self.source.read_vec(n.min(8))?)?;
+                    self.cluster_ts = Some(i64::try_from(v).unwrap_or(i64::MAX));
+                }
+                (SIMPLE_BLOCK | BLOCK_GROUP, Some(n)) => {
+                    if n > MAX_BLOCK_SIZE {
+                        return Err(DemuxError::invalid(FMT, "block is implausibly large"));
+                    }
+                    let body = self.source.read_vec(n)?;
+                    let body_pos = pos;
+                    if id == SIMPLE_BLOCK {
+                        self.push_block(&body, body_pos, None, None)?;
+                    } else {
+                        let mut block = None;
+                        let mut duration = None;
+                        let mut has_reference = false;
+                        for el in Elements::new(&body) {
+                            let (cid, v) = el?;
+                            match cid {
+                                BLOCK => block = Some(v),
+                                BLOCK_DURATION => duration = Some(uint(v)?),
+                                REFERENCE_BLOCK => has_reference = true,
+                                _ => {}
+                            }
+                        }
+                        if let Some(b) = block {
+                            self.push_block(b, body_pos, Some(!has_reference), duration)?;
+                        }
+                    }
+                }
+                (_, Some(n)) => self.source.skip(n)?,
+            }
+        }
+    }
+
+    fn seek_impl(&mut self, target: Duration) -> Result<()> {
+        self.pending.clear();
+        self.cluster_ts = None;
+        self.skip_until = None;
+        if self.duration.is_some_and(|d| target >= d) {
+            self.source.seek(SeekFrom::End(0))?;
+            return Ok(());
+        }
+        let ticks = self.time_base.duration_to_ticks(target);
+
+        let reference = self.reference_track();
+        let cue = self
+            .cues
+            .iter()
+            .rfind(|c| Some(c.track) == reference && c.time as i64 <= ticks)
+            .or_else(|| self.cues.iter().rfind(|c| c.time as i64 <= ticks))
+            .copied();
+
+        let pos = match cue {
+            Some(c) => {
+                // A cluster can hold many keyframes; skip to the indexed one.
+                if let Some(&i) = self.by_number.get(&c.track) {
+                    self.skip_until = Some((i, i64::try_from(c.time).unwrap_or(i64::MAX)));
+                }
+                Some(self.segment_start + c.cluster_pos)
+            }
+            None if !self.cues.is_empty() => self.first_cluster,
+            None => self.scan_for_cluster(ticks)?,
+        };
+        match pos {
+            Some(p) => {
+                self.source.seek(SeekFrom::Start(p))?;
+            }
+            None => {
+                // No clusters at all: park at the end.
+                self.source.seek(SeekFrom::End(0))?;
+            }
+        }
+
+        // Cues point at clusters, which start with a keyframe of the indexed
+        // track. Packets between the cluster start and the target are still
+        // delivered; the caller decodes and discards them (see the trait docs).
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xiph_lacing() -> Result<()> {
+        // 3 frames: sizes 300 (255+45), 2, remainder 1
+        let mut p = vec![2u8, 255, 45, 2];
+        p.extend(std::iter::repeat_n(7u8, 300));
+        p.extend([8, 8, 9]);
+        let f = split_lacing(&p, 1)?;
+        assert_eq!(
+            f.iter().map(|x| x.len()).collect::<Vec<_>>(),
+            vec![300, 2, 1]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ebml_lacing() -> Result<()> {
+        // 3 frames: 4, 2 (diff -2), remainder 3
+        // first size VINT 0x84; diff -2 as 1-byte signed VINT: raw = -2 + 63 = 61 -> 0x80|61
+        let mut p = vec![2u8, 0x84, 0x80 | 61];
+        p.extend([1, 1, 1, 1, 2, 2, 3, 3, 3]);
+        let f = split_lacing(&p, 3)?;
+        assert_eq!(f.iter().map(|x| x.len()).collect::<Vec<_>>(), vec![4, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_lacing_and_errors() -> Result<()> {
+        let p = [1u8, 1, 2, 3, 4];
+        assert_eq!(split_lacing(&p, 2)?, vec![&[1u8, 2][..], &[3, 4][..]]);
+        assert!(split_lacing(&[1u8, 1, 2, 3], 2).is_err());
+        assert!(split_lacing(&[2u8, 255], 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hms_parsing() {
+        assert_eq!(
+            parse_hms("00:01:02.500000000"),
+            Some(Duration::from_millis(62_500))
+        );
+        assert_eq!(parse_hms("1:00:00"), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_hms("garbage"), None);
+    }
+}

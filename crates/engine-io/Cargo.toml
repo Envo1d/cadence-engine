@@ -1,0 +1,13 @@
+[package]
+name = "engine-io"
+description = "Local file access for cadence-engine: seekable media sources and binary reading helpers. No network I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

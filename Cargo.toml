@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/engine-core",
+    "crates/engine-io",
+    "crates/engine-media",
+    "crates/engine-demux",
+    "crates/engine-metadata",
+    "tools/cadence-probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+engine-core = { path = "crates/engine-core" }
+engine-io = { path = "crates/engine-io" }
+engine-media = { path = "crates/engine-media" }
+engine-demux = { path = "crates/engine-demux" }
+engine-metadata = { path = "crates/engine-metadata" }
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

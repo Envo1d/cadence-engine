@@ -1,0 +1,13 @@
+[package]
+name = "engine-core"
+description = "Foundational types shared by every cadence-engine crate: rational time bases and timestamps."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
