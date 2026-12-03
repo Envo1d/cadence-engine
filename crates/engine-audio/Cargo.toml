@@ -1,6 +1,6 @@
 [package]
 name = "engine-audio"
-description = "Decoded audio representation for cadence-engine (processing and resampling arrive in later steps)."
+description = "Decoded audio for cadence-engine: the f32 frame type, channel mixing, resampling and the lock-free playback ring."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+thiserror.workspace = true
+rubato.workspace = true
 
 [lints]
 workspace = true

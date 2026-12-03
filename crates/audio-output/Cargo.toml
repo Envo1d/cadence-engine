@@ -1,0 +1,18 @@
+[package]
+name = "audio-output"
+description = "Audio device output for cadence-engine via cpal (WASAPI on Windows, CoreAudio on macOS, ALSA/PulseAudio on Linux)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-audio.workspace = true
+engine-sync.workspace = true
+thiserror.workspace = true
+cpal.workspace = true
+
+[lints]
+workspace = true

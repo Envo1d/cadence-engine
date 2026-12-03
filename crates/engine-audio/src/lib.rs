@@ -5,8 +5,23 @@
 //! engine converts at the decoder instead of carrying many sample formats
 //! through the pipeline.
 //!
-//! Resampling, channel mixing and the playback ring buffer join this crate in
-//! step 3.
+//! Around that format the crate provides the building blocks of the audio
+//! path between decoder and sound card:
+//!
+//! * [`ChannelMixer`]: channel count conversion (mono→stereo, 5.1→stereo, ...).
+//! * [`Resampler`]: sample-rate conversion with exact timing.
+//! * [`AudioConverter`]: both of the above, driven by decoder frames.
+//! * [`sample_ring`]: the lock-free hand-off to the real-time audio callback.
+
+mod convert;
+mod mix;
+mod resample;
+mod ring;
+
+pub use convert::AudioConverter;
+pub use mix::ChannelMixer;
+pub use resample::{ResampleError, Resampler};
+pub use ring::{RingConsumer, RingProducer, sample_ring};
 
 use std::time::Duration;
 
@@ -39,6 +54,20 @@ impl AudioFrame {
 
     pub fn pts_timestamp(&self) -> Option<Timestamp> {
         Some(Timestamp::new(self.pts?, self.time_base()?))
+    }
+
+    /// The samples at or after `pts` (in `1/sample_rate` ticks). Used to drop
+    /// encoder pre-roll (negative timestamps) and the part of the first frame
+    /// after a seek that lies before the seek target. A frame without a
+    /// timestamp is returned whole.
+    pub fn samples_from(&self, pts: i64) -> &[f32] {
+        let Some(start) = self.pts else {
+            return &self.samples;
+        };
+        let skip = usize::try_from(pts.saturating_sub(start))
+            .unwrap_or(0)
+            .min(self.frames());
+        &self.samples[skip * usize::from(self.channels)..]
     }
 
     pub fn duration(&self) -> Duration {
@@ -75,5 +104,18 @@ mod tests {
         assert_eq!(f.frames(), 960);
         assert_eq!(f.duration(), Duration::from_millis(20));
         assert_eq!(f.pts_timestamp().map(|t| t.as_secs_f64()), Some(1.0));
+    }
+
+    #[test]
+    fn samples_from_trims_leading_frames() {
+        let f = AudioFrame {
+            pts: Some(-2),
+            sample_rate: 8_000,
+            channels: 2,
+            samples: vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+        };
+        assert_eq!(f.samples_from(0), &[3.0, 3.0, 4.0, 4.0]);
+        assert_eq!(f.samples_from(-10), &f.samples[..]);
+        assert!(f.samples_from(100).is_empty());
     }
 }

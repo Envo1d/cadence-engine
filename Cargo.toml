@@ -9,15 +9,18 @@ members = [
     "crates/engine-audio",
     "crates/engine-video",
     "crates/engine-codec",
+    "crates/engine-sync",
+    "crates/audio-output",
     "crates/platform-windows",
     "tools/cadence-probe",
     "tools/cadence-decode",
+    "tools/cadence-play",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 publish = false
 
@@ -30,11 +33,15 @@ engine-metadata = { path = "crates/engine-metadata" }
 engine-audio = { path = "crates/engine-audio" }
 engine-video = { path = "crates/engine-video" }
 engine-codec = { path = "crates/engine-codec" }
+engine-sync = { path = "crates/engine-sync" }
+audio-output = { path = "crates/audio-output" }
 platform-windows = { path = "crates/platform-windows" }
 thiserror = "2"
 rusty_mp3 = "=1.2.2"
 rusty_aac = "=2.3.0"
 windows = "0.62.2"
+rubato = { version = "5.1.0", default-features = false, features = ["fft_resampler"] }
+cpal = "0.18.2"
 
 [workspace.lints.rust]
 # Platform crates that wrap OS APIs opt back in with `#[allow(unsafe_code)]`

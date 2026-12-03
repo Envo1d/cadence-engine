@@ -1,0 +1,20 @@
+[package]
+name = "cadence-play"
+description = "Plays the audio of a local media file through cadence-engine's output path; a test bed for the clock, resampler and device output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-audio.workspace = true
+engine-codec.workspace = true
+engine-demux.workspace = true
+engine-media.workspace = true
+audio-output.workspace = true
+platform-windows.workspace = true
+
+[lints]
+workspace = true
