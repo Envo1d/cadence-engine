@@ -28,7 +28,7 @@ use std::io::SeekFrom;
 use std::path::Path;
 use std::time::Duration;
 
-use engine_io::{FileSource, MediaSource, ReadBytesExt};
+use engine_io::{FileSource, MediaSource, ReadBytesExt, Source};
 use engine_media::{ContainerFormat, Packet, StreamInfo, Tags};
 
 pub use detect::detect_format;
@@ -74,6 +74,11 @@ pub trait Demuxer: Send + std::fmt::Debug {
 /// Opens a local file and returns a demuxer for its detected format.
 pub fn open_file(path: impl AsRef<Path>) -> Result<Box<dyn Demuxer>> {
     open(Box::new(FileSource::open(path)?))
+}
+
+/// Opens a [`Source`] and returns a demuxer for its detected format.
+pub fn open_source(source: &Source) -> Result<Box<dyn Demuxer>> {
+    open(source.open()?)
 }
 
 /// Detects the format of `source` and returns the matching demuxer.

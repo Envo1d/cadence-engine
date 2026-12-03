@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use engine_audio::AudioFrame;
-use engine_codec::Registry;
+use engine_codec::{DecoderOptions, Registry};
 use engine_demux::open_file;
 use engine_media::MediaType;
 
@@ -30,7 +30,7 @@ fn decode_audio(name: &str) -> Decoded {
         .cloned()
         .unwrap_or_else(|| panic!("{name}: no audio stream"));
     let opened = Registry::with_builtin()
-        .open_audio(&stream)
+        .open_audio(&stream, &DecoderOptions::default())
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut decoder = opened.decoder;
     let mut frames = Vec::new();
@@ -149,7 +149,7 @@ fn flush_restarts_timestamps_after_seek() {
     let mut demuxer = open_file(fixture("h264-aac.mp4")).unwrap_or_else(|e| panic!("{e}"));
     let stream = demuxer.streams()[1].clone();
     let mut dec = Registry::with_builtin()
-        .open_audio(&stream)
+        .open_audio(&stream, &DecoderOptions::default())
         .unwrap_or_else(|e| panic!("{e}"))
         .decoder;
     demuxer

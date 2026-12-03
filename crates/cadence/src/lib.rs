@@ -24,14 +24,12 @@
 //! API (`play`, `pause`, `seek`, `position`, `current_frame`, ...) is
 //! available on it.
 
-use std::path::Path;
-use std::time::Duration;
-
 pub use engine_codec::{HardwarePolicy, Registry};
 pub use engine_core::{Rational, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
-    AudioMode, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, StreamDecoder,
+    AudioMode, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, Source,
+    StreamDecoder,
 };
 pub use engine_video::{ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame};
 pub use video_renderer::{Rect, RenderError, fit_rect, output_size};
@@ -47,33 +45,6 @@ pub mod windows {
     };
 }
 
-/// How to open a file. `Options::default()` is what most players want.
-#[derive(Clone, Debug)]
-pub struct Options {
-    pub audio: AudioMode,
-    pub hardware: HardwarePolicy,
-    /// Keep hardware-decoded frames on the GPU (zero-copy). When off, or
-    /// when no GPU device can be created, frames arrive in system memory.
-    pub gpu_frames: bool,
-    pub audio_buffer: Duration,
-    pub frame_queue: usize,
-    pub frame_tolerance: Duration,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        let base = PlayerConfig::default();
-        Self {
-            audio: base.audio,
-            hardware: base.hardware,
-            gpu_frames: true,
-            audio_buffer: base.audio_buffer,
-            frame_queue: base.frame_queue,
-            frame_tolerance: base.frame_tolerance,
-        }
-    }
-}
-
 /// A media player with platform decoders and GPU frames set up.
 #[derive(Debug)]
 pub struct Player {
@@ -83,18 +54,26 @@ pub struct Player {
 }
 
 impl Player {
-    /// Opens a local file with [`Options::default`]. Starts paused; the
-    /// first frame becomes available after a few [`update`] calls.
+    /// Opens a source (a path converts into one) with
+    /// [`PlayerConfig::default`]. Starts paused; the first frame becomes
+    /// available after a few [`update`] calls.
     ///
     /// [`update`]: engine_player::Player::update
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, PlayerError> {
-        Self::open_with(path, Options::default())
+    pub fn open(source: impl Into<Source>) -> Result<Self, PlayerError> {
+        Self::open_with(source, PlayerConfig::default())
     }
 
-    pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self, PlayerError> {
+    /// Opens a source with an explicit configuration: hardware policy,
+    /// decoder threads, GPU frames, audio device, queue sizes.
+    ///
+    /// With [`PlayerConfig::gpu_frames`] on (the default) and hardware
+    /// decoding allowed, hardware decoders share one GPU device and frames
+    /// stay on it. When it is off, or no GPU device can be created, frames
+    /// arrive in system memory.
+    pub fn open_with(source: impl Into<Source>, config: PlayerConfig) -> Result<Self, PlayerError> {
         let mut registry = Registry::with_builtin();
         #[cfg(windows)]
-        let gpu = if options.gpu_frames && options.hardware != HardwarePolicy::Disable {
+        let gpu = if config.gpu_frames && config.hardware != HardwarePolicy::Disable {
             platform_windows::GpuContext::new().ok()
         } else {
             None
@@ -107,16 +86,8 @@ impl Player {
         #[cfg(not(windows))]
         platform_windows::register(&mut registry);
 
-        let config = PlayerConfig {
-            registry,
-            hardware: options.hardware,
-            audio: options.audio,
-            audio_buffer: options.audio_buffer,
-            frame_queue: options.frame_queue,
-            frame_tolerance: options.frame_tolerance,
-        };
         Ok(Self {
-            inner: engine_player::Player::open(path, config)?,
+            inner: engine_player::Player::open_with_registry(source, config, registry)?,
             #[cfg(windows)]
             gpu,
         })

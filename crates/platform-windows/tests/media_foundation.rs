@@ -9,7 +9,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use engine_codec::{BackendKind, DecodeError, HardwarePolicy, Registry};
+use std::num::NonZeroUsize;
+
+use engine_codec::{BackendKind, DecodeError, DecoderOptions, HardwarePolicy, Registry};
 use engine_demux::open_file;
 use engine_media::MediaType;
 use engine_video::{PixelFormat, VideoFrame};
@@ -117,13 +119,20 @@ fn decode(
     policy: HardwarePolicy,
     seek: Option<Duration>,
 ) -> Option<(BackendKind, Vec<VideoFrame>)> {
-    decode_with(registry(), name, policy, seek).map(|(k, f, _)| (k, f))
+    decode_with(registry(), name, options(policy, None), seek).map(|(k, f, _)| (k, f))
+}
+
+fn options(hardware: HardwarePolicy, threads: Option<usize>) -> DecoderOptions {
+    DecoderOptions {
+        hardware,
+        threads: threads.and_then(NonZeroUsize::new),
+    }
 }
 
 fn decode_with(
     registry: Registry,
     name: &str,
-    policy: HardwarePolicy,
+    options: DecoderOptions,
     seek: Option<Duration>,
 ) -> Option<(BackendKind, Vec<VideoFrame>, usize)> {
     let mut demuxer = open_file(fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -133,10 +142,10 @@ fn decode_with(
         .find(|s| s.media_type == MediaType::Video)
         .cloned()
         .unwrap_or_else(|| panic!("{name}: no video"));
-    let opened = match registry.open_video(&stream, policy) {
+    let opened = match registry.open_video(&stream, &options) {
         Ok(o) => o,
         Err(e @ DecodeError::NoDecoder { .. }) => {
-            eprintln!("SKIPPED {name} ({policy:?}): {e}");
+            eprintln!("SKIPPED {name} ({options:?}): {e}");
             return None;
         }
         Err(e) => panic!("{name}: {e}"),
@@ -194,7 +203,8 @@ fn check_gpu(name: &str, expected: &[u64]) {
     let Some(registry) = gpu_registry() else {
         return;
     };
-    let Some((kind, frames, gpu)) = decode_with(registry, name, HardwarePolicy::Require, None)
+    let Some((kind, frames, gpu)) =
+        decode_with(registry, name, options(HardwarePolicy::Require, None), None)
     else {
         return;
     };
@@ -235,6 +245,21 @@ fn check_frames(
 #[test]
 fn h264_software_matches_ffmpeg() {
     check("h264-aac.mp4", HardwarePolicy::Disable, &H264_MP4);
+}
+
+#[test]
+fn h264_software_with_worker_threads_matches_ffmpeg() {
+    let opts = options(HardwarePolicy::Disable, Some(2));
+    let Some((kind, frames, _)) = decode_with(registry(), "h264-aac.mp4", opts, None) else {
+        return;
+    };
+    check_frames(
+        "h264-aac.mp4",
+        HardwarePolicy::Disable,
+        kind,
+        &frames,
+        &H264_MP4,
+    );
 }
 
 #[test]

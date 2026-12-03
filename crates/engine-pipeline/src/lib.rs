@@ -30,7 +30,6 @@
 mod queue;
 mod threads;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -38,8 +37,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use engine_audio::AudioSink;
-use engine_codec::{BackendKind, HardwarePolicy, Registry};
+use engine_codec::{BackendKind, DecoderOptions, Registry};
 use engine_core::{Rational, Timestamp};
+use engine_io::Source;
 use engine_media::{MediaType, StreamInfo};
 use engine_video::VideoFrame;
 
@@ -60,7 +60,8 @@ pub enum PipelineError {
 pub struct PipelineConfig {
     /// Decoder backends to use.
     pub registry: Registry,
-    pub hardware: HardwarePolicy,
+    /// How decoders are chosen (hardware policy) and configured (threads).
+    pub decoder: DecoderOptions,
     /// Where decoded audio goes. `None` ignores the audio stream.
     pub audio: Option<Box<dyn AudioSink>>,
     /// Decode video. `false` ignores the video stream.
@@ -76,7 +77,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
             registry: Registry::with_builtin(),
-            hardware: HardwarePolicy::Prefer,
+            decoder: DecoderOptions::default(),
             audio: None,
             video: true,
             frame_queue: 4,
@@ -150,11 +151,11 @@ impl std::fmt::Debug for Pipeline {
 }
 
 impl Pipeline {
-    /// Opens `path`, picks the first (or default) audio and video stream,
+    /// Opens `source`, picks the first (or default) audio and video stream,
     /// opens decoders and starts the threads. Decoding begins immediately
     /// and runs until the queues are full.
-    pub fn open(path: impl AsRef<Path>, config: PipelineConfig) -> Result<Self, PipelineError> {
-        let demuxer = engine_demux::open_file(path)?;
+    pub fn open(source: &Source, config: PipelineConfig) -> Result<Self, PipelineError> {
+        let demuxer = engine_demux::open_source(source)?;
         let duration = demuxer.duration();
         let streams = demuxer.streams().to_vec();
         let pick = |media: MediaType| {
@@ -166,7 +167,7 @@ impl Pipeline {
 
         let mut audio = None;
         if let (Some(sink), Some(stream)) = (config.audio, pick(MediaType::Audio)) {
-            match config.registry.open_audio(&stream) {
+            match config.registry.open_audio(&stream, &config.decoder) {
                 Ok(o) => audio = Some((stream, o, sink)),
                 Err(e) => {
                     let _ = events_tx.send(PipelineEvent::StreamSkipped {
@@ -178,7 +179,7 @@ impl Pipeline {
         }
         let mut video = None;
         if let Some(stream) = pick(MediaType::Video).filter(|_| config.video) {
-            match config.registry.open_video(&stream, config.hardware) {
+            match config.registry.open_video(&stream, &config.decoder) {
                 Ok(o) => video = Some((stream, o)),
                 Err(e) => {
                     let _ = events_tx.send(PipelineEvent::StreamSkipped {

@@ -835,6 +835,7 @@ version = "0.1.0"
 dependencies = [
  "engine-codec",
  "engine-core",
+ "engine-io",
  "engine-media",
  "engine-player",
  "engine-video",
@@ -1771,6 +1772,7 @@ dependencies = [
  "engine-codec",
  "engine-core",
  "engine-demux",
+ "engine-io",
  "engine-media",
  "engine-sync",
  "engine-video",
@@ -1785,6 +1787,7 @@ dependencies = [
  "engine-audio",
  "engine-codec",
  "engine-core",
+ "engine-io",
  "engine-media",
  "engine-pipeline",
  "engine-sync",

@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use engine_audio::AudioFrame;
 use engine_media::{CodecId, Packet, PcmEncoding, StreamInfo};
 
-use crate::{AudioDecoder, BackendKind, DecodeError, DecoderBackend, Result, SampleClock};
+use crate::{
+    AudioDecoder, BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result, SampleClock,
+};
 
 /// Backend for all PCM layouts. Pure Rust, always available.
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,7 +23,7 @@ impl DecoderBackend for PcmBackend {
     fn supports(&self, codec: &CodecId) -> bool {
         matches!(codec, CodecId::Pcm(_))
     }
-    fn open_audio(&self, stream: &StreamInfo) -> Result<Box<dyn AudioDecoder>> {
+    fn open_audio(&self, stream: &StreamInfo, _: &DecoderOptions) -> Result<Box<dyn AudioDecoder>> {
         let CodecId::Pcm(encoding) = stream.codec.codec else {
             return Err(DecodeError::Unsupported("not PCM".into()));
         };

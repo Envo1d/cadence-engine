@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use cadence::PlayerState;
-use cadence::{AudioMode, Options, Player};
+use cadence::{AudioMode, Player, PlayerConfig};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -14,10 +14,10 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn silent() -> Options {
-    Options {
+fn silent() -> PlayerConfig {
+    PlayerConfig {
         audio: AudioMode::Disabled,
-        ..Options::default()
+        ..PlayerConfig::default()
     }
 }
 

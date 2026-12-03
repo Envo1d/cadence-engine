@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+engine-io.workspace = true
 engine-media.workspace = true
 engine-demux.workspace = true
 engine-codec.workspace = true

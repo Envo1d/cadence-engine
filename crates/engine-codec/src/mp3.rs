@@ -5,7 +5,9 @@ use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
 use rusty_mp3::{Error as Mp3Error, Mp3Decoder};
 
-use crate::{AudioDecoder, BackendKind, DecodeError, DecoderBackend, Result, SampleClock};
+use crate::{
+    AudioDecoder, BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result, SampleClock,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Mp3Backend;
@@ -20,7 +22,7 @@ impl DecoderBackend for Mp3Backend {
     fn supports(&self, codec: &CodecId) -> bool {
         matches!(codec, CodecId::Mp3 | CodecId::Mp2)
     }
-    fn open_audio(&self, stream: &StreamInfo) -> Result<Box<dyn AudioDecoder>> {
+    fn open_audio(&self, stream: &StreamInfo, _: &DecoderOptions) -> Result<Box<dyn AudioDecoder>> {
         let declared_rate = stream.codec.audio().map_or(0, |a| a.sample_rate);
         Ok(Box::new(Mp3StreamDecoder {
             inner: Mp3Decoder::new(),

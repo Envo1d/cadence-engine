@@ -1,13 +1,14 @@
 //! Player behaviour without an audio device (system clock) and with a fake
 //! video decoder, so it runs on every OS.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use engine_codec::{BackendKind, DecoderBackend, Registry, VideoDecoder};
+use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoDecoder};
 use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_player::{AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState};
+use engine_player::{AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState, Source};
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
 fn fixture(name: &str) -> PathBuf {
@@ -30,7 +31,17 @@ impl DecoderBackend for FakeBackend {
     fn supports(&self, codec: &CodecId) -> bool {
         matches!(codec, CodecId::H264 | CodecId::Hevc)
     }
-    fn open_video(&self, stream: &StreamInfo) -> engine_codec::Result<Box<dyn VideoDecoder>> {
+    fn open_video(
+        &self,
+        stream: &StreamInfo,
+        options: &DecoderOptions,
+    ) -> engine_codec::Result<Box<dyn VideoDecoder>> {
+        // Lets a test check that the configured thread count arrives here.
+        if options.threads.is_some_and(|n| n.get() == 13) {
+            return Err(engine_codec::DecodeError::Unsupported(
+                "13 threads requested".into(),
+            ));
+        }
         Ok(Box::new(FakeDecoder {
             time_base: stream.time_base,
             pending: Vec::new(),
@@ -75,15 +86,22 @@ impl VideoDecoder for FakeDecoder {
     }
 }
 
-fn open(name: &str) -> Player {
+fn fake_registry() -> Registry {
     let mut registry = Registry::with_builtin();
     registry.register(FakeBackend);
-    let config = PlayerConfig {
-        registry,
+    registry
+}
+
+fn silent() -> PlayerConfig {
+    PlayerConfig {
         audio: AudioMode::Disabled,
         ..PlayerConfig::default()
-    };
-    Player::open(fixture(name), config).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+}
+
+fn open(name: &str) -> Player {
+    Player::open_with_registry(fixture(name), silent(), fake_registry())
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn frame_secs(p: &Player) -> f64 {
@@ -181,4 +199,45 @@ fn audio_only_file_with_audio_disabled_is_an_error() {
         ..PlayerConfig::default()
     };
     assert!(Player::open(fixture("sine-8k-s16.wav"), config).is_err());
+}
+
+#[test]
+fn opens_an_explicit_file_source() {
+    let source = Source::file(fixture("h264-aac.mp4"));
+    let p = Player::open_with_registry(&source, silent(), fake_registry());
+    assert!(p.is_ok_and(|p| p.video_stream().is_some()));
+}
+
+#[test]
+fn missing_file_is_an_error() {
+    let source = Source::file(fixture("does-not-exist.mkv"));
+    assert!(Player::open_with_registry(source, silent(), fake_registry()).is_err());
+}
+
+#[test]
+fn decoder_threads_reach_the_backend() {
+    let config = PlayerConfig {
+        decoder_threads: NonZeroUsize::new(13),
+        ..silent()
+    };
+    // The fake backend refuses 13 threads, so the video stream is skipped
+    // (the file has audio, but audio output is disabled): nothing to play.
+    assert!(Player::open_with_registry(fixture("h264-aac.mp4"), config, fake_registry()).is_err());
+}
+
+#[test]
+fn queue_sizes_are_configurable() {
+    let config = PlayerConfig {
+        frame_queue: 1,
+        packet_queue: 2,
+        ..silent()
+    };
+    let mut p = Player::open_with_registry(fixture("h264-aac.mp4"), config, fake_registry())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.current_frame().is_none() && Instant::now() < deadline {
+        p.update();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(p.current_frame().is_some());
 }

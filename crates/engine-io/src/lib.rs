@@ -15,9 +15,11 @@
 
 mod file;
 mod read_ext;
+mod source;
 
 pub use file::FileSource;
 pub use read_ext::ReadBytesExt;
+pub use source::Source;
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 

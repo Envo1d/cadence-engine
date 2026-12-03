@@ -33,16 +33,17 @@
 //! the remaining video keeps moving.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use audio_output::{AudioOutput, OutputConfig, OutputError};
-use engine_codec::{HardwarePolicy, Registry};
+use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Timestamp};
 use engine_pipeline::{ActiveStream, Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
 
+pub use engine_io::Source;
 pub use engine_pipeline::ActiveStream as StreamDecoder;
 
 #[derive(Debug, thiserror::Error)]
@@ -65,17 +66,28 @@ pub enum AudioMode {
     Disabled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayerConfig {
-    /// Decoder backends. Platform crates add hardware decoders to it.
-    pub registry: Registry,
+    /// Whether video may, must or must not be decoded in hardware.
     pub hardware: HardwarePolicy,
+    /// Worker threads for software decoders that decode in parallel.
+    /// `None` lets each decoder choose.
+    pub decoder_threads: Option<NonZeroUsize>,
+    /// Keep hardware-decoded frames in GPU memory, so a renderer on the
+    /// same device presents them without a copy. `false` reads them back
+    /// into system memory. Applied by whoever sets up the platform
+    /// decoders: the `cadence` facade honours it, while a registry passed to
+    /// [`Player::open_with_registry`] has already made this choice.
+    pub gpu_frames: bool,
     pub audio: AudioMode,
     /// Audio buffered ahead of the device. Larger survives hiccups better;
     /// smaller makes seeking and volume react sooner.
     pub audio_buffer: Duration,
-    /// Decoded video frames buffered ahead of presentation.
+    /// Decoded video frames buffered ahead of presentation. GPU frames hold
+    /// a decoder surface each, so keep this small.
     pub frame_queue: usize,
+    /// Compressed packets buffered per stream ahead of decoding.
+    pub packet_queue: usize,
     /// How early a frame may be shown; half the display's refresh interval
     /// is ideal (the default, 4 ms, suits 120 Hz and is fine at 60 Hz).
     pub frame_tolerance: Duration,
@@ -84,12 +96,24 @@ pub struct PlayerConfig {
 impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
-            registry: Registry::with_builtin(),
             hardware: HardwarePolicy::Prefer,
+            decoder_threads: None,
+            gpu_frames: true,
             audio: AudioMode::Default,
             audio_buffer: Duration::from_millis(200),
             frame_queue: 4,
+            packet_queue: 128,
             frame_tolerance: Duration::from_millis(4),
+        }
+    }
+}
+
+impl PlayerConfig {
+    /// The decoder settings this configuration implies.
+    pub fn decoder_options(&self) -> DecoderOptions {
+        DecoderOptions {
+            hardware: self.hardware,
+            threads: self.decoder_threads,
         }
     }
 }
@@ -165,9 +189,23 @@ fn ts(d: Duration) -> Timestamp {
 }
 
 impl Player {
-    /// Opens a local file, paused at the beginning. Decoding starts at once,
+    /// Opens a source (a path converts into one), paused at the beginning,
+    /// with this crate's built-in decoders only. Decoding starts at once,
     /// so the first frame is usually available after one or two `update`s.
-    pub fn open(path: impl AsRef<Path>, config: PlayerConfig) -> Result<Self, PlayerError> {
+    ///
+    /// Applications normally go through the `cadence` facade, which adds
+    /// the platform's hardware decoders.
+    pub fn open(source: impl Into<Source>, config: PlayerConfig) -> Result<Self, PlayerError> {
+        Self::open_with_registry(source, config, Registry::with_builtin())
+    }
+
+    /// Like [`open`](Self::open), with the decoder backends of `registry`.
+    pub fn open_with_registry(
+        source: impl Into<Source>,
+        config: PlayerConfig,
+        registry: Registry,
+    ) -> Result<Self, PlayerError> {
+        let source = source.into();
         let mut events = VecDeque::new();
         let device = match &config.audio {
             AudioMode::Default => Some(None),
@@ -191,14 +229,14 @@ impl Player {
             }
         }
         let pipeline = Pipeline::open(
-            path,
+            &source,
             PipelineConfig {
-                registry: config.registry,
-                hardware: config.hardware,
+                registry,
+                decoder: config.decoder_options(),
                 audio: sink,
                 video: true,
                 frame_queue: config.frame_queue,
-                packet_queue: 128,
+                packet_queue: config.packet_queue,
             },
         )?;
         if pipeline.audio_stream().is_none() {

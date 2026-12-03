@@ -1,7 +1,7 @@
 //! `cadence-player`: a minimal windowed player.
 //!
 //! ```text
-//! cadence-player [--start SECS] [--no-audio] [--device NAME] [--software] <file>
+//! cadence-player [--start SECS] [--no-audio] [--device NAME] [--software] [--threads N] <file>
 //! ```
 //!
 //! Keys: Space play/pause, Left/Right seek -/+5 s, Up/Down volume,
@@ -14,28 +14,31 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: cadence-player [--start SECS] [--no-audio] [--device NAME] [--software] <file>";
+const USAGE: &str = "usage: cadence-player [--start SECS] [--no-audio] [--device NAME] [--software] [--threads N] <file>";
 
 #[derive(Debug)]
 struct Args {
     file: PathBuf,
     start: f64,
-    options: cadence::Options,
+    config: cadence::PlayerConfig,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut file = None;
     let mut start = 0.0;
-    let mut options = cadence::Options::default();
+    let mut config = cadence::PlayerConfig::default();
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
         match a.to_str() {
-            Some("--no-audio") => options.audio = cadence::AudioMode::Disabled,
-            Some("--software") => options.hardware = cadence::HardwarePolicy::Disable,
+            Some("--no-audio") => config.audio = cadence::AudioMode::Disabled,
+            Some("--software") => config.hardware = cadence::HardwarePolicy::Disable,
+            Some("--threads") => {
+                let n = it.next().and_then(|v| v.to_str()?.parse().ok());
+                config.decoder_threads = Some(n.ok_or("--threads needs a positive number")?);
+            }
             Some("--device") => {
                 let name = it.next().and_then(|v| v.into_string().ok());
-                options.audio = cadence::AudioMode::Device(name.ok_or("--device needs a name")?);
+                config.audio = cadence::AudioMode::Device(name.ok_or("--device needs a name")?);
             }
             Some("--start") => {
                 start = it
@@ -51,7 +54,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         file: file.ok_or("no input file")?,
         start,
-        options,
+        config,
     })
 }
 
@@ -74,7 +77,7 @@ fn main() -> ExitCode {
 
 #[cfg(not(windows))]
 fn run(args: Args) -> Result<(), String> {
-    let _ = (args.file, args.start, args.options);
+    let _ = (args.file, args.start, args.config);
     Err("cadence-player needs Windows (the only renderer today is D3D11)".into())
 }
 
@@ -138,7 +141,7 @@ mod app {
 
         fn start(&self, event_loop: &ActiveEventLoop) -> Result<Running, String> {
             let file = &self.args.file;
-            let mut player = Player::open_with(file, self.args.options.clone())
+            let mut player = Player::open_with(file, self.args.config.clone())
                 .map_err(|e| format!("{}: {e}", file.display()))?;
             describe(&player);
             if self.args.start > 0.0 {

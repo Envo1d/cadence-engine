@@ -2,11 +2,12 @@
 //! reports which backend was used, how many frames came out and how fast.
 //!
 //! ```text
-//! cadence-decode [--hw | --sw] [--hashes] [--wav OUT.wav] <file>
+//! cadence-decode [--hw | --sw] [--threads N] [--hashes] [--wav OUT.wav] <file>
 //! ```
 //!
 //! * `--hw` requires a hardware video decoder, `--sw` forbids one
 //!   (default: prefer hardware, fall back to software).
+//! * `--threads` sets the worker threads of software decoders (default: auto).
 //! * `--hashes` prints a content hash per video frame in presentation order;
 //!   H.264/HEVC decoding is bit-exact, so the hashes must match FFmpeg's.
 //! * `--wav` writes the decoded audio (32-bit float, pre-roll trimmed).
@@ -17,29 +18,38 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use engine_audio::AudioFrame;
-use engine_codec::{AudioDecoder, HardwarePolicy, Registry, VideoDecoder};
+use std::num::NonZeroUsize;
+
+use engine_codec::{AudioDecoder, DecoderOptions, HardwarePolicy, Registry, VideoDecoder};
 use engine_media::MediaType;
 use engine_video::VideoFrame;
 
 struct Args {
-    policy: HardwarePolicy,
+    options: DecoderOptions,
     hashes: bool,
     wav: Option<PathBuf>,
     file: PathBuf,
 }
 
-const USAGE: &str = "usage: cadence-decode [--hw | --sw] [--hashes] [--wav OUT.wav] <file>";
+const USAGE: &str =
+    "usage: cadence-decode [--hw | --sw] [--threads N] [--hashes] [--wav OUT.wav] <file>";
 
 fn parse_args() -> Result<Args, String> {
-    let mut policy = HardwarePolicy::Prefer;
+    let mut options = DecoderOptions::default();
     let mut hashes = false;
     let mut wav = None;
     let mut file = None;
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
         match a.to_str() {
-            Some("--hw") => policy = HardwarePolicy::Require,
-            Some("--sw") => policy = HardwarePolicy::Disable,
+            Some("--hw") => options.hardware = HardwarePolicy::Require,
+            Some("--sw") => options.hardware = HardwarePolicy::Disable,
+            Some("--threads") => {
+                let n = it
+                    .next()
+                    .and_then(|n| n.to_str()?.parse::<NonZeroUsize>().ok());
+                options.threads = Some(n.ok_or("--threads needs a positive number")?);
+            }
             Some("--hashes") => hashes = true,
             Some("--wav") => wav = Some(PathBuf::from(it.next().ok_or("--wav needs a path")?)),
             Some(s) if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -47,7 +57,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        policy,
+        options,
         hashes,
         wav,
         file: file.ok_or("no input file")?,
@@ -90,7 +100,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut audio: Option<(usize, Box<dyn AudioDecoder>)> = None;
     if let Some(s) = audio_stream {
-        match registry.open_audio(s) {
+        match registry.open_audio(s, &args.options) {
             Ok(o) => {
                 println!(
                     "audio #{}: {} via {} ({:?})",
@@ -103,7 +113,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut video: Option<(usize, Box<dyn VideoDecoder>)> = None;
     if let Some(s) = video_stream {
-        match registry.open_video(s, args.policy) {
+        match registry.open_video(s, &args.options) {
             Ok(o) => {
                 println!(
                     "video #{}: {} via {} ({:?})",

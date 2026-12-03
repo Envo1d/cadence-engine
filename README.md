@@ -80,6 +80,21 @@ if let Some(frame) = player.current_frame() {
 }
 ```
 
+To tune the player, open with a `PlayerConfig`:
+
+```rust
+use cadence::{HardwarePolicy, PlayerConfig, Source};
+
+let config = PlayerConfig {
+    hardware: HardwarePolicy::Prefer,
+    decoder_threads: std::num::NonZeroUsize::new(4),
+    frame_queue: 4,
+    packet_queue: 128,
+    ..PlayerConfig::default()
+};
+let player = cadence::Player::open_with(Source::file("movie.mkv"), config)?;
+```
+
 Rust 1.87 or newer is required. On Linux, audio output needs the ALSA
 development package (`libasound2-dev` / `alsa-lib-devel`).
 

@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use engine_media::{MediaType, StreamInfo};
 
-use crate::{AudioDecoder, BackendKind, DecodeError, DecoderBackend, Result, VideoDecoder};
+use crate::{
+    AudioDecoder, BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result, VideoDecoder,
+};
 
 /// How hardware-accelerated backends are treated when opening a video decoder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,7 +65,11 @@ impl Registry {
         self.backends.iter().map(|b| &**b)
     }
 
-    pub fn open_audio(&self, stream: &StreamInfo) -> Result<Opened<Box<dyn AudioDecoder>>> {
+    pub fn open_audio(
+        &self,
+        stream: &StreamInfo,
+        options: &DecoderOptions,
+    ) -> Result<Opened<Box<dyn AudioDecoder>>> {
         if stream.media_type != MediaType::Audio {
             return Err(DecodeError::Unsupported(format!(
                 "stream {} is not audio",
@@ -71,13 +77,13 @@ impl Registry {
             )));
         }
         let candidates: Vec<_> = self.backends.iter().collect();
-        open_first(stream, &candidates, |b| b.open_audio(stream))
+        open_first(stream, &candidates, |b| b.open_audio(stream, options))
     }
 
     pub fn open_video(
         &self,
         stream: &StreamInfo,
-        policy: HardwarePolicy,
+        options: &DecoderOptions,
     ) -> Result<Opened<Box<dyn VideoDecoder>>> {
         if stream.media_type != MediaType::Video {
             return Err(DecodeError::Unsupported(format!(
@@ -88,7 +94,7 @@ impl Registry {
         let mut candidates: Vec<_> = self
             .backends
             .iter()
-            .filter(|b| match policy {
+            .filter(|b| match options.hardware {
                 HardwarePolicy::Prefer => true,
                 HardwarePolicy::Disable => b.kind() == BackendKind::Software,
                 HardwarePolicy::Require => b.kind() == BackendKind::Hardware,
@@ -96,7 +102,7 @@ impl Registry {
             .collect();
         // Stable: keeps registration order within each kind.
         candidates.sort_by_key(|b| b.kind() != BackendKind::Hardware);
-        open_first(stream, &candidates, |b| b.open_video(stream))
+        open_first(stream, &candidates, |b| b.open_video(stream, options))
     }
 }
 
@@ -165,12 +171,19 @@ mod tests {
         fn supports(&self, codec: &CodecId) -> bool {
             *codec == CodecId::H264
         }
-        fn open_video(&self, _: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
+        fn open_video(&self, _: &StreamInfo, _: &DecoderOptions) -> Result<Box<dyn VideoDecoder>> {
             if self.works {
                 Ok(Box::new(FakeDecoder))
             } else {
                 Err(DecodeError::Unsupported("no device".into()))
             }
+        }
+    }
+
+    fn with(hardware: HardwarePolicy) -> DecoderOptions {
+        DecoderOptions {
+            hardware,
+            ..DecoderOptions::default()
         }
     }
 
@@ -198,19 +211,19 @@ mod tests {
     fn hardware_is_preferred_and_falls_back() -> Result<()> {
         assert_eq!(
             registry(true)
-                .open_video(&h264(), HardwarePolicy::Prefer)?
+                .open_video(&h264(), &with(HardwarePolicy::Prefer))?
                 .backend,
             "hw"
         );
         assert_eq!(
             registry(false)
-                .open_video(&h264(), HardwarePolicy::Prefer)?
+                .open_video(&h264(), &with(HardwarePolicy::Prefer))?
                 .backend,
             "sw"
         );
         assert_eq!(
             registry(true)
-                .open_video(&h264(), HardwarePolicy::Disable)?
+                .open_video(&h264(), &with(HardwarePolicy::Disable))?
                 .backend,
             "sw"
         );
@@ -220,7 +233,7 @@ mod tests {
     #[test]
     fn failures_are_reported_per_backend() {
         let err = registry(false)
-            .open_video(&h264(), HardwarePolicy::Require)
+            .open_video(&h264(), &with(HardwarePolicy::Require))
             .err();
         match err {
             Some(DecodeError::NoDecoder { attempts, .. }) => {
@@ -234,7 +247,9 @@ mod tests {
     fn unclaimed_codec_has_no_attempts() {
         let tb = Rational::per_second(25).unwrap_or(Rational::NANOSECOND);
         let s = StreamInfo::new(0, CodecParameters::new(CodecId::Vp9), tb);
-        let err = registry(true).open_video(&s, HardwarePolicy::Prefer).err();
+        let err = registry(true)
+            .open_video(&s, &with(HardwarePolicy::Prefer))
+            .err();
         assert!(
             matches!(err, Some(DecodeError::NoDecoder { attempts, .. }) if attempts.is_empty())
         );

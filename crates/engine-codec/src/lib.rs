@@ -43,6 +43,8 @@ pub mod aac;
 pub mod mp3;
 pub mod pcm;
 
+use std::num::NonZeroUsize;
+
 use engine_audio::AudioFrame;
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_video::VideoFrame;
@@ -55,6 +57,26 @@ pub use registry::{HardwarePolicy, Opened, Registry};
 pub enum BackendKind {
     Hardware,
     Software,
+}
+
+/// How decoders are chosen and configured.
+///
+/// The registry reads [`hardware`](Self::hardware) to order and filter
+/// backends; backends read the rest when they create a decoder. A backend
+/// ignores options it has no use for (a PCM decoder has no threads).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoderOptions {
+    pub hardware: HardwarePolicy,
+    /// Worker threads for software decoders that can decode in parallel.
+    /// `None` lets each decoder choose (usually one per CPU core, capped).
+    pub threads: Option<NonZeroUsize>,
+}
+
+impl DecoderOptions {
+    /// The thread count to use: the configured one, or `auto` if none is set.
+    pub fn threads_or(&self, auto: impl FnOnce() -> usize) -> usize {
+        self.threads.map_or_else(auto, NonZeroUsize::get)
+    }
 }
 
 /// A decoder for one audio stream.
@@ -99,7 +121,11 @@ pub trait DecoderBackend: Send + Sync + std::fmt::Debug {
     /// may lack a driver, or the profile may be unsupported).
     fn supports(&self, codec: &CodecId) -> bool;
 
-    fn open_audio(&self, stream: &StreamInfo) -> Result<Box<dyn AudioDecoder>> {
+    fn open_audio(
+        &self,
+        stream: &StreamInfo,
+        _options: &DecoderOptions,
+    ) -> Result<Box<dyn AudioDecoder>> {
         Err(DecodeError::Unsupported(format!(
             "{} does not decode audio ({})",
             self.name(),
@@ -107,7 +133,11 @@ pub trait DecoderBackend: Send + Sync + std::fmt::Debug {
         )))
     }
 
-    fn open_video(&self, stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
+    fn open_video(
+        &self,
+        stream: &StreamInfo,
+        _options: &DecoderOptions,
+    ) -> Result<Box<dyn VideoDecoder>> {
         Err(DecodeError::Unsupported(format!(
             "{} does not decode video ({})",
             self.name(),

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use audio_output::{AudioOutput, AudioWriter, OutputConfig};
 use engine_audio::{AudioConverter, AudioFrame};
-use engine_codec::{AudioDecoder, Registry};
+use engine_codec::{AudioDecoder, DecoderOptions, Registry};
 use engine_core::{Rational, Timestamp};
 use engine_demux::Demuxer;
 use engine_media::MediaType;
@@ -170,7 +170,7 @@ fn play(args: &Args) -> Result<(), BoxError> {
         .find(|s| s.media_type == MediaType::Audio)
         .cloned()
         .ok_or("no audio stream")?;
-    let opened = registry.open_audio(&stream)?;
+    let opened = registry.open_audio(&stream, &DecoderOptions::default())?;
 
     let (mut output, mut writer) = AudioOutput::open(&OutputConfig {
         device: args.device.clone(),

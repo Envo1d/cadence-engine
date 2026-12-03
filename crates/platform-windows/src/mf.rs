@@ -29,13 +29,16 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use engine_codec::bitstream::AnnexBConverter;
-use engine_codec::{BackendKind, DecodeError, DecoderBackend, Result, VideoDecoder};
+use engine_codec::{
+    BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result, VideoDecoder,
+};
 use engine_core::{Rational, rescale};
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_video::{FrameData, PixelFormat, Plane, VideoFrame};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
 use crate::d3d::{D3D11Surface, GpuContext};
@@ -101,7 +104,11 @@ impl DecoderBackend for MfBackend {
         matches!(codec, CodecId::H264 | CodecId::Hevc)
     }
 
-    fn open_video(&self, stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
+    fn open_video(
+        &self,
+        stream: &StreamInfo,
+        options: &DecoderOptions,
+    ) -> Result<Box<dyn VideoDecoder>> {
         let device = if self.hardware {
             match &self.gpu {
                 Some(ctx) => Device::Shared(ctx.clone()),
@@ -110,7 +117,12 @@ impl DecoderBackend for MfBackend {
         } else {
             Device::None
         };
-        Ok(Box::new(MfVideoDecoder::open(stream, device, self.name())?))
+        Ok(Box::new(MfVideoDecoder::open(
+            stream,
+            device,
+            options,
+            self.name(),
+        )?))
     }
 }
 
@@ -217,7 +229,12 @@ fn mf_err(backend: &'static str, context: &str, e: &windows::core::Error) -> Dec
 }
 
 impl MfVideoDecoder {
-    fn open(stream: &StreamInfo, device: Device, backend: &'static str) -> Result<Self> {
+    fn open(
+        stream: &StreamInfo,
+        device: Device,
+        options: &DecoderOptions,
+        backend: &'static str,
+    ) -> Result<Self> {
         ensure_com();
         let (subtype, hevc) = match stream.codec.codec {
             CodecId::H264 => (MFVideoFormat_H264, false),
@@ -248,6 +265,10 @@ impl MfVideoDecoder {
         };
         if let Some(ctx) = &gpu {
             attach_device(&transform, ctx.manager(), gpu_output, backend)?;
+        } else if let Some(threads) = options.threads {
+            // Only the software decoder uses worker threads; with a device
+            // the GPU does the work.
+            set_worker_threads(&transform, threads.get());
         }
 
         let mut decoder = Self {
@@ -789,6 +810,21 @@ fn find_decoder(subtype: GUID, backend: &'static str) -> Result<(IMFTransform, I
              (HEVC needs the \"HEVC Video Extensions\" from the Microsoft Store)"
         ),
     }))
+}
+
+/// Sets the number of worker threads of a software decoder. Best effort:
+/// a decoder without `ICodecAPI` or without the property keeps its default.
+fn set_worker_threads(transform: &IMFTransform, threads: usize) {
+    let Ok(threads) = u32::try_from(threads) else {
+        return;
+    };
+    let Ok(api) = transform.cast::<ICodecAPI>() else {
+        return;
+    };
+    let value = VARIANT::from(threads);
+    // SAFETY: passes a valid GUID reference and a VARIANT that outlives the
+    // call; the decoder copies the value.
+    let _ = unsafe { api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &value) };
 }
 
 /// Hands the D3D11 device to the decoder, enabling DXVA decoding.

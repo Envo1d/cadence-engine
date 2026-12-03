@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use engine_codec::{HardwarePolicy, Registry};
+use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::Rational;
 use engine_media::MediaType;
 use engine_video::{FrameData, PixelFormat, Plane, VideoFrame};
@@ -145,7 +145,11 @@ fn gpu_frame_matches_its_cpu_copy() {
     };
     let mut registry = Registry::new();
     platform_windows::register_with_gpu(&mut registry, &gpu);
-    let mut dec = match registry.open_video(&stream, HardwarePolicy::Require) {
+    let options = DecoderOptions {
+        hardware: HardwarePolicy::Require,
+        ..DecoderOptions::default()
+    };
+    let mut dec = match registry.open_video(&stream, &options) {
         Ok(o) => o.decoder,
         Err(e) => {
             eprintln!("SKIPPED: no hardware H.264 decoder: {e}");

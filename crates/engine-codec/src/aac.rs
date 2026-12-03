@@ -8,7 +8,7 @@ use engine_core::{Rational, rescale};
 use engine_media::{CodecId, Packet, StreamInfo};
 use rusty_aac::{AacDecoder, Error as AacError};
 
-use crate::{AudioDecoder, BackendKind, DecodeError, DecoderBackend, Result};
+use crate::{AudioDecoder, BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AacBackend;
@@ -23,7 +23,7 @@ impl DecoderBackend for AacBackend {
     fn supports(&self, codec: &CodecId) -> bool {
         *codec == CodecId::Aac
     }
-    fn open_audio(&self, stream: &StreamInfo) -> Result<Box<dyn AudioDecoder>> {
+    fn open_audio(&self, stream: &StreamInfo, _: &DecoderOptions) -> Result<Box<dyn AudioDecoder>> {
         let config = stream.codec.extra_data.clone();
         let make = || -> Result<AacDecoder> {
             match config.as_deref() {

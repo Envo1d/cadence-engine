@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use engine_audio::AudioSink;
-use engine_codec::{BackendKind, DecoderBackend, Registry, VideoDecoder};
+use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoDecoder};
 use engine_core::{Rational, Timestamp};
+use engine_io::Source;
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_pipeline::{Pipeline, PipelineConfig};
 use engine_video::{FrameData, PixelFormat, VideoFrame};
@@ -86,7 +87,11 @@ impl DecoderBackend for FakeBackend {
     fn supports(&self, codec: &CodecId) -> bool {
         matches!(codec, CodecId::H264 | CodecId::Hevc)
     }
-    fn open_video(&self, stream: &StreamInfo) -> engine_codec::Result<Box<dyn VideoDecoder>> {
+    fn open_video(
+        &self,
+        stream: &StreamInfo,
+        _: &DecoderOptions,
+    ) -> engine_codec::Result<Box<dyn VideoDecoder>> {
         Ok(Box::new(FakeDecoder {
             time_base: stream.time_base,
             heap: BinaryHeap::new(),
@@ -146,7 +151,7 @@ fn open(name: &str, accept: bool) -> (Pipeline, Arc<Mutex<SinkState>>) {
         })),
         ..PipelineConfig::default()
     };
-    match Pipeline::open(fixture(name), config) {
+    match Pipeline::open(&Source::from(fixture(name)), config) {
         Ok(p) => (p, state),
         Err(e) => panic!("{name}: {e}"),
     }
