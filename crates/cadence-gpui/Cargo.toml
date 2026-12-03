@@ -1,0 +1,21 @@
+[package]
+name = "cadence-gpui"
+description = "gpui integration for cadence-engine: a VideoPlayer entity and a video_view element."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadence.workspace = true
+
+# gpui 0.2.2 does not build on Linux today (its dependency xattr 0.2.3 uses
+# a constant that current libc no longer has), so the gpui part is compiled
+# on Windows and macOS only. On Linux the crate is empty.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+gpui.workspace = true
+image.workspace = true
+
+[lints]
+workspace = true

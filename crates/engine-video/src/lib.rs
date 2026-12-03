@@ -10,6 +10,10 @@
 //! given API downcasts it with [`GpuSurface::as_any`] to the concrete type
 //! of its platform crate, e.g. `platform_windows::D3D11Surface`.
 
+mod bgra;
+
+pub use bgra::{ColorMatrix, to_bgra};
+
 use std::any::Any;
 use std::sync::Arc;
 

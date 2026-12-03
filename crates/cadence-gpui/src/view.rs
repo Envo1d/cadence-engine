@@ -1,0 +1,350 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cadence::{FrameConverter, Player, PlayerEvent, PlayerState, Timestamp};
+use gpui::{
+    App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
+    Render, RenderImage, Styled, Window, black, canvas, div, fill, point, px, size,
+};
+
+/// Events a [`VideoPlayer`] emits; subscribe with `cx.subscribe(&player, ...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoPlayerEvent {
+    /// Playback reached the end of the file.
+    Ended,
+    /// Something went wrong but playback continues.
+    Warning(String),
+    /// The audio device failed; playback continues without sound.
+    AudioLost(String),
+    /// Play/pause/ended state changed.
+    StateChanged(PlayerState),
+    /// The position crossed into a new second (for time labels), or a seek
+    /// happened.
+    PositionChanged(Duration),
+}
+
+/// Which frame an image was made from, and at what size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageKey {
+    pts: Option<Timestamp>,
+    shown: u64,
+    size: (u32, u32),
+}
+
+/// A gpui entity that plays a media file.
+///
+/// It is driven by the [`video_view`] element: every frame the element is
+/// painted it calls the player's `update`, converts the frame that is due
+/// and draws it. Control methods (`play`, `seek`, ...) notify the entity so
+/// views that observe it re-render.
+pub struct VideoPlayer {
+    player: Player,
+    converter: FrameConverter,
+    image: Option<(ImageKey, Arc<RenderImage>)>,
+    /// Images replaced since the last paint; the element removes them from
+    /// the window's sprite atlas (which needs the window).
+    retired: Vec<Arc<RenderImage>>,
+    /// Keep redrawing until then even when paused (a seek preview arrives
+    /// a few frames after the seek).
+    awake_until: Instant,
+    last_state: PlayerState,
+    last_second: u64,
+    last_error: Option<String>,
+}
+
+impl std::fmt::Debug for VideoPlayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoPlayer")
+            .field("player", &self.player)
+            .field("converter", &self.converter)
+            .field("image", &self.image.as_ref().map(|(k, _)| *k))
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventEmitter<VideoPlayerEvent> for VideoPlayer {}
+
+impl VideoPlayer {
+    /// Wraps an opened player (see `cadence::Player::open`). It starts
+    /// paused, showing the first frame.
+    pub fn new(player: Player, _cx: &mut Context<Self>) -> Self {
+        let converter = FrameConverter::new(&player);
+        let last_state = player.state();
+        Self {
+            player,
+            converter,
+            image: None,
+            retired: Vec::new(),
+            awake_until: Instant::now() + Duration::from_secs(1),
+            last_state,
+            last_second: u64::MAX,
+            last_error: None,
+        }
+    }
+
+    /// The underlying player, for everything this wrapper does not expose.
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+
+    pub fn player_mut(&mut self) -> &mut Player {
+        &mut self.player
+    }
+
+    pub fn state(&self) -> PlayerState {
+        self.player.state()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.player.is_playing()
+    }
+
+    pub fn position(&self) -> Duration {
+        self.player.position()
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.player.duration()
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.player.volume()
+    }
+
+    /// The last frame conversion error, if converting failed (the view
+    /// then shows the previous frame).
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn play(&mut self, cx: &mut Context<Self>) -> Result<(), cadence::PlayerError> {
+        let r = self.player.play();
+        self.changed(cx);
+        r
+    }
+
+    pub fn pause(&mut self, cx: &mut Context<Self>) -> Result<(), cadence::PlayerError> {
+        let r = self.player.pause();
+        self.changed(cx);
+        r
+    }
+
+    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) -> Result<(), cadence::PlayerError> {
+        let r = self.player.toggle_pause();
+        self.changed(cx);
+        r
+    }
+
+    pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
+        self.player.seek(to);
+        self.changed(cx);
+    }
+
+    pub fn seek_by(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        self.player.seek_by(seconds);
+        self.changed(cx);
+    }
+
+    pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.player.set_volume(volume);
+        cx.notify();
+    }
+
+    /// After any control call: redraw for a moment even when paused, and
+    /// report state and position.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.awake_until = Instant::now() + Duration::from_millis(500);
+        self.last_second = u64::MAX;
+        self.report(cx);
+        cx.notify();
+    }
+
+    /// Emits state and position changes, and the player's own events.
+    fn report(&mut self, cx: &mut Context<Self>) {
+        while let Some(event) = self.player.poll_event() {
+            cx.emit(match event {
+                PlayerEvent::Ended => VideoPlayerEvent::Ended,
+                PlayerEvent::Warning(w) => VideoPlayerEvent::Warning(w),
+                PlayerEvent::AudioLost(e) => VideoPlayerEvent::AudioLost(e),
+            });
+        }
+        let state = self.player.state();
+        if state != self.last_state {
+            self.last_state = state;
+            cx.emit(VideoPlayerEvent::StateChanged(state));
+            cx.notify();
+        }
+        let position = self.player.position();
+        if position.as_secs() != self.last_second {
+            self.last_second = position.as_secs();
+            cx.emit(VideoPlayerEvent::PositionChanged(position));
+            cx.notify();
+        }
+    }
+
+    /// Advances the player and returns the image to draw in a box of
+    /// `max` device pixels, plus whether the view should keep redrawing.
+    fn tick(
+        &mut self,
+        max: (u32, u32),
+        cx: &mut Context<Self>,
+    ) -> (Option<Arc<RenderImage>>, bool) {
+        self.player.update();
+        self.report(cx);
+        if let Some(frame) = self.player.current_frame() {
+            let aspect = self.player.display_aspect();
+            if let Some(out) = FrameConverter::output_size(frame, aspect, max) {
+                let key = ImageKey {
+                    pts: frame.pts_timestamp(),
+                    shown: self.player.stats().frames_shown,
+                    size: out,
+                };
+                if self.image.as_ref().is_none_or(|(k, _)| *k != key) {
+                    match self.converter.convert(frame, aspect, max) {
+                        Ok(bgra) => {
+                            self.last_error = None;
+                            if let Some(image) = to_render_image(bgra) {
+                                if let Some((_, old)) = self.image.replace((key, image)) {
+                                    self.retired.push(old);
+                                }
+                            }
+                        }
+                        Err(e) => self.last_error = Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        let keep_drawing = self.player.is_playing() || Instant::now() < self.awake_until;
+        (self.image.as_ref().map(|(_, i)| i.clone()), keep_drawing)
+    }
+
+    fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired)
+    }
+}
+
+impl Render for VideoPlayer {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(video_view(cx.entity()).size_full())
+    }
+}
+
+/// Wraps BGRA pixels in a gpui image (gpui's image buffers are BGRA even
+/// though the container type is called `RgbaImage`).
+fn to_render_image(frame: cadence::BgraFrame) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// The largest rectangle with `aspect` (width / height) centred in `bounds`.
+pub fn fit_in(bounds: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
+    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    if !(aspect.is_finite() && aspect > 0.0) || bw <= 0.0 || bh <= 0.0 {
+        return bounds;
+    }
+    let (w, h) = if bw / bh > aspect {
+        (bh * aspect, bh)
+    } else {
+        (bw, bw / aspect)
+    };
+    Bounds::new(
+        point(
+            bounds.origin.x + px((bw - w) / 2.0),
+            bounds.origin.y + px((bh - h) / 2.0),
+        ),
+        size(px(w), px(h)),
+    )
+}
+
+/// An element that draws `player`'s video, letterboxed on black, filling
+/// the space the layout gives it. Give it a size (`.size_full()`, `.w()`,
+/// `.h()`, ...) as you would a `div`.
+pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
+    canvas(
+        move |bounds, window, cx: &mut App| {
+            let scale = window.scale_factor();
+            let device = |v: Pixels| (f32::from(v) * scale).round().max(0.0) as u32;
+            let max = (device(bounds.size.width), device(bounds.size.height));
+            player.update(cx, |p, cx| {
+                let (image, keep_drawing) = p.tick(max, cx);
+                (image, keep_drawing, p.take_retired())
+            })
+        },
+        move |bounds, (image, keep_drawing, retired), window, _cx| {
+            for old in retired {
+                // Frees the old frame's space in the sprite atlas.
+                let _ = window.drop_image(old);
+            }
+            window.paint_quad(fill(bounds, black()));
+            if let Some(image) = image {
+                // The image already has the display aspect (anamorphic
+                // video was stretched when it was converted).
+                let rect = fit_in(bounds, aspect_of(&image).unwrap_or(1.0));
+                let _ = window.paint_image(rect, Corners::default(), image, 0, false);
+            }
+            if keep_drawing {
+                window.request_animation_frame();
+            }
+        },
+    )
+}
+
+fn aspect_of(image: &RenderImage) -> Option<f32> {
+    let s = image.size(0);
+    let (w, h) = (s.width.0, s.height.0);
+    (w > 0 && h > 0).then(|| w as f32 / h as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    fn close(a: Bounds<Pixels>, e: Bounds<Pixels>) -> bool {
+        let v = |r: Bounds<Pixels>| {
+            [r.origin.x, r.origin.y, r.size.width, r.size.height].map(f32::from)
+        };
+        v(a).iter().zip(v(e)).all(|(x, y)| (x - y).abs() < 1e-3)
+    }
+
+    #[test]
+    fn fit_in_letterboxes_and_pillarboxes() {
+        // 16:9 in a square at (10, 20): bars top and bottom.
+        let r = fit_in(b(10.0, 20.0, 160.0, 160.0), 16.0 / 9.0);
+        assert!(close(r, b(10.0, 55.0, 160.0, 90.0)), "{r:?}");
+        // 4:3 in 16:9: bars left and right.
+        let r = fit_in(b(0.0, 0.0, 160.0, 90.0), 4.0 / 3.0);
+        assert!(close(r, b(20.0, 0.0, 120.0, 90.0)), "{r:?}");
+        // Degenerate aspect: unchanged.
+        let r = fit_in(b(0.0, 0.0, 10.0, 10.0), 0.0);
+        assert!(close(r, b(0.0, 0.0, 10.0, 10.0)), "{r:?}");
+    }
+
+    #[test]
+    fn bgra_frames_become_render_images() {
+        let frame = cadence::BgraFrame {
+            width: 2,
+            height: 1,
+            data: vec![1, 2, 3, 255, 4, 5, 6, 255],
+            pts: None,
+        };
+        let image = to_render_image(frame);
+        assert!(
+            image
+                .as_ref()
+                .is_some_and(|i| i.as_bytes(0) == Some(&[1, 2, 3, 255, 4, 5, 6, 255][..]))
+        );
+        assert!(image.as_ref().is_some_and(|i| aspect_of(i) == Some(2.0)));
+        // Wrong buffer length is rejected, not a panic.
+        let bad = cadence::BgraFrame {
+            width: 4,
+            height: 4,
+            data: vec![0; 3],
+            pts: None,
+        };
+        assert!(to_render_image(bad).is_none());
+    }
+}

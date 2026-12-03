@@ -162,7 +162,7 @@ mod app {
                 .map_err(|e| e.to_string())?;
             surface
                 .renderer_mut()
-                .set_aspect_ratio(display_aspect(&player));
+                .set_aspect_ratio(player.display_aspect());
             player.play().map_err(|e| e.to_string())?;
             let name = file.file_name().map_or_else(
                 || file.display().to_string(),
@@ -290,13 +290,6 @@ mod app {
         } else {
             format!("{}:{:02}", s / 60, s % 60)
         }
-    }
-
-    /// Display aspect from the container's display size, if it has one.
-    fn display_aspect(player: &Player) -> Option<f64> {
-        let v = player.video_stream()?.info.codec.video()?;
-        let (w, h) = (v.display_width?, v.display_height?);
-        (h > 0).then(|| f64::from(w) / f64::from(h))
     }
 
     fn describe(player: &Player) {

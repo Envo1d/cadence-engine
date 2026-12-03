@@ -263,6 +263,17 @@ impl Player {
             })
     }
 
+    /// Width / height of the displayed picture: the container's display
+    /// size if it declares one (anamorphic video), otherwise the pixel size.
+    pub fn display_aspect(&self) -> Option<f64> {
+        let declared = self
+            .video_stream()
+            .and_then(|s| s.info.codec.video())
+            .and_then(|v| Some((v.display_width?, v.display_height?)));
+        let (w, h) = declared.or_else(|| self.video_size())?;
+        (w > 0 && h > 0).then(|| f64::from(w) / f64::from(h))
+    }
+
     pub fn play(&mut self) -> Result<(), PlayerError> {
         match self.state {
             PlayerState::Playing => return Ok(()),

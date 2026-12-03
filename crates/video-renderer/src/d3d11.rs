@@ -742,6 +742,50 @@ impl WindowSurface {
     }
 }
 
+/// Converts frames to BGRA pixels in system memory with the GPU: the video
+/// processor scales and converts into an offscreen texture, which is then
+/// read back. For hosts that draw images rather than textures.
+#[derive(Debug)]
+pub struct FrameConverter {
+    gpu: GpuContext,
+    renderer: VideoRenderer,
+    target: Option<OffscreenTarget>,
+}
+
+impl FrameConverter {
+    pub fn new(gpu: &GpuContext) -> Result<Self> {
+        Ok(Self {
+            gpu: gpu.clone(),
+            renderer: VideoRenderer::new(gpu)?,
+            target: None,
+        })
+    }
+
+    /// `frame` scaled to exactly `width` x `height` (pass a size with the
+    /// display aspect ratio, e.g. from [`crate::output_size`]), as rows of
+    /// `width * 4` BGRA bytes. Waits for the GPU.
+    pub fn convert(&mut self, frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::Frame("zero output size".into()));
+        }
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| t.size() != (width, height))
+        {
+            self.target = Some(OffscreenTarget::new(&self.gpu, width, height)?);
+        }
+        let Some(target) = &self.target else {
+            return Err(RenderError::Api("offscreen target missing".into()));
+        };
+        // The target has the picture's aspect; let the picture fill it.
+        self.renderer
+            .set_aspect_ratio(Some(f64::from(width) / f64::from(height)));
+        self.renderer.draw(Some(frame), target.texture())?;
+        target.read_bgra()
+    }
+}
+
 /// A BGRA render-target texture that can be read back to system memory.
 pub struct OffscreenTarget {
     context: ID3D11DeviceContext,

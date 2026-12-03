@@ -16,6 +16,7 @@ members = [
     "crates/platform-windows",
     "crates/video-renderer",
     "crates/cadence",
+    "crates/cadence-gpui",
     "tools/cadence-probe",
     "tools/cadence-decode",
     "tools/cadence-play",
@@ -53,6 +54,8 @@ rubato = { version = "5.1.0", default-features = false, features = ["fft_resampl
 cpal = "0.18.2"
 raw-window-handle = "0.6.2"
 winit = "0.30.13"
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false }
 
 [workspace.lints.rust]
 # Platform crates that wrap OS APIs opt back in with `#[allow(unsafe_code)]`

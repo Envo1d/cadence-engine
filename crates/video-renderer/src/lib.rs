@@ -1,6 +1,6 @@
 //! Video presentation for `cadence-engine`.
 //!
-//! The renderer turns a decoded [`VideoFrame`] (YUV, on the GPU or in system
+//! The renderer turns a decoded `VideoFrame` (YUV, on the GPU or in system
 //! memory) into RGB pixels on a render target: a window's swap chain or a
 //! texture the application composites itself (e.g. a UI framework).
 //!
@@ -10,11 +10,11 @@
 //! colour conversion and scaling, so a hardware-decoded frame goes from the
 //! decoder's texture to the screen without leaving the GPU.
 //!
-//! The platform-independent part, letterboxing ([`fit_rect`]) and the
-//! choice of colour matrix ([`ColorMatrix::guess`]), lives here and is tested
-//! on every OS.
+//! The platform-independent part, letterboxing ([`fit_rect`]) and output
+//! sizing ([`output_size`]), lives here and is tested on every OS. The
+//! colour matrix choice is [`ColorMatrix`] from `engine-video`.
 
-use engine_video::VideoFrame;
+pub use engine_video::ColorMatrix;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -65,30 +65,22 @@ pub fn fit_rect(aspect: f64, target: (u32, u32)) -> Option<Rect> {
     })
 }
 
-/// YCbCr to RGB conversion matrix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColorMatrix {
-    /// ITU-R BT.601, standard-definition video.
-    Bt601,
-    /// ITU-R BT.709, HD video.
-    Bt709,
-}
-
-impl ColorMatrix {
-    /// The conventional matrix for a picture of this size when the stream
-    /// does not say: BT.709 from 720 lines (or 1280 columns) up, BT.601
-    /// below. This is the rule players and TVs have used since HD.
-    pub fn guess(width: u32, height: u32) -> Self {
-        if height >= 720 || width >= 1280 {
-            Self::Bt709
-        } else {
-            Self::Bt601
-        }
+/// Pixel size to convert a picture to for display in a `max` box: the
+/// largest size with the display `aspect` that fits in `max`, but never
+/// larger than the picture's native display size (`native` pixels, widened
+/// or narrowed to `aspect` for anamorphic video). Upscaling is left to
+/// whoever draws the result. `None` if any input is degenerate.
+pub fn output_size(aspect: f64, native: (u32, u32), max: (u32, u32)) -> Option<(u32, u32)> {
+    if native.0 == 0 || native.1 == 0 {
+        return None;
     }
-
-    pub fn for_frame(frame: &VideoFrame) -> Self {
-        Self::guess(frame.width, frame.height)
+    let fitted = fit_rect(aspect, max)?;
+    let native_w = ((f64::from(native.1) * aspect).round() as u32).max(1);
+    if fitted.width() > native_w || fitted.height() > native.1 {
+        // Native display size: keep the height, stretch the width.
+        return Some((native_w, native.1));
     }
+    Some((fitted.width(), fitted.height()))
 }
 
 /// Errors from a renderer.
@@ -161,10 +153,28 @@ mod tests {
     }
 
     #[test]
-    fn matrix_guess() {
-        assert_eq!(ColorMatrix::guess(640, 480), ColorMatrix::Bt601);
-        assert_eq!(ColorMatrix::guess(720, 576), ColorMatrix::Bt601);
-        assert_eq!(ColorMatrix::guess(1280, 720), ColorMatrix::Bt709);
-        assert_eq!(ColorMatrix::guess(1920, 800), ColorMatrix::Bt709);
+    fn output_size_downscales_but_never_upscales() {
+        // 1080p into a 960x540 box: fits exactly.
+        assert_eq!(
+            output_size(16.0 / 9.0, (1920, 1080), (960, 540)),
+            Some((960, 540))
+        );
+        // Into a 4K box: stays at native size.
+        assert_eq!(
+            output_size(16.0 / 9.0, (1920, 1080), (3840, 2160)),
+            Some((1920, 1080))
+        );
+        // Tall box: width-limited.
+        assert_eq!(
+            output_size(16.0 / 9.0, (1920, 1080), (800, 2000)),
+            Some((800, 450))
+        );
+        // Anamorphic 720x576 shown at 16:9: native display width 1024.
+        assert_eq!(
+            output_size(16.0 / 9.0, (720, 576), (4000, 4000)),
+            Some((1024, 576))
+        );
+        assert_eq!(output_size(1.0, (0, 10), (10, 10)), None);
+        assert_eq!(output_size(1.0, (10, 10), (0, 10)), None);
     }
 }

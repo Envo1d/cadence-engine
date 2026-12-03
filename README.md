@@ -39,7 +39,8 @@ crates/
   platform-windows  Media Foundation H.264/HEVC decoding (D3D11/DXVA or software), shared D3D11 device
   audio-output      sound card output through cpal (WASAPI on Windows)
   video-renderer    D3D11 video-processor rendering to windows and textures
-  cadence           facade for applications: one dependency, Player::open
+  cadence           facade for applications: one dependency, Player::open, BGRA frame conversion
+  cadence-gpui      gpui integration: VideoPlayer entity and video_view element (Windows, macOS)
 tools/
   cadence-probe     command-line media inspector
   cadence-decode    decodes a file and reports backends, frame counts and speed
@@ -58,6 +59,7 @@ cargo run -p cadence-decode -- --sw --wav out.wav song.mkv
 cargo run -p cadence-play -- --list-devices
 cargo run -p cadence-play -- --start 30 --volume 0.5 song.mp3
 cargo run --release -p cadence-player -- movie.mp4
+cargo run --release -p cadence-gpui --example player -- movie.mp4
 ```
 
 ## Using it from an application
@@ -88,6 +90,23 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features
 cargo test --workspace
 ```
+
+### In a gpui application
+
+```toml
+[dependencies]
+cadence-gpui = { path = "../cadence-engine/crates/cadence-gpui" }
+```
+
+```rust
+let player = cadence_gpui::cadence::Player::open("movie.mp4")?;
+let video = cx.new(|cx| cadence_gpui::VideoPlayer::new(player, cx));
+// in render():
+div().size_full().child(cadence_gpui::video_view(video.clone()).size_full())
+```
+
+gpui 0.2.2 does not build on Linux at the moment, so `cadence-gpui` is
+empty there.
 
 ## License
 

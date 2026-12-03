@@ -62,3 +62,64 @@ fn plays_h264_to_the_end_with_gpu_frames() {
         assert!(gpu_frames > 0);
     }
 }
+
+/// GPU and CPU conversion agree on a real decoded frame.
+#[cfg(windows)]
+#[test]
+fn bgra_conversion_gpu_matches_cpu() {
+    use cadence::FrameConverter;
+    let mut p = match Player::open_with(fixture("h264-aac.mp4"), silent()) {
+        Ok(p) => p,
+        Err(e) => panic!("open: {e}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.current_frame().is_none() {
+        assert!(Instant::now() < deadline, "no frame");
+        p.update();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let Some(frame) = p.current_frame().cloned() else {
+        return;
+    };
+    let mut gpu = FrameConverter::new(&p);
+    let mut cpu = FrameConverter::cpu_only();
+    let a = gpu
+        .convert(&frame, None, (1000, 1000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let b = cpu
+        .convert(&frame, None, (1000, 1000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Native size: no upscaling.
+    assert_eq!((a.width, a.height), (64, 48));
+    assert_eq!((b.width, b.height), (64, 48));
+    println!("converter on GPU: {}", gpu.uses_gpu());
+    // Same colours overall: the average of each channel agrees within a
+    // few levels (exact colours are checked on flat frames in
+    // video-renderer's tests; on a real picture filtering shifts averages).
+    // (Pixel by pixel they differ at sharp edges, because the GPU filters
+    // chroma while the CPU takes the nearest sample.)
+    for c in 0..3 {
+        let avg =
+            |d: &[u8]| d.chunks(4).map(|p| f64::from(p[c])).sum::<f64>() / (d.len() / 4) as f64;
+        let (ga, ca) = (avg(&a.data), avg(&b.data));
+        assert!(
+            (ga - ca).abs() < 8.0,
+            "channel {c}: gpu {ga:.1} cpu {ca:.1}"
+        );
+    }
+    let total: u64 = a
+        .data
+        .iter()
+        .zip(&b.data)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum();
+    let mean = total as f64 / a.data.len() as f64;
+    println!("mean per-byte difference gpu vs cpu: {mean:.2}");
+    assert!(mean < 16.0, "mean difference {mean}");
+    // Downscaled output keeps the aspect.
+    let small = gpu
+        .convert(&frame, None, (32, 100))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((small.width, small.height), (32, 24));
+    assert_eq!(small.data.len(), 32 * 24 * 4);
+}
