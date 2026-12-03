@@ -1,0 +1,23 @@
+[package]
+name = "engine-codec"
+description = "Decoder abstraction and backend registry for cadence-engine, plus pure-Rust audio backends (PCM, MP3, AAC)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-media.workspace = true
+engine-audio.workspace = true
+engine-video.workspace = true
+thiserror.workspace = true
+rusty_mp3.workspace = true
+rusty_aac.workspace = true
+
+[dev-dependencies]
+engine-demux.workspace = true
+
+[lints]
+workspace = true

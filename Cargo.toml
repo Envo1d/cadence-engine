@@ -6,7 +6,12 @@ members = [
     "crates/engine-media",
     "crates/engine-demux",
     "crates/engine-metadata",
+    "crates/engine-audio",
+    "crates/engine-video",
+    "crates/engine-codec",
+    "crates/platform-windows",
     "tools/cadence-probe",
+    "tools/cadence-decode",
 ]
 
 [workspace.package]
@@ -22,13 +27,24 @@ engine-io = { path = "crates/engine-io" }
 engine-media = { path = "crates/engine-media" }
 engine-demux = { path = "crates/engine-demux" }
 engine-metadata = { path = "crates/engine-metadata" }
+engine-audio = { path = "crates/engine-audio" }
+engine-video = { path = "crates/engine-video" }
+engine-codec = { path = "crates/engine-codec" }
+platform-windows = { path = "crates/platform-windows" }
 thiserror = "2"
+rusty_mp3 = "=1.2.2"
+rusty_aac = "=2.3.0"
+windows = "0.62.2"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Platform crates that wrap OS APIs opt back in with `#[allow(unsafe_code)]`
+# on the specific module; every unsafe block needs a `// SAFETY:` comment.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+undocumented_unsafe_blocks = "warn"

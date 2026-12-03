@@ -1,0 +1,175 @@
+//! Decodes the audio of the shared fixtures with the built-in backends.
+//! Every fixture holds a 440 Hz sine, so a correct decode shows a dominant
+//! 440 Hz component and the right amount of audio.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use engine_audio::AudioFrame;
+use engine_codec::Registry;
+use engine_demux::open_file;
+use engine_media::MediaType;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+struct Decoded {
+    backend: &'static str,
+    frames: Vec<AudioFrame>,
+}
+
+fn decode_audio(name: &str) -> Decoded {
+    let mut demuxer = open_file(fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let stream = demuxer
+        .streams()
+        .iter()
+        .find(|s| s.media_type == MediaType::Audio)
+        .cloned()
+        .unwrap_or_else(|| panic!("{name}: no audio stream"));
+    let opened = Registry::with_builtin()
+        .open_audio(&stream)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut decoder = opened.decoder;
+    let mut frames = Vec::new();
+    let drain = |d: &mut dyn engine_codec::AudioDecoder, out: &mut Vec<AudioFrame>| {
+        while let Some(f) = d.receive_frame().unwrap_or_else(|e| panic!("{name}: {e}")) {
+            out.push(f);
+        }
+    };
+    while let Some(p) = demuxer
+        .read_packet()
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+    {
+        if p.stream_index != stream.index {
+            continue;
+        }
+        decoder
+            .send_packet(&p)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        drain(&mut *decoder, &mut frames);
+    }
+    decoder.send_eof().unwrap_or_else(|e| panic!("{name}: {e}"));
+    drain(&mut *decoder, &mut frames);
+    Decoded {
+        backend: opened.backend,
+        frames,
+    }
+}
+
+/// Samples of channel 0 with non-negative timestamps (pre-roll removed).
+fn presented_mono(frames: &[AudioFrame]) -> Vec<f32> {
+    let mut out = Vec::new();
+    for f in frames {
+        let start = f.pts.unwrap_or(0);
+        let ch = usize::from(f.channels);
+        for (i, s) in f.samples.chunks_exact(ch).enumerate() {
+            if start + i as i64 >= 0 {
+                out.push(s[0]);
+            }
+        }
+    }
+    out
+}
+
+/// Relative power of `freq` (Goertzel) compared with total signal power.
+fn tone_ratio(samples: &[f32], rate: u32, freq: f64) -> f64 {
+    let w = 2.0 * std::f64::consts::PI * freq / f64::from(rate);
+    let coeff = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    let mut energy = 0.0f64;
+    for &x in samples {
+        let x = f64::from(x);
+        let s0 = x + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+        energy += x * x;
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    // A pure tone of N samples has Goertzel power N^2 A^2 / 4 and energy N A^2 / 2.
+    power / (energy * samples.len() as f64 / 2.0)
+}
+
+fn check_tone(d: &Decoded, rate: u32, expected: Duration) {
+    assert!(d.frames.iter().all(|f| f.sample_rate == rate));
+    // Timestamps are continuous: each frame starts where the previous ended.
+    for w in d.frames.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        assert_eq!(
+            a.pts.map(|p| p + a.frames() as i64),
+            b.pts,
+            "gap in timestamps"
+        );
+    }
+    let mono = presented_mono(&d.frames);
+    let secs = mono.len() as f64 / f64::from(rate);
+    let want = expected.as_secs_f64();
+    assert!(
+        (secs - want).abs() < 0.05,
+        "decoded {secs:.3}s, expected ~{want:.3}s"
+    );
+    let ratio = tone_ratio(&mono, rate, 440.0);
+    assert!(
+        ratio > 0.9,
+        "440 Hz carries only {:.1}% of the power",
+        ratio * 100.0
+    );
+    let peak = mono.iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!(peak > 0.05 && peak <= 1.1, "implausible peak {peak}");
+}
+
+#[test]
+fn aac_lc_in_mp4() {
+    let d = decode_audio("h264-aac.mp4");
+    assert_eq!(d.backend, "rusty-aac");
+    // Priming: the first frame starts at -1024 samples.
+    assert_eq!(d.frames[0].pts, Some(-1024));
+    check_tone(&d, 44_100, Duration::from_millis(1023));
+}
+
+#[test]
+fn mp3_in_matroska() {
+    let d = decode_audio("hevc-mp3.mkv");
+    assert_eq!(d.backend, "rusty-mp3");
+    check_tone(&d, 44_100, Duration::from_millis(1000));
+}
+
+#[test]
+fn pcm_in_wav_is_exact() {
+    let d = decode_audio("sine-8k-s16.wav");
+    assert_eq!(d.backend, "pcm");
+    assert_eq!(d.frames.iter().map(AudioFrame::frames).sum::<usize>(), 8000);
+    check_tone(&d, 8000, Duration::from_secs(1));
+}
+
+#[test]
+fn flush_restarts_timestamps_after_seek() {
+    let mut demuxer = open_file(fixture("h264-aac.mp4")).unwrap_or_else(|e| panic!("{e}"));
+    let stream = demuxer.streams()[1].clone();
+    let mut dec = Registry::with_builtin()
+        .open_audio(&stream)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .decoder;
+    demuxer
+        .seek(Duration::from_millis(500))
+        .unwrap_or_else(|e| panic!("{e}"));
+    dec.flush();
+    let p = loop {
+        match demuxer.read_packet() {
+            Ok(Some(p)) if p.stream_index == 1 => break p,
+            Ok(Some(_)) => continue,
+            other => panic!("no audio packet after seek: {other:?}"),
+        }
+    };
+    dec.send_packet(&p).unwrap_or_else(|e| panic!("{e}"));
+    let f = dec
+        .receive_frame()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("no frame"));
+    let t = f.pts_timestamp().map_or(f64::NAN, |t| t.as_secs_f64());
+    // The video keyframe for 0.5 s has DTS 0.32 s (B-frame delay); audio resumes just before it.
+    assert!((0.25..=0.5).contains(&t), "first frame after seek at {t}s");
+}

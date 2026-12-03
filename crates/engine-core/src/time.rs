@@ -22,7 +22,7 @@ impl Rational {
     };
 
     /// Creates a reduced fraction. Returns `None` if either part is zero.
-    pub fn new(num: u64, den: u64) -> Option<Self> {
+    pub const fn new(num: u64, den: u64) -> Option<Self> {
         if num == 0 || den == 0 {
             return None;
         }
@@ -34,15 +34,15 @@ impl Rational {
     }
 
     /// `1 / den`, the most common time-base shape (e.g. a sample rate).
-    pub fn per_second(den: u64) -> Option<Self> {
+    pub const fn per_second(den: u64) -> Option<Self> {
         Self::new(1, den)
     }
 
-    pub fn num(self) -> u64 {
+    pub const fn num(self) -> u64 {
         self.num
     }
 
-    pub fn den(self) -> u64 {
+    pub const fn den(self) -> u64 {
         self.den
     }
 
@@ -131,9 +131,11 @@ impl Timestamp {
     }
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
+const fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
-        (a, b) = (b, a % b);
+        let t = a % b;
+        a = b;
+        b = t;
     }
     a
 }
