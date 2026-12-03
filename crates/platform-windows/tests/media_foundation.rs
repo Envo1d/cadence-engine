@@ -82,6 +82,33 @@ fn registry() -> Registry {
     r
 }
 
+/// Hardware decoders on a shared device, frames left on the GPU.
+fn gpu_registry() -> Option<Registry> {
+    let gpu = match platform_windows::GpuContext::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIPPED: no D3D11 device: {e}");
+            return None;
+        }
+    };
+    let mut r = Registry::new();
+    platform_windows::register_with_gpu(&mut r, &gpu);
+    Some(r)
+}
+
+/// Decoded frames, with GPU frames copied to system memory as they arrive
+/// (holding on to GPU frames would exhaust the decoder's texture pool).
+/// Returns the frames and how many arrived on the GPU.
+fn collect(frame: VideoFrame, frames: &mut Vec<VideoFrame>, gpu: &mut usize) {
+    if frame.is_gpu() {
+        *gpu += 1;
+        assert_eq!(frame.gpu_surface().map(|s| s.api()), Some("d3d11"));
+        frames.push(frame.to_cpu().unwrap_or_else(|e| panic!("readback: {e}")));
+    } else {
+        frames.push(frame);
+    }
+}
+
 /// Decodes the video stream; `None` if no backend allowed by `policy` can
 /// open it (reason printed), so machines without HEVC support or without a
 /// GPU skip instead of failing.
@@ -90,6 +117,15 @@ fn decode(
     policy: HardwarePolicy,
     seek: Option<Duration>,
 ) -> Option<(BackendKind, Vec<VideoFrame>)> {
+    decode_with(registry(), name, policy, seek).map(|(k, f, _)| (k, f))
+}
+
+fn decode_with(
+    registry: Registry,
+    name: &str,
+    policy: HardwarePolicy,
+    seek: Option<Duration>,
+) -> Option<(BackendKind, Vec<VideoFrame>, usize)> {
     let mut demuxer = open_file(fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let stream = demuxer
         .streams()
@@ -97,7 +133,7 @@ fn decode(
         .find(|s| s.media_type == MediaType::Video)
         .cloned()
         .unwrap_or_else(|| panic!("{name}: no video"));
-    let opened = match registry().open_video(&stream, policy) {
+    let opened = match registry.open_video(&stream, policy) {
         Ok(o) => o,
         Err(e @ DecodeError::NoDecoder { .. }) => {
             eprintln!("SKIPPED {name} ({policy:?}): {e}");
@@ -120,6 +156,7 @@ fn decode(
         dec.flush();
     }
     let mut frames = Vec::new();
+    let mut gpu = 0;
     while let Some(p) = demuxer.read_packet().unwrap_or_else(|e| panic!("{e}")) {
         if p.stream_index != stream.index {
             continue;
@@ -130,7 +167,7 @@ fn decode(
             .receive_frame()
             .unwrap_or_else(|e| panic!("{name}: {e}"))
         {
-            frames.push(f);
+            collect(f, &mut frames, &mut gpu);
         }
     }
     dec.send_eof().unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -138,16 +175,40 @@ fn decode(
         .receive_frame()
         .unwrap_or_else(|e| panic!("{name}: {e}"))
     {
-        frames.push(f);
+        collect(f, &mut frames, &mut gpu);
     }
     frames.sort_by_key(|f| f.pts.unwrap_or(i64::MIN));
-    Some((opened.kind, frames))
+    Some((opened.kind, frames, gpu))
 }
 
 fn check(name: &str, policy: HardwarePolicy, expected: &[u64]) {
     let Some((kind, frames)) = decode(name, policy, None) else {
         return;
     };
+    check_frames(name, policy, kind, &frames, expected);
+}
+
+/// Zero-copy path: frames stay in D3D11 textures; their readback must be
+/// bit-identical to FFmpeg too.
+fn check_gpu(name: &str, expected: &[u64]) {
+    let Some(registry) = gpu_registry() else {
+        return;
+    };
+    let Some((kind, frames, gpu)) = decode_with(registry, name, HardwarePolicy::Require, None)
+    else {
+        return;
+    };
+    assert_eq!(gpu, frames.len(), "{name}: every frame on the GPU");
+    check_frames(name, HardwarePolicy::Require, kind, &frames, expected);
+}
+
+fn check_frames(
+    name: &str,
+    policy: HardwarePolicy,
+    kind: BackendKind,
+    frames: &[VideoFrame],
+    expected: &[u64],
+) {
     if policy == HardwarePolicy::Require {
         assert_eq!(kind, BackendKind::Hardware);
     }
@@ -179,6 +240,16 @@ fn h264_software_matches_ffmpeg() {
 #[test]
 fn h264_hardware_matches_ffmpeg() {
     check("h264-aac.mp4", HardwarePolicy::Require, &H264_MP4);
+}
+
+#[test]
+fn h264_gpu_frames_match_ffmpeg() {
+    check_gpu("h264-aac.mp4", &H264_MP4);
+}
+
+#[test]
+fn hevc_gpu_frames_match_ffmpeg() {
+    check_gpu("hevc-mp3.mkv", &HEVC_MKV);
 }
 
 #[test]

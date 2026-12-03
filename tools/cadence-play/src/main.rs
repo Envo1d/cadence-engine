@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use audio_output::{AudioOutput, OutputConfig};
+use audio_output::{AudioOutput, AudioWriter, OutputConfig};
 use engine_audio::{AudioConverter, AudioFrame};
 use engine_codec::{AudioDecoder, Registry};
 use engine_core::{Rational, Timestamp};
@@ -145,7 +145,7 @@ impl AudioPath {
     fn seek(
         &mut self,
         demuxer: &mut dyn Demuxer,
-        output: &mut AudioOutput,
+        writer: &mut AudioWriter,
         to: f64,
     ) -> Result<(), BoxError> {
         demuxer.seek(Duration::from_secs_f64(to))?;
@@ -153,7 +153,7 @@ impl AudioPath {
         self.converter.reset();
         self.converted.clear();
         self.trim_before = to;
-        output.flush(seconds(to));
+        writer.flush(seconds(to));
         Ok(())
     }
 }
@@ -172,7 +172,7 @@ fn play(args: &Args) -> Result<(), BoxError> {
         .ok_or("no audio stream")?;
     let opened = registry.open_audio(&stream)?;
 
-    let mut output = AudioOutput::open(&OutputConfig {
+    let (mut output, mut writer) = AudioOutput::open(&OutputConfig {
         device: args.device.clone(),
         ..OutputConfig::default()
     })?;
@@ -203,7 +203,7 @@ fn play(args: &Args) -> Result<(), BoxError> {
         converted: Vec::new(),
     };
     if args.start > 0.0 {
-        path.seek(demuxer.as_mut(), &mut output, args.start)?;
+        path.seek(demuxer.as_mut(), &mut writer, args.start)?;
     }
 
     let mut jump = args.jump;
@@ -213,14 +213,14 @@ fn play(args: &Args) -> Result<(), BoxError> {
         // 1. Hand converted samples to the device, waiting while the ring is full.
         let mut off = 0;
         while off < path.converted.len() {
-            off += output.write(&path.converted[off..]);
+            off += writer.write(&path.converted[off..]);
             if off < path.converted.len() {
                 if !output.is_playing() {
                     // Ring pre-filled: start the device.
                     output.play()?;
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                status.show(&output);
+                status.show(&output, &writer);
                 if let Some(e) = output.poll_error() {
                     return Err(e.into());
                 }
@@ -228,7 +228,7 @@ fn play(args: &Args) -> Result<(), BoxError> {
                     if output.clock().position().as_secs_f64() >= at {
                         jump = None;
                         println!("\njump {at:.2} s -> {to:.2} s");
-                        path.seek(demuxer.as_mut(), &mut output, to)?;
+                        path.seek(demuxer.as_mut(), &mut writer, to)?;
                         eof = false;
                         break;
                     }
@@ -263,17 +263,17 @@ fn play(args: &Args) -> Result<(), BoxError> {
     }
 
     // 3. Let the device play out what is queued.
-    output.finish();
+    writer.finish();
     output.play()?;
-    while !output.is_drained() {
+    while !writer.is_drained() {
         std::thread::sleep(Duration::from_millis(10));
-        status.show(&output);
+        status.show(&output, &writer);
         if let Some(e) = output.poll_error() {
             return Err(e.into());
         }
     }
     std::thread::sleep(output.clock().latency() + Duration::from_millis(20));
-    status.show(&output);
+    status.show(&output, &writer);
     println!();
     let stats = output.stats();
     println!(
@@ -301,7 +301,7 @@ impl Status {
         }
     }
 
-    fn show(&mut self, output: &AudioOutput) {
+    fn show(&mut self, output: &AudioOutput, writer: &AudioWriter) {
         if self.last.elapsed() < Duration::from_millis(100) {
             return;
         }
@@ -314,7 +314,7 @@ impl Status {
         print!(
             "\r{:>7.2} / {total} s   queued {:>4.0} ms   underruns {}   ",
             output.clock().position().as_secs_f64(),
-            output.queued() as f64 / per_ms,
+            writer.queued() as f64 / per_ms,
             output.stats().underruns
         );
         let _ = std::io::stdout().flush();

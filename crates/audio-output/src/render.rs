@@ -82,7 +82,10 @@ impl Renderer {
         let frames = (filled / self.channels) as u64;
         // Silence before the first sample after a start or seek is expected.
         let had_audio = self.clock.frames() + frames > 0;
-        if filled < wanted && had_audio && !c.ended.load(Ordering::Acquire) {
+        let ended = c.ended.load(Ordering::Acquire);
+        c.drained
+            .store(ended && self.consumer.available() == 0, Ordering::Release);
+        if filled < wanted && had_audio && !ended {
             c.underruns.fetch_add(1, Ordering::Relaxed);
         }
         self.clock.advance(frames, now, latency);
@@ -154,6 +157,7 @@ mod tests {
         r.control.ended.store(true, Ordering::Release);
         r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
         assert_eq!(r.control.underruns.load(Ordering::Relaxed), 0);
+        assert!(r.control.drained.load(Ordering::Acquire));
     }
 
     #[test]

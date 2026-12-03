@@ -1,0 +1,186 @@
+//! Renders into an offscreen texture on a real D3D11 device and checks
+//! the pixels. Windows only; skips if the machine has no D3D11 video device.
+#![cfg(windows)]
+
+use std::path::PathBuf;
+
+use engine_codec::{HardwarePolicy, Registry};
+use engine_core::Rational;
+use engine_media::MediaType;
+use engine_video::{FrameData, PixelFormat, Plane, VideoFrame};
+use platform_windows::GpuContext;
+use video_renderer::d3d11::{OffscreenTarget, VideoRenderer};
+
+fn gpu() -> Option<(GpuContext, VideoRenderer)> {
+    let gpu = match GpuContext::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIPPED: no D3D11 device: {e}");
+            return None;
+        }
+    };
+    match VideoRenderer::new(&gpu) {
+        Ok(r) => Some((gpu, r)),
+        Err(e) => {
+            eprintln!("SKIPPED: no video processor: {e}");
+            None
+        }
+    }
+}
+
+/// A flat NV12 frame of one YCbCr colour.
+fn flat(width: u32, height: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
+    let (w, h) = (width as usize, height as usize);
+    let uv: Vec<u8> = [cb, cr].repeat(w.div_ceil(2) * h.div_ceil(2));
+    VideoFrame {
+        pts: Some(0),
+        time_base: Rational::NANOSECOND,
+        width,
+        height,
+        format: PixelFormat::Nv12,
+        data: FrameData::Cpu(vec![
+            Plane {
+                data: vec![y; w * h],
+                stride: w,
+            },
+            Plane {
+                data: uv,
+                stride: w.div_ceil(2) * 2,
+            },
+        ]),
+    }
+}
+
+/// (B, G, R) at pixel (x, y).
+fn px(bgra: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8) {
+    let i = ((y * width + x) * 4) as usize;
+    (bgra[i], bgra[i + 1], bgra[i + 2])
+}
+
+fn near(a: (u8, u8, u8), b: (u8, u8, u8), tol: u8) -> bool {
+    a.0.abs_diff(b.0) <= tol && a.1.abs_diff(b.1) <= tol && a.2.abs_diff(b.2) <= tol
+}
+
+fn render(
+    r: &mut VideoRenderer,
+    gpu: &GpuContext,
+    frame: Option<&VideoFrame>,
+    size: (u32, u32),
+) -> Vec<u8> {
+    let target = OffscreenTarget::new(gpu, size.0, size.1).unwrap_or_else(|e| panic!("{e}"));
+    r.draw(frame, target.texture())
+        .unwrap_or_else(|e| panic!("draw: {e}"));
+    target.read_bgra().unwrap_or_else(|e| panic!("read: {e}"))
+}
+
+#[test]
+fn studio_range_white_black_and_red() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    // Studio range: Y 235 is white, Y 16 black.
+    let white = render(&mut r, &gpu, Some(&flat(64, 48, 235, 128, 128)), (64, 48));
+    assert!(
+        near(px(&white, 64, 32, 24), (255, 255, 255), 3),
+        "{:?}",
+        px(&white, 64, 32, 24)
+    );
+    let black = render(&mut r, &gpu, Some(&flat(64, 48, 16, 128, 128)), (64, 48));
+    assert!(
+        near(px(&black, 64, 32, 24), (0, 0, 0), 3),
+        "{:?}",
+        px(&black, 64, 32, 24)
+    );
+    // BT.601 red (small frame -> 601): Y 81, Cb 90, Cr 240.
+    let red = render(&mut r, &gpu, Some(&flat(64, 48, 81, 90, 240)), (64, 48));
+    let p = px(&red, 64, 32, 24);
+    assert!(
+        p.2 > 230 && p.1 < 30 && p.0 < 30,
+        "red came out as BGR {p:?}"
+    );
+}
+
+#[test]
+fn pillarbox_and_scaling() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    // 4:3 white picture in a 2:1 target: 128x64 -> picture 85 px wide, centred.
+    let out = render(&mut r, &gpu, Some(&flat(64, 48, 235, 128, 128)), (128, 64));
+    assert!(near(px(&out, 128, 5, 32), (0, 0, 0), 2), "left bar");
+    assert!(near(px(&out, 128, 122, 32), (0, 0, 0), 2), "right bar");
+    assert!(near(px(&out, 128, 64, 32), (255, 255, 255), 3), "picture");
+    assert!(
+        near(px(&out, 128, 64, 1), (255, 255, 255), 3),
+        "full height"
+    );
+}
+
+#[test]
+fn no_frame_fills_background_and_odd_sizes_upload() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    r.set_background([0.0, 0.0, 1.0]);
+    let out = render(&mut r, &gpu, None, (32, 32));
+    assert!(
+        near(px(&out, 32, 16, 16), (255, 0, 0), 2),
+        "{:?}",
+        px(&out, 32, 16, 16)
+    );
+    r.set_background([0.0; 3]);
+    // Odd size: padded to even internally, still renders.
+    let out = render(&mut r, &gpu, Some(&flat(33, 25, 235, 128, 128)), (33, 25));
+    assert!(near(px(&out, 33, 16, 12), (255, 255, 255), 3));
+}
+
+/// A hardware-decoded frame rendered straight from the decoder texture
+/// looks the same as its CPU copy rendered through the upload path.
+#[test]
+fn gpu_frame_matches_its_cpu_copy() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/h264-aac.mp4");
+    let mut demuxer = engine_demux::open_file(&path).unwrap_or_else(|e| panic!("{e}"));
+    let Some(stream) = demuxer
+        .streams()
+        .iter()
+        .find(|s| s.media_type == MediaType::Video)
+        .cloned()
+    else {
+        panic!("no video stream");
+    };
+    let mut registry = Registry::new();
+    platform_windows::register_with_gpu(&mut registry, &gpu);
+    let mut dec = match registry.open_video(&stream, HardwarePolicy::Require) {
+        Ok(o) => o.decoder,
+        Err(e) => {
+            eprintln!("SKIPPED: no hardware H.264 decoder: {e}");
+            return;
+        }
+    };
+    let mut frame = None;
+    while frame.is_none() {
+        let Some(p) = demuxer.read_packet().unwrap_or_else(|e| panic!("{e}")) else {
+            let _ = dec.send_eof();
+            frame = dec.receive_frame().unwrap_or_else(|e| panic!("{e}"));
+            break;
+        };
+        if p.stream_index == stream.index {
+            dec.send_packet(&p).unwrap_or_else(|e| panic!("{e}"));
+            frame = dec.receive_frame().unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+    let Some(frame) = frame else {
+        panic!("no frame decoded")
+    };
+    assert!(frame.is_gpu());
+    let cpu = frame.to_cpu().unwrap_or_else(|e| panic!("{e}"));
+    let a = render(&mut r, &gpu, Some(&frame), (128, 96));
+    let b = render(&mut r, &gpu, Some(&cpu), (128, 96));
+    let worst = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0);
+    assert!(worst <= 2, "GPU and CPU paths differ by up to {worst}");
+    // And the picture is not blank.
+    assert!(
+        a.chunks(4)
+            .any(|p| p[0] != a[0] || p[1] != a[1] || p[2] != a[2])
+    );
+}

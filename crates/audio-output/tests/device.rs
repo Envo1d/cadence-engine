@@ -4,19 +4,19 @@
 
 use std::time::{Duration, Instant};
 
-use audio_output::{AudioOutput, OutputConfig};
+use audio_output::{AudioOutput, AudioWriter, OutputConfig};
 use engine_core::{Rational, Timestamp};
 
-fn open() -> Option<AudioOutput> {
+fn open() -> Option<(AudioOutput, AudioWriter)> {
     match AudioOutput::open(&OutputConfig::default()) {
-        Ok(o) => {
+        Ok((o, w)) => {
             println!(
                 "device: {} via {} ({:?})",
                 o.device_name(),
                 o.host_name(),
                 o.format()
             );
-            Some(o)
+            Some((o, w))
         }
         Err(e) => {
             println!("SKIPPED: no usable audio output ({e})");
@@ -27,20 +27,22 @@ fn open() -> Option<AudioOutput> {
 
 #[test]
 fn plays_silence_and_clock_follows() {
-    let Some(mut out) = open() else { return };
+    let Some((mut out, mut w)) = open() else {
+        return;
+    };
     let f = out.format();
     let total = f.sample_rate as usize * usize::from(f.channels) * 3 / 10; // 300 ms
     let silence = vec![0.0f32; total];
-    let mut written = out.write(&silence);
+    let mut written = w.write(&silence);
     assert!(written > 0);
     assert!(out.play().is_ok());
     let deadline = Instant::now() + Duration::from_secs(3);
     while written < total && Instant::now() < deadline {
-        written += out.write(&silence[written..]);
+        written += w.write(&silence[written..]);
         std::thread::sleep(Duration::from_millis(5));
     }
-    out.finish();
-    while !out.is_drained() && Instant::now() < deadline {
+    w.finish();
+    while !w.is_drained() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(out.clock().latency() + Duration::from_millis(30));
@@ -50,7 +52,7 @@ fn plays_silence_and_clock_follows() {
         "position {pos:.3} s, latency {:?}, {stats:?}",
         out.clock().latency()
     );
-    assert!(out.is_drained(), "ring did not drain");
+    assert!(w.is_drained(), "ring did not drain");
     assert!(
         (pos - 0.3).abs() < 0.02,
         "clock at {pos} s after 300 ms of audio"
@@ -61,10 +63,12 @@ fn plays_silence_and_clock_follows() {
 
 #[test]
 fn pause_freezes_and_seek_while_paused_moves_clock() {
-    let Some(mut out) = open() else { return };
+    let Some((mut out, mut w)) = open() else {
+        return;
+    };
     let f = out.format();
     let silence = vec![0.0f32; f.sample_rate as usize * usize::from(f.channels) / 10];
-    out.write(&silence);
+    w.write(&silence);
     assert!(out.play().is_ok());
     std::thread::sleep(Duration::from_millis(60));
     assert!(out.pause().is_ok());
@@ -75,8 +79,8 @@ fn pause_freezes_and_seek_while_paused_moves_clock() {
     let Some(ms) = Rational::new(1, 1000) else {
         panic!("rational");
     };
-    out.flush(Timestamp::new(42_000, ms));
+    w.flush(Timestamp::new(42_000, ms));
     let pos = out.clock().position().as_secs_f64();
     assert!((pos - 42.0).abs() < 1e-9, "{pos}");
-    assert_eq!(out.queued(), out.capacity() - out.free());
+    assert_eq!(w.queued(), w.capacity() - w.free());
 }

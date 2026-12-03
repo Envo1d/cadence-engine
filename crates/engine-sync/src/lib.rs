@@ -33,12 +33,16 @@
 //! callbacks (which arrive every 10 ms or so), and the clamp to `end` freezes
 //! it when the device runs out of data instead of running ahead of the sound.
 //!
+//! Files without audio use a [`SystemClock`] instead. [`latest_due`] is the
+//! rule that decides which video frame belongs on screen at a given clock
+//! position.
+//!
 //! The fields are published with a *sequence lock* so a reader never mixes
 //! values from two different callbacks; everything is atomics, nothing
 //! blocks, and the writer never waits for readers (it is real-time code).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use engine_core::{Rational, Timestamp};
@@ -57,8 +61,12 @@ struct Shared {
     end: AtomicU64,
     at_ns: AtomicU64,
     latency_ns: AtomicU64,
-    /// Position held while paused, in ns; [`NOT_FROZEN`] otherwise.
+    /// Position held while paused or seeking, in ns; [`NOT_FROZEN`] otherwise.
     frozen_ns: AtomicI64,
+    /// `true` for a seek hold: only a `reset` (the output applying the
+    /// flush) releases it. `false` for a pause freeze, which the next
+    /// callback releases.
+    until_reset: AtomicBool,
 }
 
 /// Creates a clock for a device running at `sample_rate`, starting at media time zero.
@@ -78,6 +86,7 @@ pub fn audio_clock(sample_rate: u32) -> Option<(ClockWriter, AudioClock)> {
         at_ns: AtomicU64::new(0),
         latency_ns: AtomicU64::new(0),
         frozen_ns: AtomicI64::new(NOT_FROZEN),
+        until_reset: AtomicBool::new(false),
     });
     Some((
         ClockWriter {
@@ -109,6 +118,9 @@ impl ClockWriter {
             s.end.store(0, Ordering::Relaxed);
             s.at_ns.store(0, Ordering::Relaxed);
         });
+        // The flush that a seek hold waited for has now been applied.
+        self.shared.until_reset.store(false, Ordering::Relaxed);
+        self.shared.frozen_ns.store(NOT_FROZEN, Ordering::Release);
     }
 
     /// Records a callback that handed `media_frames` real samples to the
@@ -138,8 +150,12 @@ impl ClockWriter {
         self.release_hold();
     }
 
-    /// A callback means the device is running again: release a pause hold.
+    /// A callback means the device is running again: release a pause
+    /// freeze (but not a seek hold, which waits for `reset`).
     fn release_hold(&self) {
+        if self.shared.until_reset.load(Ordering::Acquire) {
+            return;
+        }
         if self.shared.frozen_ns.load(Ordering::Relaxed) != NOT_FROZEN {
             self.shared.frozen_ns.store(NOT_FROZEN, Ordering::Release);
         }
@@ -212,23 +228,29 @@ impl AudioClock {
     /// being played.
     pub fn freeze(&self, now: Instant) {
         let ns = self.compute_ns(now);
+        self.shared.until_reset.store(false, Ordering::Relaxed);
         // NOT_FROZEN is i64::MIN, which no real position reaches.
         self.shared
             .frozen_ns
             .store(ns.max(i64::MIN + 1), Ordering::Release);
     }
 
-    /// Holds the clock at `position` until the next callback. Used
-    /// when the position changes while the device is stopped (a seek while
-    /// paused), since no callback runs to report it.
+    /// Holds the clock at `position` until the writer's next
+    /// [`ClockWriter::reset`]. Used for a seek: the output keeps playing
+    /// old samples until its callback applies the flush, and the clock must
+    /// not report their (pre-seek) time meanwhile. Call this *before*
+    /// requesting the flush, so the reset cannot come first.
     pub fn hold(&self, position: Timestamp) {
         let ns = position.rescale(Rational::NANOSECOND).ticks;
+        self.shared.until_reset.store(true, Ordering::Relaxed);
         self.shared
             .frozen_ns
             .store(ns.max(i64::MIN + 1), Ordering::Release);
     }
 
+    /// Releases any freeze or hold immediately.
     pub fn resume(&self) {
+        self.shared.until_reset.store(false, Ordering::Relaxed);
         self.shared.frozen_ns.store(NOT_FROZEN, Ordering::Release);
     }
 
@@ -275,6 +297,91 @@ impl AudioClock {
             }
         }
     }
+}
+
+/// A clock driven by the system timer, for files without audio (or when no
+/// audio device is available). Owned by one thread; not shared.
+#[derive(Clone, Copy, Debug)]
+pub struct SystemClock {
+    /// Media time at `started` (or the frozen position while paused), in ns.
+    base_ns: i64,
+    started: Option<Instant>,
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemClock {
+    /// A paused clock at media time zero.
+    pub fn new() -> Self {
+        Self {
+            base_ns: 0,
+            started: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.started.is_some()
+    }
+
+    pub fn play(&mut self, now: Instant) {
+        if self.started.is_none() {
+            self.started = Some(now);
+        }
+    }
+
+    pub fn pause(&mut self, now: Instant) {
+        self.base_ns = self.position_ns(now);
+        self.started = None;
+    }
+
+    /// Jumps to `position`, keeping the running/paused state.
+    pub fn set(&mut self, position: Timestamp, now: Instant) {
+        self.base_ns = position.rescale(Rational::NANOSECOND).ticks;
+        if self.started.is_some() {
+            self.started = Some(now);
+        }
+    }
+
+    pub fn position_at(&self, now: Instant) -> Timestamp {
+        Timestamp::new(self.position_ns(now), Rational::NANOSECOND)
+    }
+
+    fn position_ns(&self, now: Instant) -> i64 {
+        let elapsed = self
+            .started
+            .map_or(0, |t| duration_ns(now.saturating_duration_since(t)));
+        self.base_ns
+            .saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX))
+    }
+}
+
+/// The A/V sync rule for video: of the queued frames (in presentation
+/// order, timestamps in ns), which one belongs on screen at `clock_ns`?
+///
+/// Returns the index of the newest frame whose timestamp is at most
+/// `clock_ns + tolerance_ns`; frames before it are late and should be
+/// dropped. `None` means the head of the queue is still in the future and
+/// the current picture stays. The tolerance lets a frame be shown slightly
+/// early (up to half a display refresh is typical), which avoids showing it
+/// one refresh late because of timer jitter.
+pub fn latest_due(
+    queue_pts_ns: impl IntoIterator<Item = i64>,
+    clock_ns: i64,
+    tolerance_ns: i64,
+) -> Option<usize> {
+    let limit = clock_ns.saturating_add(tolerance_ns);
+    let mut due = None;
+    for (i, pts) in queue_pts_ns.into_iter().enumerate() {
+        if pts > limit {
+            break;
+        }
+        due = Some(i);
+    }
+    due
 }
 
 fn duration_ns(d: Duration) -> u64 {
@@ -388,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn seek_hold_survives_callbacks_until_reset() {
+        let (mut w, c) = clock();
+        let t0 = Instant::now();
+        w.advance(4800, t0, Duration::ZERO);
+        let Some(secs) = Rational::per_second(1) else {
+            panic!("rational");
+        };
+        c.hold(Timestamp::new(9, secs));
+        // Old samples still playing: callbacks must not release the hold.
+        w.advance(480, t0 + 100 * MS, Duration::ZERO);
+        assert!((ms(c.position_at(t0 + 105 * MS)) - 9_000.0).abs() < 0.05);
+        w.reset(Timestamp::new(9, secs));
+        assert!(!c.is_frozen());
+    }
+
+    #[test]
     fn next_callback_releases_hold() {
         let (mut w, c) = clock();
         let t0 = Instant::now();
@@ -402,6 +525,37 @@ mod tests {
         w.advance(480, t0, Duration::ZERO);
         assert!(!c.is_frozen());
         assert!((ms(c.position_at(t0 + 5 * MS)) - 7_005.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn system_clock_runs_pauses_and_seeks() {
+        let t0 = Instant::now();
+        let mut c = SystemClock::new();
+        assert_eq!(ms(c.position_at(t0 + 50 * MS)), 0.0);
+        c.play(t0);
+        assert!((ms(c.position_at(t0 + 50 * MS)) - 50.0).abs() < 1e-6);
+        c.pause(t0 + 60 * MS);
+        assert!((ms(c.position_at(t0 + 500 * MS)) - 60.0).abs() < 1e-6);
+        let Some(secs) = Rational::per_second(1) else {
+            panic!("rational");
+        };
+        c.set(Timestamp::new(3, secs), t0 + 500 * MS);
+        assert!((ms(c.position_at(t0 + 600 * MS)) - 3000.0).abs() < 1e-6);
+        c.play(t0 + 600 * MS);
+        assert!((ms(c.position_at(t0 + 610 * MS)) - 3010.0).abs() < 1e-6);
+        assert!(c.is_running());
+    }
+
+    #[test]
+    fn latest_due_picks_newest_frame_not_in_future() {
+        let q = [0, 40, 80, 120];
+        assert_eq!(latest_due(q, -10, 0), None);
+        assert_eq!(latest_due(q, 0, 0), Some(0));
+        assert_eq!(latest_due(q, 39, 0), Some(0));
+        assert_eq!(latest_due(q, 39, 2), Some(1));
+        // Far behind: everything but the last due frame is dropped.
+        assert_eq!(latest_due(q, 1000, 0), Some(3));
+        assert_eq!(latest_due([], 1000, 0), None);
     }
 
     #[test]

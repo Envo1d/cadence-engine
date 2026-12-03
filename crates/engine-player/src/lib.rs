@@ -1,0 +1,485 @@
+//! The high-level player of `cadence-engine`.
+//!
+//! [`Player`] ties the pieces together: the [`Pipeline`] decodes on its own
+//! threads, the audio output plays and drives the master clock, and the
+//! player hands out the video frame that belongs on screen *now*.
+//!
+//! It is built for a host that renders on its own schedule (a UI framework
+//! such as gpui, or the `cadence-player` window): call [`Player::update`]
+//! once per displayed frame, then draw [`Player::current_frame`]. The player
+//! never blocks the caller and never owns a window.
+//!
+//! ```no_run
+//! # use engine_player::{Player, PlayerConfig};
+//! let mut player = Player::open("movie.mp4", PlayerConfig::default())?;
+//! player.play()?;
+//! loop {
+//!     if player.update() {
+//!         if let Some(frame) = player.current_frame() {
+//!             // draw `frame` (a D3D11 texture or CPU planes)
+//!         }
+//!     }
+//!     # break;
+//! }
+//! # Ok::<(), engine_player::PlayerError>(())
+//! ```
+//!
+//! # Clocks
+//!
+//! With audio, the sound card is the master clock (`engine_sync::AudioClock`)
+//! and video follows it. Without audio (no stream, no device, or
+//! [`AudioMode::Disabled`]) a [`SystemClock`] takes over. If the audio ends
+//! before the video, the player switches to a system clock at that point so
+//! the remaining video keeps moving.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use audio_output::{AudioOutput, OutputConfig, OutputError};
+use engine_codec::{HardwarePolicy, Registry};
+use engine_core::{Rational, Timestamp};
+use engine_pipeline::{ActiveStream, Pipeline, PipelineConfig, PipelineError, PipelineEvent};
+use engine_sync::{AudioClock, SystemClock};
+use engine_video::VideoFrame;
+
+pub use engine_pipeline::ActiveStream as StreamDecoder;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlayerError {
+    #[error(transparent)]
+    Pipeline(#[from] PipelineError),
+    #[error(transparent)]
+    Output(#[from] OutputError),
+}
+
+/// Which audio device to play on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AudioMode {
+    /// The system's default output device.
+    #[default]
+    Default,
+    /// The first device whose name contains this text (case-insensitive).
+    Device(String),
+    /// Ignore the audio stream; video runs on the system clock.
+    Disabled,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlayerConfig {
+    /// Decoder backends. Platform crates add hardware decoders to it.
+    pub registry: Registry,
+    pub hardware: HardwarePolicy,
+    pub audio: AudioMode,
+    /// Audio buffered ahead of the device. Larger survives hiccups better;
+    /// smaller makes seeking and volume react sooner.
+    pub audio_buffer: Duration,
+    /// Decoded video frames buffered ahead of presentation.
+    pub frame_queue: usize,
+    /// How early a frame may be shown; half the display's refresh interval
+    /// is ideal (the default, 4 ms, suits 120 Hz and is fine at 60 Hz).
+    pub frame_tolerance: Duration,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            registry: Registry::with_builtin(),
+            hardware: HardwarePolicy::Prefer,
+            audio: AudioMode::Default,
+            audio_buffer: Duration::from_millis(200),
+            frame_queue: 4,
+            frame_tolerance: Duration::from_millis(4),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerState {
+    Paused,
+    Playing,
+    /// Reached the end; `play` restarts from the beginning.
+    Ended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerEvent {
+    /// Playback reached the end of the file.
+    Ended,
+    /// Something went wrong but playback continues (a stream was skipped,
+    /// a packet failed to decode, no audio device).
+    Warning(String),
+    /// The audio device failed (e.g. unplugged). Playback continues on the
+    /// system clock without sound.
+    AudioLost(String),
+}
+
+/// Counters for an on-screen display or diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerStats {
+    /// Frames that were due but skipped because a newer frame was due too.
+    pub frames_dropped: u64,
+    pub frames_shown: u64,
+    pub audio_underruns: u64,
+}
+
+enum Clock {
+    Audio(AudioClock),
+    System(SystemClock),
+}
+
+pub struct Player {
+    // The pipeline owns the audio writer; drop it (stop the threads) before
+    // the output it writes into.
+    pipeline: Pipeline,
+    output: Option<AudioOutput>,
+    clock: Clock,
+    state: PlayerState,
+    current: Option<VideoFrame>,
+    /// Show the next frame regardless of the clock (after open and seek, so
+    /// a paused player still displays the new position).
+    want_preview: bool,
+    stats: PlayerStats,
+    events: VecDeque<PlayerEvent>,
+    tolerance: Duration,
+    volume: f32,
+    /// When the audio output was first seen drained at the end.
+    drained_at: Option<Instant>,
+}
+
+impl std::fmt::Debug for Player {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Player")
+            .field("state", &self.state)
+            .field("position", &self.position())
+            .field("pipeline", &self.pipeline)
+            .finish_non_exhaustive()
+    }
+}
+
+fn ts(d: Duration) -> Timestamp {
+    Timestamp::new(
+        i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Rational::NANOSECOND,
+    )
+}
+
+impl Player {
+    /// Opens a local file, paused at the beginning. Decoding starts at once,
+    /// so the first frame is usually available after one or two `update`s.
+    pub fn open(path: impl AsRef<Path>, config: PlayerConfig) -> Result<Self, PlayerError> {
+        let mut events = VecDeque::new();
+        let device = match &config.audio {
+            AudioMode::Default => Some(None),
+            AudioMode::Device(name) => Some(Some(name.clone())),
+            AudioMode::Disabled => None,
+        };
+        let mut output = None;
+        let mut sink = None;
+        if let Some(device) = device {
+            match AudioOutput::open(&OutputConfig {
+                device,
+                buffer: config.audio_buffer,
+            }) {
+                Ok((o, w)) => {
+                    output = Some(o);
+                    sink = Some(Box::new(w) as Box<dyn engine_audio::AudioSink>);
+                }
+                Err(e) => events.push_back(PlayerEvent::Warning(format!(
+                    "no audio output, playing without sound: {e}"
+                ))),
+            }
+        }
+        let pipeline = Pipeline::open(
+            path,
+            PipelineConfig {
+                registry: config.registry,
+                hardware: config.hardware,
+                audio: sink,
+                video: true,
+                frame_queue: config.frame_queue,
+                packet_queue: 128,
+            },
+        )?;
+        if pipeline.audio_stream().is_none() {
+            // No audio to play: the device would only play silence.
+            output = None;
+        }
+        let clock = match &output {
+            Some(o) => Clock::Audio(o.clock().clone()),
+            None => Clock::System(SystemClock::new()),
+        };
+        Ok(Self {
+            pipeline,
+            output,
+            clock,
+            state: PlayerState::Paused,
+            current: None,
+            want_preview: true,
+            stats: PlayerStats::default(),
+            events,
+            tolerance: config.frame_tolerance,
+            volume: 1.0,
+            drained_at: None,
+        })
+    }
+
+    pub fn state(&self) -> PlayerState {
+        self.state
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.state == PlayerState::Playing
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.pipeline.duration()
+    }
+
+    pub fn audio_stream(&self) -> Option<&ActiveStream> {
+        self.pipeline.audio_stream()
+    }
+
+    pub fn video_stream(&self) -> Option<&ActiveStream> {
+        self.pipeline.video_stream()
+    }
+
+    /// `true` if sound is playing through a device (as opposed to an
+    /// audio-less file, a disabled or missing device).
+    pub fn has_audio_output(&self) -> bool {
+        self.output.is_some()
+    }
+
+    /// Size of the video picture, once the first frame has been decoded.
+    /// Size of the picture: the displayed frame's, or before the first
+    /// frame arrives, the coded size the container declares.
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        self.current
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .or_else(|| {
+                let v = self.video_stream()?.info.codec.video()?;
+                (v.width > 0 && v.height > 0).then_some((v.width, v.height))
+            })
+    }
+
+    pub fn play(&mut self) -> Result<(), PlayerError> {
+        match self.state {
+            PlayerState::Playing => return Ok(()),
+            PlayerState::Ended => self.seek(Duration::ZERO),
+            PlayerState::Paused => {}
+        }
+        let now = Instant::now();
+        match &mut self.clock {
+            Clock::Audio(_) => {
+                if let Some(o) = &mut self.output {
+                    o.play()?;
+                }
+            }
+            Clock::System(c) => c.play(now),
+        }
+        self.state = PlayerState::Playing;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> Result<(), PlayerError> {
+        if self.state != PlayerState::Playing {
+            return Ok(());
+        }
+        let now = Instant::now();
+        match &mut self.clock {
+            Clock::Audio(_) => {
+                if let Some(o) = &mut self.output {
+                    o.pause()?;
+                }
+            }
+            Clock::System(c) => c.pause(now),
+        }
+        self.state = PlayerState::Paused;
+        Ok(())
+    }
+
+    pub fn toggle_pause(&mut self) -> Result<(), PlayerError> {
+        if self.is_playing() {
+            self.pause()
+        } else {
+            self.play()
+        }
+    }
+
+    /// Jumps to `target` (clamped to the file's duration). The position
+    /// updates immediately; the picture and sound follow as soon as the
+    /// decoders reach the target, which for a local file is a few
+    /// milliseconds.
+    pub fn seek(&mut self, target: Duration) {
+        let target = self.duration().map_or(target, |d| target.min(d));
+        if self.output.is_none() {
+            if let Clock::Audio(_) = self.clock {
+                self.clock = Clock::System(SystemClock::new());
+            }
+        }
+        // Back to the audio clock if an earlier end-of-audio switched away.
+        if let (Some(o), Clock::System(_)) = (&self.output, &self.clock) {
+            if self.pipeline.audio_stream().is_some() {
+                self.clock = Clock::Audio(o.clock().clone());
+            }
+        }
+        match &mut self.clock {
+            // The writer's flush holds the clock too, but only once the
+            // audio thread gets to it; hold now so the UI updates at once.
+            Clock::Audio(c) => c.hold(ts(target)),
+            Clock::System(c) => c.set(ts(target), Instant::now()),
+        }
+        self.pipeline.seek(target);
+        self.want_preview = true;
+        self.drained_at = None;
+        if self.state == PlayerState::Ended {
+            self.state = PlayerState::Paused;
+        }
+    }
+
+    /// Relative seek, e.g. `seek_by(5.0)` or `seek_by(-5.0)` seconds.
+    pub fn seek_by(&mut self, seconds: f64) {
+        let target = (self.position().as_secs_f64() + seconds).max(0.0);
+        self.seek(Duration::from_secs_f64(target));
+    }
+
+    /// The media time being presented now.
+    pub fn position(&self) -> Duration {
+        let now = Instant::now();
+        let t = match &self.clock {
+            Clock::Audio(c) => c.position_at(now),
+            Clock::System(c) => c.position_at(now),
+        };
+        let d = t.to_duration().unwrap_or(Duration::ZERO);
+        self.duration().map_or(d, |end| d.min(end))
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        if let Some(o) = &self.output {
+            o.set_volume(self.volume);
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn stats(&self) -> PlayerStats {
+        PlayerStats {
+            audio_underruns: self.output.as_ref().map_or(0, |o| o.stats().underruns),
+            ..self.stats
+        }
+    }
+
+    /// The frame to display. Stays the same until [`update`](Self::update)
+    /// replaces it.
+    pub fn current_frame(&self) -> Option<&VideoFrame> {
+        self.current.as_ref()
+    }
+
+    /// Advances playback bookkeeping: picks the video frame for the current
+    /// clock, detects the end, collects events. Call once per displayed
+    /// frame. Returns `true` if [`current_frame`](Self::current_frame)
+    /// changed and the screen should be redrawn.
+    pub fn update(&mut self) -> bool {
+        self.collect_events();
+        let mut changed = false;
+        if self.want_preview {
+            if let Some(f) = self.pipeline.take_next_frame() {
+                self.current = Some(f);
+                self.want_preview = false;
+                self.stats.frames_shown += 1;
+                changed = true;
+            } else if self.pipeline.video_decoded() {
+                self.want_preview = false;
+            }
+        }
+        if self.state == PlayerState::Playing && !self.want_preview {
+            let clock = ts(self.position());
+            if let Some((frame, dropped)) = self.pipeline.take_due_frame(clock, self.tolerance) {
+                self.current = Some(frame);
+                self.stats.frames_dropped += dropped as u64;
+                self.stats.frames_shown += 1;
+                changed = true;
+            }
+            self.check_end();
+        }
+        changed
+    }
+
+    /// The next event, if any. Poll after `update`.
+    pub fn poll_event(&mut self) -> Option<PlayerEvent> {
+        self.events.pop_front()
+    }
+
+    fn collect_events(&mut self) {
+        while let Some(e) = self.pipeline.poll_event() {
+            let text = match e {
+                PipelineEvent::StreamSkipped { media, reason } => {
+                    format!("{media:?} stream skipped: {reason}")
+                }
+                PipelineEvent::DecodeError { media, message } => {
+                    format!("{media:?} decode error: {message}")
+                }
+                PipelineEvent::ReadError(m) => format!("read error: {m}"),
+            };
+            self.events.push_back(PlayerEvent::Warning(text));
+        }
+        let lost = self.output.as_ref().and_then(AudioOutput::poll_error);
+        if let Some(e) = lost {
+            // Continue on the system clock from where the sound stopped.
+            let mut c = SystemClock::new();
+            c.set(ts(self.position()), Instant::now());
+            if self.state == PlayerState::Playing {
+                c.play(Instant::now());
+            }
+            self.clock = Clock::System(c);
+            self.output = None;
+            self.events.push_back(PlayerEvent::AudioLost(e.to_string()));
+        }
+    }
+
+    fn check_end(&mut self) {
+        let audio_done = self.pipeline.audio_finished()
+            && self.output.as_ref().is_none_or(AudioOutput::is_drained);
+        let video_done = self.pipeline.video_decoded() && self.pipeline.queued_frames() == 0;
+        if let Clock::Audio(c) = &self.clock {
+            if audio_done && !video_done {
+                // Audio is over but video continues: keep time on the system clock.
+                let mut s = SystemClock::new();
+                s.set(c.position(), Instant::now());
+                s.play(Instant::now());
+                self.clock = Clock::System(s);
+                return;
+            }
+            if audio_done && video_done {
+                // Every sample is in the device; it becomes audible within
+                // the output latency. End once that has passed.
+                let wait = c.latency() + Duration::from_millis(20);
+                let since = *self.drained_at.get_or_insert_with(Instant::now);
+                if since.elapsed() >= wait {
+                    self.finish();
+                }
+            }
+            return;
+        }
+        if audio_done && video_done {
+            let reached = self.duration().is_none_or(|d| self.position() >= d);
+            if reached {
+                self.finish();
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        let _ = self.pause();
+        self.state = PlayerState::Ended;
+        self.events.push_back(PlayerEvent::Ended);
+    }
+}

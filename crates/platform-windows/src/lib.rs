@@ -13,19 +13,36 @@
 //! installed, opening an HEVC decoder fails with a clear reason and the
 //! registry moves on to the next backend.
 //!
-//! Until the renderer exists (step 4), decoded frames are read back into
-//! system memory as NV12/P010 [`engine_video::VideoFrame`]s.
+//! Two ways to register them:
+//!
+//! * [`register`]: each hardware decoder gets a private D3D11 device and
+//!   frames are read back into system memory (`FrameData::Cpu`). Simple;
+//!   used by tools that inspect pixels.
+//! * [`register_with_gpu`]: hardware decoders decode into the application's
+//!   [`GpuContext`] and frames stay on the GPU as [`D3D11Surface`]s
+//!   (`FrameData::Gpu`), which a renderer on the same device presents
+//!   without a copy. This is the playback path.
 //!
 //! On non-Windows targets the crate compiles to an empty [`register`].
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod d3d;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod mf;
+
+#[cfg(windows)]
+pub use d3d::{D3D11Surface, GpuContext};
+/// Re-exported so dependants name the same `windows` types as this crate.
+#[cfg(windows)]
+pub use windows;
 
 use engine_codec::Registry;
 
-/// Adds this platform's decoder backends to `registry`, hardware first.
-/// Does nothing on other operating systems.
+/// Adds this platform's decoder backends to `registry`, hardware first,
+/// with frames delivered in system memory. Does nothing on other
+/// operating systems.
 pub fn register(registry: &mut Registry) {
     #[cfg(windows)]
     {
@@ -34,4 +51,13 @@ pub fn register(registry: &mut Registry) {
     }
     #[cfg(not(windows))]
     let _ = registry;
+}
+
+/// Adds this platform's decoder backends to `registry`, hardware first.
+/// Hardware decoders use `gpu` and deliver frames as [`D3D11Surface`]s;
+/// the software fallback delivers frames in system memory.
+#[cfg(windows)]
+pub fn register_with_gpu(registry: &mut Registry, gpu: &GpuContext) {
+    registry.register(mf::MfBackend::with_gpu(gpu.clone()));
+    registry.register(mf::MfBackend::SOFTWARE);
 }

@@ -7,7 +7,7 @@
 //! ```text
 //!  decode thread                         audio callback (real-time)
 //!  ─────────────                         ──────────────────────────
-//!  AudioConverter ─► AudioOutput::write ─► RingConsumer ─► device buffer
+//!  AudioConverter ─► AudioWriter::write ─► RingConsumer ─► device buffer
 //!                     (RingProducer)         │
 //!                                            └─► ClockWriter ─► AudioClock
 //! ```
@@ -15,7 +15,7 @@
 //! The callback never blocks, allocates or locks: it pops samples from a
 //! lock-free ring, applies volume, converts to the device's sample type and
 //! advances the [`AudioClock`]. When the ring runs dry it plays silence and
-//! counts an underrun. Seeking is a [`flush`](AudioOutput::flush): the
+//! counts an underrun. Seeking is a [`flush`](AudioWriter::flush): the
 //! callback discards everything written before the flush and restarts the
 //! clock at the new position.
 //!
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use engine_audio::{RingProducer, sample_ring};
+use engine_audio::{AudioSink, RingProducer, sample_ring};
 use engine_core::{Rational, Timestamp};
 use engine_sync::{AudioClock, audio_clock};
 
@@ -90,7 +90,7 @@ pub struct OutputFormat {
 pub struct OutputStats {
     pub callbacks: u64,
     /// Callbacks that found less data than the device asked for, while
-    /// playing and before [`AudioOutput::finish`].
+    /// playing and before [`AudioWriter::finish`].
     pub underruns: u64,
 }
 
@@ -107,6 +107,8 @@ pub(crate) struct Control {
     pub(crate) volume_bits: AtomicU32,
     /// Set by `finish`: an empty ring is the end of the stream, not an underrun.
     pub(crate) ended: AtomicBool,
+    /// Set by the callback once `ended` is set and the ring is empty.
+    pub(crate) drained: AtomicBool,
     pub(crate) callbacks: AtomicU64,
     pub(crate) underruns: AtomicU64,
 }
@@ -119,6 +121,7 @@ impl Control {
             flush_base_ns: AtomicI64::new(0),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             ended: AtomicBool::new(false),
+            drained: AtomicBool::new(false),
             callbacks: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
         }
@@ -131,12 +134,14 @@ pub fn list_devices() -> Result<Vec<String>, OutputError> {
     Ok(host.output_devices()?.map(|d| d.to_string()).collect())
 }
 
-/// An open, initially paused audio output.
+/// The control half of an open, initially paused audio output: play,
+/// pause, volume, clock and diagnostics. Samples go in through the
+/// [`AudioWriter`] returned alongside it by [`AudioOutput::open`], which can
+/// live on another thread (the decoder's).
 pub struct AudioOutput {
     // Declared first so it is dropped first: the callback (which owns the
     // ring consumer and the clock writer) stops before anything else goes.
     stream: cpal::Stream,
-    producer: RingProducer,
     control: Arc<Control>,
     clock: AudioClock,
     format: OutputFormat,
@@ -159,8 +164,9 @@ impl std::fmt::Debug for AudioOutput {
 
 impl AudioOutput {
     /// Opens the device and builds a paused stream. Call [`play`](Self::play)
-    /// after pre-filling some audio to avoid an initial underrun.
-    pub fn open(config: &OutputConfig) -> Result<Self, OutputError> {
+    /// after pre-filling some audio through the writer, to avoid an initial
+    /// underrun.
+    pub fn open(config: &OutputConfig) -> Result<(Self, AudioWriter), OutputError> {
         let host = cpal::default_host();
         let device = match &config.device {
             None => host.default_output_device().ok_or(OutputError::NoDevice)?,
@@ -206,11 +212,15 @@ impl AudioOutput {
         // Some backends start streams as soon as they are built; we want an
         // explicit `play` after pre-filling.
         let _ = stream.pause();
-        clock.hold(Timestamp::new(0, Rational::NANOSECOND));
 
-        Ok(Self {
-            stream,
+        let writer = AudioWriter {
             producer,
+            control: Arc::clone(&control),
+            clock: clock.clone(),
+            format,
+        };
+        let output = Self {
+            stream,
             control,
             clock,
             format,
@@ -218,7 +228,8 @@ impl AudioOutput {
             host_name: host.id().name(),
             errors,
             playing: false,
-        })
+        };
+        Ok((output, writer))
     }
 
     pub fn format(&self) -> OutputFormat {
@@ -237,26 +248,6 @@ impl AudioOutput {
     /// The master clock driven by this output.
     pub fn clock(&self) -> &AudioClock {
         &self.clock
-    }
-
-    /// Writes as many samples as fit and returns how many were taken. Never
-    /// blocks; the caller decides whether to wait and retry.
-    pub fn write(&mut self, samples: &[f32]) -> usize {
-        self.producer.push(samples)
-    }
-
-    /// Samples that [`write`](Self::write) would accept now.
-    pub fn free(&self) -> usize {
-        self.producer.free()
-    }
-
-    /// Samples queued in the ring (not yet handed to the device).
-    pub fn queued(&self) -> usize {
-        self.producer.capacity() - self.producer.free()
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.producer.capacity()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -282,39 +273,6 @@ impl AudioOutput {
         Ok(())
     }
 
-    /// Discards everything written so far and restarts the clock at `position`.
-    /// Samples written after this call are kept, so the caller can refill
-    /// immediately.
-    pub fn flush(&mut self, position: Timestamp) {
-        let c = &*self.control;
-        c.flush_mark
-            .store(self.producer.written(), Ordering::Relaxed);
-        c.flush_base_ns.store(
-            position.rescale(Rational::NANOSECOND).ticks,
-            Ordering::Relaxed,
-        );
-        c.ended.store(false, Ordering::Relaxed);
-        // Release publishes mark and base together with the new generation.
-        c.flush_gen.fetch_add(1, Ordering::Release);
-        if !self.playing {
-            // The callback is not running; show the new position right away.
-            self.clock.hold(position);
-        }
-    }
-
-    /// Marks the end of the stream: once the ring drains, silence is expected
-    /// and no longer counted as an underrun.
-    pub fn finish(&mut self) {
-        self.control.ended.store(true, Ordering::Release);
-    }
-
-    /// `true` after [`finish`](Self::finish) once every written sample has
-    /// been handed to the device. The last of them are audible
-    /// [`AudioClock::latency`] later.
-    pub fn is_drained(&self) -> bool {
-        self.control.ended.load(Ordering::Acquire) && self.queued() == 0
-    }
-
     /// Linear gain applied in the callback, clamped to `0.0..=2.0`.
     pub fn set_volume(&self, volume: f32) {
         let v = if volume.is_finite() {
@@ -331,6 +289,13 @@ impl AudioOutput {
         f32::from_bits(self.control.volume_bits.load(Ordering::Relaxed))
     }
 
+    /// `true` once the writer called `finish` and the callback has handed
+    /// every sample to the device. The last samples are audible
+    /// [`AudioClock::latency`] later; the clock accounts for that.
+    pub fn is_drained(&self) -> bool {
+        self.control.drained.load(Ordering::Acquire)
+    }
+
     pub fn stats(&self) -> OutputStats {
         OutputStats {
             callbacks: self.control.callbacks.load(Ordering::Relaxed),
@@ -342,6 +307,110 @@ impl AudioOutput {
     /// device was unplugged. Playback cannot continue after most of them.
     pub fn poll_error(&self) -> Option<OutputError> {
         self.errors.try_recv().ok().map(OutputError::from)
+    }
+}
+
+/// The writing half of an [`AudioOutput`]: a lock-free queue into the
+/// device callback. `Send`, so it can be moved to the decoding thread.
+pub struct AudioWriter {
+    producer: RingProducer,
+    control: Arc<Control>,
+    clock: AudioClock,
+    format: OutputFormat,
+}
+
+impl std::fmt::Debug for AudioWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioWriter")
+            .field("format", &self.format)
+            .field("queued", &self.queued())
+            .finish()
+    }
+}
+
+impl AudioWriter {
+    pub fn format(&self) -> OutputFormat {
+        self.format
+    }
+
+    /// Writes as many samples as fit and returns how many were taken. Never
+    /// blocks; the caller decides whether to wait and retry.
+    pub fn write(&mut self, samples: &[f32]) -> usize {
+        self.producer.push(samples)
+    }
+
+    /// Samples that [`write`](Self::write) would accept now.
+    pub fn free(&self) -> usize {
+        self.producer.free()
+    }
+
+    /// Samples queued in the ring (not yet handed to the device).
+    pub fn queued(&self) -> usize {
+        self.producer.capacity() - self.producer.free()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.producer.capacity()
+    }
+
+    /// Discards everything written so far and restarts the clock at `position`.
+    /// Samples written after this call are kept, so the caller can refill
+    /// immediately. Until the callback applies the flush, the clock is held
+    /// at `position`.
+    pub fn flush(&mut self, position: Timestamp) {
+        // Hold first: the callback's reset (which releases the hold) must
+        // not be able to happen before it.
+        self.clock.hold(position);
+        let c = &*self.control;
+        c.flush_mark
+            .store(self.producer.written(), Ordering::Relaxed);
+        c.flush_base_ns.store(
+            position.rescale(Rational::NANOSECOND).ticks,
+            Ordering::Relaxed,
+        );
+        c.ended.store(false, Ordering::Relaxed);
+        c.drained.store(false, Ordering::Relaxed);
+        // Release publishes mark and base together with the new generation.
+        c.flush_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Marks the end of the stream: once the ring drains, silence is expected
+    /// and no longer counted as an underrun.
+    pub fn finish(&mut self) {
+        self.control.ended.store(true, Ordering::Release);
+    }
+
+    /// `true` after [`finish`](Self::finish) once every written sample has
+    /// been handed to the device. The last of them are audible
+    /// [`AudioClock::latency`] later.
+    pub fn is_drained(&self) -> bool {
+        self.control.ended.load(Ordering::Acquire) && self.queued() == 0
+    }
+}
+
+impl AudioSink for AudioWriter {
+    fn sample_rate(&self) -> u32 {
+        self.format.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.format.channels
+    }
+
+    fn write(&mut self, samples: &[f32]) -> usize {
+        AudioWriter::write(self, samples)
+    }
+
+    fn flush(&mut self, position: Timestamp) {
+        AudioWriter::flush(self, position);
+    }
+
+    fn finish(&mut self) {
+        AudioWriter::finish(self);
+    }
+
+    fn is_drained(&self) -> bool {
+        AudioWriter::is_drained(self)
     }
 }
 

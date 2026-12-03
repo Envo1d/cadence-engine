@@ -1,0 +1,391 @@
+//! The playback pipeline of `cadence-engine`.
+//!
+//! ```text
+//!                    ┌──────────── audio packets ──► [audio thread] decode → convert → AudioSink
+//!  [demux thread] ───┤   (bounded PacketQueue)
+//!   file → packets   └──────────── video packets ──► [video thread] decode ──► FrameQueue ──► consumer
+//!                        (bounded PacketQueue)                                 (bounded)     (player)
+//! ```
+//!
+//! * **Threads.** Demuxing, audio decoding and video decoding run on their
+//!   own threads, so a slow video decoder never starves audio and file I/O
+//!   never blocks decoding. The consumer (the player, on the UI thread)
+//!   only takes ready frames; it never decodes.
+//! * **Backpressure.** Every queue is bounded. The demuxer blocks when a
+//!   packet queue is full, the video thread blocks when the frame queue is
+//!   full, the audio thread waits while the sink is full. Memory stays
+//!   bounded and the whole pipeline runs only as fast as playback consumes.
+//! * **Seeking** is versioned by a *generation* counter. [`Pipeline::seek`]
+//!   bumps it, empties the queues and tells the demuxer; the demuxer seeks
+//!   and sends a `Flush` marker down each packet queue. Decode threads flush
+//!   their decoders when the marker arrives. Anything still in flight from
+//!   the old generation is recognised by its number and discarded, so no
+//!   thread ever has to be interrupted mid-operation.
+//! * **Exact seek.** The demuxer lands on a keyframe *before* the target.
+//!   The audio thread drops samples before the target; the video thread
+//!   keeps only the last frame at or before the target and everything after.
+//! * **Shutdown** is deterministic: dropping the [`Pipeline`] raises a stop
+//!   flag, wakes every waiting thread and joins them.
+
+mod queue;
+mod threads;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use engine_audio::AudioSink;
+use engine_codec::{BackendKind, HardwarePolicy, Registry};
+use engine_core::{Rational, Timestamp};
+use engine_media::{MediaType, StreamInfo};
+use engine_video::VideoFrame;
+
+use queue::{FrameQueue, PacketQueue};
+
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    #[error(transparent)]
+    Demux(#[from] engine_demux::DemuxError),
+    #[error("nothing to play: {0}")]
+    NothingToPlay(String),
+    #[error("failed to start a pipeline thread: {0}")]
+    Thread(String),
+}
+
+/// How to build a pipeline.
+#[derive(Debug)]
+pub struct PipelineConfig {
+    /// Decoder backends to use.
+    pub registry: Registry,
+    pub hardware: HardwarePolicy,
+    /// Where decoded audio goes. `None` ignores the audio stream.
+    pub audio: Option<Box<dyn AudioSink>>,
+    /// Decode video. `false` ignores the video stream.
+    pub video: bool,
+    /// Decoded frames buffered ahead of presentation. GPU frames hold a
+    /// decoder surface each, so keep this small (the default is 4).
+    pub frame_queue: usize,
+    /// Packets buffered per stream ahead of decoding.
+    pub packet_queue: usize,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            registry: Registry::with_builtin(),
+            hardware: HardwarePolicy::Prefer,
+            audio: None,
+            video: true,
+            frame_queue: 4,
+            packet_queue: 128,
+        }
+    }
+}
+
+/// A decoder chosen for a stream.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveStream {
+    pub info: StreamInfo,
+    pub backend: &'static str,
+    pub kind: BackendKind,
+}
+
+/// Something the caller may want to know about; never blocks the pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineEvent {
+    /// A stream could not be decoded and is skipped (e.g. no decoder).
+    StreamSkipped { media: MediaType, reason: String },
+    /// A packet failed to decode; playback continues.
+    DecodeError { media: MediaType, message: String },
+    /// Reading the file failed; treated as end of file.
+    ReadError(String),
+}
+
+/// State shared by all pipeline threads.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    pub(crate) stop: AtomicBool,
+    pub(crate) generation: AtomicU64,
+    pub(crate) audio_q: Option<PacketQueue>,
+    pub(crate) video_q: Option<PacketQueue>,
+    pub(crate) frames: FrameQueue,
+    /// Generation whose audio has fully reached the sink (`u64::MAX`: none).
+    pub(crate) audio_done: AtomicU64,
+    /// Generation whose last video frame has been queued (`u64::MAX`: none).
+    pub(crate) video_done: AtomicU64,
+}
+
+impl Shared {
+    fn is_done(flag: &AtomicU64, generation: u64) -> bool {
+        flag.load(Ordering::Acquire) == generation
+    }
+}
+
+pub(crate) enum Command {
+    Seek { generation: u64, target: Duration },
+}
+
+/// A running pipeline. Dropping it stops and joins every thread.
+pub struct Pipeline {
+    shared: Arc<Shared>,
+    commands: Option<mpsc::Sender<Command>>,
+    events: mpsc::Receiver<PipelineEvent>,
+    threads: Vec<JoinHandle<()>>,
+    audio: Option<ActiveStream>,
+    video: Option<ActiveStream>,
+    duration: Option<Duration>,
+}
+
+impl std::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("audio", &self.audio)
+            .field("video", &self.video)
+            .field("duration", &self.duration)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pipeline {
+    /// Opens `path`, picks the first (or default) audio and video stream,
+    /// opens decoders and starts the threads. Decoding begins immediately
+    /// and runs until the queues are full.
+    pub fn open(path: impl AsRef<Path>, config: PipelineConfig) -> Result<Self, PipelineError> {
+        let demuxer = engine_demux::open_file(path)?;
+        let duration = demuxer.duration();
+        let streams = demuxer.streams().to_vec();
+        let pick = |media: MediaType| {
+            let mut of_type = streams.iter().filter(|s| s.media_type == media);
+            let first = of_type.clone().next().cloned();
+            of_type.find(|s| s.is_default).cloned().or(first)
+        };
+        let (events_tx, events) = mpsc::channel();
+
+        let mut audio = None;
+        if let (Some(sink), Some(stream)) = (config.audio, pick(MediaType::Audio)) {
+            match config.registry.open_audio(&stream) {
+                Ok(o) => audio = Some((stream, o, sink)),
+                Err(e) => {
+                    let _ = events_tx.send(PipelineEvent::StreamSkipped {
+                        media: MediaType::Audio,
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+        let mut video = None;
+        if let Some(stream) = pick(MediaType::Video).filter(|_| config.video) {
+            match config.registry.open_video(&stream, config.hardware) {
+                Ok(o) => video = Some((stream, o)),
+                Err(e) => {
+                    let _ = events_tx.send(PipelineEvent::StreamSkipped {
+                        media: MediaType::Video,
+                        reason: e.to_string(),
+                    });
+                }
+            }
+        }
+        if audio.is_none() && video.is_none() {
+            let why: Vec<String> = events.try_iter().map(|e| format!("{e:?}")).collect();
+            return Err(PipelineError::NothingToPlay(if why.is_empty() {
+                "no audio or video stream".into()
+            } else {
+                why.join("; ")
+            }));
+        }
+
+        let shared = Arc::new(Shared {
+            stop: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            audio_q: audio
+                .as_ref()
+                .map(|_| PacketQueue::new(config.packet_queue)),
+            video_q: video
+                .as_ref()
+                .map(|_| PacketQueue::new(config.packet_queue)),
+            frames: FrameQueue::new(config.frame_queue),
+            audio_done: AtomicU64::new(u64::MAX),
+            video_done: AtomicU64::new(u64::MAX),
+        });
+        let (commands, command_rx) = mpsc::channel();
+        let mut pipeline = Self {
+            shared: Arc::clone(&shared),
+            commands: Some(commands),
+            events,
+            threads: Vec::new(),
+            audio: audio.as_ref().map(|(s, o, _)| ActiveStream {
+                info: s.clone(),
+                backend: o.backend,
+                kind: o.kind,
+            }),
+            video: video.as_ref().map(|(s, o)| ActiveStream {
+                info: s.clone(),
+                backend: o.backend,
+                kind: o.kind,
+            }),
+            duration,
+        };
+
+        let routes = threads::Routes {
+            audio: audio.as_ref().map(|(s, _, _)| s.index),
+            video: video.as_ref().map(|(s, _)| s.index),
+        };
+        let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(f)
+                .map_err(|e| PipelineError::Thread(e.to_string()))
+        };
+        // On a spawn failure `pipeline` is dropped, which stops the threads
+        // already started.
+        if let Some((stream, opened, sink)) = audio {
+            let (sh, ev) = (Arc::clone(&shared), events_tx.clone());
+            let end = stream.duration_as();
+            let t = spawn(
+                "cadence-audio",
+                Box::new(move || threads::audio(&sh, end, opened.decoder, sink, &ev)),
+            )?;
+            pipeline.threads.push(t);
+        }
+        if let Some((_, opened)) = video {
+            let (sh, ev) = (Arc::clone(&shared), events_tx.clone());
+            let t = spawn(
+                "cadence-video",
+                Box::new(move || threads::video(&sh, opened.decoder, &ev)),
+            )?;
+            pipeline.threads.push(t);
+        }
+        let sh = Arc::clone(&shared);
+        let t = spawn(
+            "cadence-demux",
+            Box::new(move || threads::demux(&sh, demuxer, routes, &command_rx, &events_tx)),
+        )?;
+        pipeline.threads.push(t);
+        Ok(pipeline)
+    }
+
+    pub fn audio_stream(&self) -> Option<&ActiveStream> {
+        self.audio.as_ref()
+    }
+
+    pub fn video_stream(&self) -> Option<&ActiveStream> {
+        self.video.as_ref()
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.duration
+    }
+
+    /// The current seek generation (increases with every [`seek`](Self::seek)).
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Restarts decoding at `target`. Returns immediately; queued data from
+    /// before the seek is discarded and new data arrives shortly.
+    pub fn seek(&self, target: Duration) {
+        let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(q) = &self.shared.audio_q {
+            q.clear();
+        }
+        if let Some(q) = &self.shared.video_q {
+            q.clear();
+        }
+        self.shared.frames.clear();
+        if let Some(tx) = &self.commands {
+            // Fails only if the demux thread is gone (shutdown).
+            let _ = tx.send(Command::Seek { generation, target });
+        }
+    }
+
+    /// The A/V sync step: removes frames that are due at `clock` and returns
+    /// the newest of them (the one to display), plus how many older due
+    /// frames were dropped because they were late. `None` if the next frame
+    /// is still in the future (keep showing the current one).
+    ///
+    /// `tolerance` lets a frame be taken slightly early; half a display
+    /// refresh interval is a good value.
+    pub fn take_due_frame(
+        &self,
+        clock: Timestamp,
+        tolerance: Duration,
+    ) -> Option<(VideoFrame, usize)> {
+        let clock_ns = clock.rescale(Rational::NANOSECOND).ticks;
+        let tol = i64::try_from(tolerance.as_nanos()).unwrap_or(i64::MAX);
+        self.shared.frames.with_current(self.generation(), |q| {
+            let idx = engine_sync::latest_due(q.iter().map(|(_, f)| frame_ns(f)), clock_ns, tol)?;
+            let mut taken = None;
+            for _ in 0..=idx {
+                taken = q.pop_front();
+            }
+            taken.map(|(_, f)| (f, idx))
+        })
+    }
+
+    /// Removes and returns the next frame regardless of the clock. Used to
+    /// show a picture right after opening or seeking while paused.
+    pub fn take_next_frame(&self) -> Option<VideoFrame> {
+        self.shared
+            .frames
+            .with_current(self.generation(), |q| q.pop_front().map(|(_, f)| f))
+    }
+
+    /// Timestamp of the next queued frame, if any.
+    pub fn next_frame_time(&self) -> Option<Timestamp> {
+        self.shared.frames.with_current(self.generation(), |q| {
+            q.front()
+                .map(|(_, f)| Timestamp::new(frame_ns(f), Rational::NANOSECOND))
+        })
+    }
+
+    pub fn queued_frames(&self) -> usize {
+        self.shared
+            .frames
+            .with_current(self.generation(), |q| q.len())
+    }
+
+    /// All audio of the current generation has been handed to the sink
+    /// (and `finish` was called on it). `true` if there is no audio.
+    pub fn audio_finished(&self) -> bool {
+        self.audio.is_none() || Shared::is_done(&self.shared.audio_done, self.generation())
+    }
+
+    /// The decoder has produced its last frame for the current generation.
+    /// Frames may still be queued. `true` if there is no video.
+    pub fn video_decoded(&self) -> bool {
+        self.video.is_none() || Shared::is_done(&self.shared.video_done, self.generation())
+    }
+
+    /// The next pending event, if any.
+    pub fn poll_event(&self) -> Option<PipelineEvent> {
+        self.events.try_recv().ok()
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        // Closing the command channel wakes a demuxer waiting at EOF.
+        self.commands = None;
+        if let Some(q) = &self.shared.audio_q {
+            q.wake();
+        }
+        if let Some(q) = &self.shared.video_q {
+            q.wake();
+        }
+        self.shared.frames.wake();
+        for t in self.threads.drain(..) {
+            // A panicked thread has nothing left to clean up.
+            let _ = t.join();
+        }
+    }
+}
+
+/// A frame's presentation time in ns; frames without a timestamp are due at once.
+fn frame_ns(f: &VideoFrame) -> i64 {
+    f.pts_timestamp()
+        .map_or(i64::MIN, |t| t.rescale(Rational::NANOSECOND).ticks)
+}

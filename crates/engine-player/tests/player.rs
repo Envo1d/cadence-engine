@@ -1,0 +1,184 @@
+//! Player behaviour without an audio device (system clock) and with a fake
+//! video decoder, so it runs on every OS.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use engine_codec::{BackendKind, DecoderBackend, Registry, VideoDecoder};
+use engine_core::Rational;
+use engine_media::{CodecId, Packet, StreamInfo};
+use engine_player::{AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState};
+use engine_video::{FrameData, PixelFormat, VideoFrame};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+/// One frame per packet, sorted by timestamp with a two-frame delay.
+#[derive(Debug)]
+struct FakeBackend;
+
+impl DecoderBackend for FakeBackend {
+    fn name(&self) -> &'static str {
+        "fake-video"
+    }
+    fn kind(&self) -> BackendKind {
+        BackendKind::Software
+    }
+    fn supports(&self, codec: &CodecId) -> bool {
+        matches!(codec, CodecId::H264 | CodecId::Hevc)
+    }
+    fn open_video(&self, stream: &StreamInfo) -> engine_codec::Result<Box<dyn VideoDecoder>> {
+        Ok(Box::new(FakeDecoder {
+            time_base: stream.time_base,
+            pending: Vec::new(),
+            draining: false,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct FakeDecoder {
+    time_base: Rational,
+    pending: Vec<i64>,
+    draining: bool,
+}
+
+impl VideoDecoder for FakeDecoder {
+    fn send_packet(&mut self, packet: &Packet) -> engine_codec::Result<()> {
+        self.pending.extend(packet.pts);
+        self.pending.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(())
+    }
+    fn receive_frame(&mut self) -> engine_codec::Result<Option<VideoFrame>> {
+        if self.pending.len() <= 2 && !self.draining {
+            return Ok(None);
+        }
+        Ok(self.pending.pop().map(|pts| VideoFrame {
+            pts: Some(pts),
+            time_base: self.time_base,
+            width: 64,
+            height: 48,
+            format: PixelFormat::Nv12,
+            data: FrameData::Cpu(Vec::new()),
+        }))
+    }
+    fn send_eof(&mut self) -> engine_codec::Result<()> {
+        self.draining = true;
+        Ok(())
+    }
+    fn flush(&mut self) {
+        self.pending.clear();
+        self.draining = false;
+    }
+}
+
+fn open(name: &str) -> Player {
+    let mut registry = Registry::with_builtin();
+    registry.register(FakeBackend);
+    let config = PlayerConfig {
+        registry,
+        audio: AudioMode::Disabled,
+        ..PlayerConfig::default()
+    };
+    Player::open(fixture(name), config).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn frame_secs(p: &Player) -> f64 {
+    p.current_frame()
+        .and_then(VideoFrame::pts_timestamp)
+        .map_or(f64::NAN, |t| t.as_secs_f64())
+}
+
+/// Calls `update` like a 250 Hz display until `cond` holds.
+fn run_until(p: &mut Player, cond: impl Fn(&Player) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cond(p) {
+        assert!(Instant::now() < deadline, "timed out in {:?}", p.state());
+        p.update();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn opens_paused_and_previews_first_frame() {
+    let mut p = open("h264-aac.mp4");
+    assert_eq!(p.state(), PlayerState::Paused);
+    assert!(!p.has_audio_output());
+    run_until(&mut p, |p| p.current_frame().is_some());
+    assert_eq!(frame_secs(&p), 0.0);
+    assert_eq!(p.video_size(), Some((64, 48)));
+    // Paused: time does not move.
+    std::thread::sleep(Duration::from_millis(50));
+    p.update();
+    assert_eq!(p.position(), Duration::ZERO);
+    assert_eq!(frame_secs(&p), 0.0);
+}
+
+#[test]
+fn plays_in_sync_with_the_clock_to_the_end() {
+    let mut p = open("h264-aac.mp4");
+    assert!(p.play().is_ok());
+    let mut max_lag: f64 = 0.0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline);
+        p.update();
+        if p.current_frame().is_some() {
+            // The frame on screen is never ahead of the clock and at most
+            // one frame interval (+ scheduling slack) behind it.
+            let lag = p.position().as_secs_f64() - frame_secs(&p);
+            assert!(lag > -0.005, "frame ahead of clock by {lag}");
+            max_lag = max_lag.max(lag);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(max_lag < 0.04 + 0.03, "max lag {max_lag}");
+    assert_eq!(p.poll_event(), Some(PlayerEvent::Ended));
+    assert!((frame_secs(&p) - 0.96).abs() < 1e-9);
+    assert_eq!(p.position(), Duration::from_secs(1));
+    let stats = p.stats();
+    assert!(stats.frames_shown >= 20, "{stats:?}");
+}
+
+#[test]
+fn seek_while_paused_shows_target_frame() {
+    let mut p = open("h264-aac.mp4");
+    run_until(&mut p, |p| p.current_frame().is_some());
+    p.seek(Duration::from_millis(500));
+    assert_eq!(p.position(), Duration::from_millis(500));
+    run_until(&mut p, |p| (frame_secs(p) - 0.48).abs() < 1e-9);
+    assert_eq!(p.state(), PlayerState::Paused);
+}
+
+#[test]
+fn play_after_end_restarts() {
+    let mut p = open("h264-aac.mp4");
+    p.seek(Duration::from_millis(900));
+    assert!(p.play().is_ok());
+    run_until(&mut p, |p| p.state() == PlayerState::Ended);
+    assert!(p.play().is_ok());
+    assert_eq!(p.state(), PlayerState::Playing);
+    assert!(p.position() < Duration::from_millis(100));
+    run_until(&mut p, |p| frame_secs(p) < 0.1);
+}
+
+#[test]
+fn seek_clamps_to_duration_and_relative_seeks_floor_at_zero() {
+    let mut p = open("h264-aac.mp4");
+    p.seek(Duration::from_secs(60));
+    assert_eq!(p.position(), Duration::from_secs(1));
+    p.seek_by(-10.0);
+    assert_eq!(p.position(), Duration::ZERO);
+}
+
+#[test]
+fn audio_only_file_with_audio_disabled_is_an_error() {
+    let config = PlayerConfig {
+        audio: AudioMode::Disabled,
+        ..PlayerConfig::default()
+    };
+    assert!(Player::open(fixture("sine-8k-s16.wav"), config).is_err());
+}

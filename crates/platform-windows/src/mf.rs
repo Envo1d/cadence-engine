@@ -26,25 +26,25 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 
 use engine_codec::bitstream::AnnexBConverter;
 use engine_codec::{BackendKind, DecodeError, DecoderBackend, Result, VideoDecoder};
 use engine_core::{Rational, rescale};
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_video::{PixelFormat, Plane, VideoFrame};
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
-};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
-};
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use engine_video::{FrameData, PixelFormat, Plane, VideoFrame};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{GUID, Interface};
+
+use crate::d3d::{D3D11Surface, GpuContext};
+
+/// Output samples the hardware decoder keeps in its pool. GPU frames hold
+/// their slice until dropped, so the pool must cover the pipeline's frame
+/// queue plus the frame on screen, with headroom for the decoder's own
+/// reference frames.
+const GPU_POOL_SIZE: u32 = 16;
 
 /// 100-nanosecond units, the MF time base.
 const HNS: Rational = match Rational::new(1, 10_000_000) {
@@ -53,14 +53,31 @@ const HNS: Rational = match Rational::new(1, 10_000_000) {
 };
 
 /// A Media Foundation decoder backend, with or without D3D11 acceleration.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct MfBackend {
     hardware: bool,
+    /// Shared device: decode into it and hand out GPU frames (zero-copy).
+    /// `None`: each hardware decoder creates its own device and frames are
+    /// read back into system memory.
+    gpu: Option<GpuContext>,
 }
 
 impl MfBackend {
-    pub(crate) const HARDWARE: Self = Self { hardware: true };
-    pub(crate) const SOFTWARE: Self = Self { hardware: false };
+    pub(crate) const HARDWARE: Self = Self {
+        hardware: true,
+        gpu: None,
+    };
+    pub(crate) const SOFTWARE: Self = Self {
+        hardware: false,
+        gpu: None,
+    };
+
+    pub(crate) fn with_gpu(gpu: GpuContext) -> Self {
+        Self {
+            hardware: true,
+            gpu: Some(gpu),
+        }
+    }
 }
 
 impl DecoderBackend for MfBackend {
@@ -85,11 +102,15 @@ impl DecoderBackend for MfBackend {
     }
 
     fn open_video(&self, stream: &StreamInfo) -> Result<Box<dyn VideoDecoder>> {
-        Ok(Box::new(MfVideoDecoder::open(
-            stream,
-            self.hardware,
-            self.name(),
-        )?))
+        let device = if self.hardware {
+            match &self.gpu {
+                Some(ctx) => Device::Shared(ctx.clone()),
+                None => Device::Own,
+            }
+        } else {
+            Device::None
+        };
+        Ok(Box::new(MfVideoDecoder::open(stream, device, self.name())?))
     }
 }
 
@@ -128,9 +149,19 @@ impl Drop for MfRuntime {
     }
 }
 
+/// Which D3D11 device a decoder uses.
+enum Device {
+    /// Software decoding.
+    None,
+    /// A private device; frames are read back to system memory.
+    Own,
+    /// The application's device; frames stay on the GPU.
+    Shared(GpuContext),
+}
+
 /// Where the decoder's output lives and how it is laid out.
 #[derive(Debug, Clone, Copy)]
-struct OutputFormat {
+pub(crate) struct OutputLayout {
     format: PixelFormat,
     /// Coded (allocated) height in rows; the chroma plane starts after it.
     coded_height: u32,
@@ -146,14 +177,15 @@ struct MfVideoDecoder {
     // device it renders into, and everything before MFShutdown.
     transform: IMFTransform,
     activate: IMFActivate,
-    _manager: Option<IMFDXGIDeviceManager>,
-    _device: Option<ID3D11Device>,
+    _gpu: Option<GpuContext>,
     _runtime: MfRuntime,
+    /// Hand out D3D11 textures instead of copying to system memory.
+    gpu_output: bool,
 
     backend: &'static str,
     converter: AnnexBConverter,
     time_base: Rational,
-    output: Option<OutputFormat>,
+    output: Option<OutputLayout>,
     queue: VecDeque<VideoFrame>,
     scratch: Vec<u8>,
     draining: bool,
@@ -185,7 +217,7 @@ fn mf_err(backend: &'static str, context: &str, e: &windows::core::Error) -> Dec
 }
 
 impl MfVideoDecoder {
-    fn open(stream: &StreamInfo, hardware: bool, backend: &'static str) -> Result<Self> {
+    fn open(stream: &StreamInfo, device: Device, backend: &'static str) -> Result<Self> {
         ensure_com();
         let (subtype, hevc) = match stream.codec.codec {
             CodecId::H264 => (MFVideoFormat_H264, false),
@@ -205,20 +237,25 @@ impl MfVideoDecoder {
         let runtime = MfRuntime::start().map_err(|e| mf_err(backend, "MFStartup", &e))?;
         let (transform, activate) = find_decoder(subtype, backend)?;
 
-        let (device, manager) = if hardware {
-            let (device, manager) = create_device_manager(backend)?;
-            attach_device(&transform, &manager, backend)?;
-            (Some(device), Some(manager))
-        } else {
-            (None, None)
+        let (gpu, gpu_output) = match device {
+            Device::None => (None, false),
+            Device::Own => {
+                let ctx = GpuContext::new()
+                    .map_err(|e| mf_err(backend, "D3D11 device (no GPU video support?)", &e))?;
+                (Some(ctx), false)
+            }
+            Device::Shared(ctx) => (Some(ctx), true),
         };
+        if let Some(ctx) = &gpu {
+            attach_device(&transform, ctx.manager(), gpu_output, backend)?;
+        }
 
         let mut decoder = Self {
             transform,
             activate,
-            _manager: manager,
-            _device: device,
+            _gpu: gpu,
             _runtime: runtime,
+            gpu_output,
             backend,
             converter,
             time_base: stream.time_base,
@@ -318,7 +355,7 @@ impl MfVideoDecoder {
         )))
     }
 
-    fn describe_output(&self, t: &IMFMediaType, format: PixelFormat) -> OutputFormat {
+    fn describe_output(&self, t: &IMFMediaType, format: PixelFormat) -> OutputLayout {
         // SAFETY: attribute reads on an owned media type; the aperture blob
         // is read into a correctly sized, properly aligned MFVideoArea.
         unsafe {
@@ -339,7 +376,7 @@ impl MfVideoDecoder {
             } else {
                 (coded_w, coded_h)
             });
-            OutputFormat {
+            OutputLayout {
                 format,
                 coded_height: coded_h.max(height),
                 width: width.min(coded_w.max(width)),
@@ -426,70 +463,33 @@ impl MfVideoDecoder {
             };
             match result {
                 Ok(()) => match sample {
-                    Some(s) => return self.to_frame(&s).map(Some),
+                    Some(s) => return self.to_frame(s).map(Some),
                     None => continue,
                 },
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => self.negotiate_output()?,
+                // Every pooled surface is held by a frame downstream. Report
+                // "no output yet"; the caller retries once frames are dropped.
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
                 Err(e) => return Err(mf_err(backend, "ProcessOutput", &e)),
             }
         }
     }
 
-    /// Copies a decoded sample (system memory or D3D11 texture) into planes.
-    fn to_frame(&self, sample: &IMFSample) -> Result<VideoFrame> {
+    /// Turns a decoded sample into a frame: a GPU surface when frames stay
+    /// on the GPU, otherwise a copy in system memory.
+    fn to_frame(&self, sample: IMFSample) -> Result<VideoFrame> {
         let backend = self.backend;
         let out = self.output.ok_or_else(|| DecodeError::Backend {
             backend,
             message: "output not negotiated".into(),
         })?;
-        // SAFETY: the buffer stays locked while we read from it, and every
-        // read stays within `rows * pitch` bytes of the locked region, whose
-        // size we verify against the reported buffer length when available.
-        let (planes, pts) = unsafe {
-            let pts = sample.GetSampleTime().ok();
-            let buffer = sample
-                .GetBufferByIndex(0)
-                .map_err(|e| mf_err(backend, "output buffer", &e))?;
-            let planes = if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
-                let mut scan0 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                let mut start = std::ptr::null_mut();
-                let mut len = 0u32;
-                b2.Lock2DSize(
-                    MF2DBuffer_LockFlags_Read,
-                    &mut scan0,
-                    &mut pitch,
-                    &mut start,
-                    &mut len,
-                )
-                .map_err(|e| mf_err(backend, "Lock2DSize", &e))?;
-                let r = copy_planes(scan0, pitch, Some(len as usize), &out);
-                let _ = b2.Unlock2D();
-                r
-            } else if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
-                let mut scan0 = std::ptr::null_mut();
-                let mut pitch = 0i32;
-                b2.Lock2D(&mut scan0, &mut pitch)
-                    .map_err(|e| mf_err(backend, "Lock2D", &e))?;
-                let r = copy_planes(scan0, pitch, None, &out);
-                let _ = b2.Unlock2D();
-                r
-            } else {
-                let mut ptr = std::ptr::null_mut();
-                let mut len = 0u32;
-                buffer
-                    .Lock(&mut ptr, None, Some(&mut len))
-                    .map_err(|e| mf_err(backend, "Lock", &e))?;
-                let pitch = out.default_stride.map_or(
-                    (out.width as usize * out.format.bytes_per_sample()) as i32,
-                    |s| s as i32,
-                );
-                let r = copy_planes(ptr, pitch, Some(len as usize), &out);
-                let _ = buffer.Unlock();
-                r
-            };
-            (planes?, pts)
+        // SAFETY: reads the sample time of an owned sample.
+        let pts = unsafe { sample.GetSampleTime() }.ok();
+        let data = if self.gpu_output {
+            FrameData::Gpu(Arc::new(surface_from_sample(sample, out, backend)?))
+        } else {
+            FrameData::Cpu(read_sample_planes(&sample, &out, backend)?)
         };
         Ok(VideoFrame {
             pts: pts.map(|t| rescale(t, HNS, self.time_base)),
@@ -497,8 +497,102 @@ impl MfVideoDecoder {
             width: out.width,
             height: out.height,
             format: out.format,
-            planes,
+            data,
         })
+    }
+}
+
+/// Wraps the D3D11 texture slice behind a decoded sample.
+fn surface_from_sample(
+    sample: IMFSample,
+    layout: OutputLayout,
+    backend: &'static str,
+) -> Result<D3D11Surface> {
+    // SAFETY: COM calls on owned pointers. GetResource writes an owned,
+    // AddRef'd ID3D11Texture2D pointer into `raw`, which `from_raw` adopts
+    // exactly once.
+    unsafe {
+        let buffer = sample
+            .GetBufferByIndex(0)
+            .map_err(|e| mf_err(backend, "output buffer", &e))?;
+        let dxgi: IMFDXGIBuffer = buffer
+            .cast()
+            .map_err(|e| mf_err(backend, "output is not a D3D11 surface", &e))?;
+        let mut raw = std::ptr::null_mut();
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
+            .map_err(|e| mf_err(backend, "IMFDXGIBuffer::GetResource", &e))?;
+        if raw.is_null() {
+            return Err(DecodeError::Backend {
+                backend,
+                message: "decoder returned a null texture".into(),
+            });
+        }
+        let texture = ID3D11Texture2D::from_raw(raw);
+        let subresource = dxgi
+            .GetSubresourceIndex()
+            .map_err(|e| mf_err(backend, "GetSubresourceIndex", &e))?;
+        Ok(D3D11Surface {
+            sample,
+            texture,
+            subresource,
+            layout,
+        })
+    }
+}
+
+/// Copies a decoded sample (system memory or D3D11 texture) into tightly
+/// packed planes. For a D3D11 sample, MF performs the GPU readback.
+pub(crate) fn read_sample_planes(
+    sample: &IMFSample,
+    out: &OutputLayout,
+    backend: &'static str,
+) -> Result<Vec<Plane>> {
+    ensure_com();
+    // SAFETY: the buffer stays locked while we read from it, and every
+    // read stays within `rows * pitch` bytes of the locked region, whose
+    // size we verify against the reported buffer length when available.
+    unsafe {
+        let buffer = sample
+            .GetBufferByIndex(0)
+            .map_err(|e| mf_err(backend, "output buffer", &e))?;
+        if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+            let mut scan0 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            let mut start = std::ptr::null_mut();
+            let mut len = 0u32;
+            b2.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scan0,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )
+            .map_err(|e| mf_err(backend, "Lock2DSize", &e))?;
+            let r = copy_planes(scan0, pitch, Some(len as usize), out);
+            let _ = b2.Unlock2D();
+            r
+        } else if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
+            let mut scan0 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            b2.Lock2D(&mut scan0, &mut pitch)
+                .map_err(|e| mf_err(backend, "Lock2D", &e))?;
+            let r = copy_planes(scan0, pitch, None, out);
+            let _ = b2.Unlock2D();
+            r
+        } else {
+            let mut ptr = std::ptr::null_mut();
+            let mut len = 0u32;
+            buffer
+                .Lock(&mut ptr, None, Some(&mut len))
+                .map_err(|e| mf_err(backend, "Lock", &e))?;
+            let pitch = out.default_stride.map_or(
+                (out.width as usize * out.format.bytes_per_sample()) as i32,
+                |s| s as i32,
+            );
+            let r = copy_planes(ptr, pitch, Some(len as usize), out);
+            let _ = buffer.Unlock();
+            r
+        }
     }
 }
 
@@ -512,7 +606,7 @@ unsafe fn copy_planes(
     scan0: *const u8,
     pitch: i32,
     len: Option<usize>,
-    out: &OutputFormat,
+    out: &OutputLayout,
 ) -> Result<Vec<Plane>> {
     let bad = |m: &str| DecodeError::Backend {
         backend: "media-foundation",
@@ -697,70 +791,25 @@ fn find_decoder(subtype: GUID, backend: &'static str) -> Result<(IMFTransform, I
     }))
 }
 
-/// Creates a D3D11 device with video support and an MF device manager for it.
-fn create_device_manager(backend: &'static str) -> Result<(ID3D11Device, IMFDXGIDeviceManager)> {
-    let levels = [
-        D3D_FEATURE_LEVEL_11_1,
-        D3D_FEATURE_LEVEL_11_0,
-        D3D_FEATURE_LEVEL_10_1,
-        D3D_FEATURE_LEVEL_10_0,
-    ];
-    let create = |levels: &[_]| {
-        let mut device = None;
-        // SAFETY: out-pointer to a local Option; no adapter, default module.
-        unsafe {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-        }
-        .map(|()| device)
-    };
-    // Older runtimes reject 11_1 in the list outright; retry without it.
-    let device = create(&levels)
-        .or_else(|_| create(&levels[1..]))
-        .map_err(|e| mf_err(backend, "D3D11CreateDevice (no GPU video support?)", &e))?
-        .ok_or_else(|| DecodeError::Backend {
-            backend,
-            message: "D3D11CreateDevice returned no device".into(),
-        })?;
-    let setup = || -> windows::core::Result<IMFDXGIDeviceManager> {
-        // SAFETY: COM calls on owned pointers; `token` and `manager` are local
-        // out-parameters.
-        unsafe {
-            // The decoder uses the device from its own worker threads.
-            let mt: ID3D11Multithread = device.cast()?;
-            let _ = mt.SetMultithreadProtected(true);
-            let mut token = 0u32;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = manager
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
-            manager.ResetDevice(&device, token)?;
-            Ok(manager)
-        }
-    };
-    let manager = setup().map_err(|e| mf_err(backend, "D3D11 device manager", &e))?;
-    Ok((device, manager))
-}
-
 /// Hands the D3D11 device to the decoder, enabling DXVA decoding.
 fn attach_device(
     transform: &IMFTransform,
     manager: &IMFDXGIDeviceManager,
+    gpu_output: bool,
     backend: &'static str,
 ) -> Result<()> {
-    // SAFETY: reads an attribute and passes a live COM pointer as the
+    // SAFETY: reads/writes attributes and passes a live COM pointer as the
     // message parameter, as MFT_MESSAGE_SET_D3D_MANAGER requires; the
     // transform takes its own reference.
     unsafe {
+        if gpu_output {
+            // Frames are held downstream (queue + screen); enlarge the pool
+            // so the decoder does not starve. Best effort: older decoders
+            // ignore the attribute.
+            if let Ok(out_attrs) = transform.GetOutputStreamAttributes(0) {
+                let _ = out_attrs.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, GPU_POOL_SIZE);
+            }
+        }
         let attrs = transform
             .GetAttributes()
             .map_err(|e| mf_err(backend, "GetAttributes", &e))?;

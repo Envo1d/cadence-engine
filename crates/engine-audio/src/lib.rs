@@ -23,6 +23,26 @@ pub use mix::ChannelMixer;
 pub use resample::{ResampleError, Resampler};
 pub use ring::{RingConsumer, RingProducer, sample_ring};
 
+/// Where decoded, converted audio goes: the writing end of an audio output.
+///
+/// Implemented by `audio_output::AudioWriter` for real devices; the pipeline
+/// only knows this trait, so it can be tested with an in-memory sink and
+/// never depends on a particular output backend.
+pub trait AudioSink: Send + std::fmt::Debug {
+    /// Rate the sink consumes, in Hz.
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+    /// Writes as many interleaved samples as fit, returns how many. Never blocks.
+    fn write(&mut self, samples: &[f32]) -> usize;
+    /// Drops everything written so far; playback continues at `position`
+    /// with the samples written after this call.
+    fn flush(&mut self, position: Timestamp);
+    /// No more samples will follow (until the next `flush`).
+    fn finish(&mut self);
+    /// `true` after `finish` once every sample has been consumed.
+    fn is_drained(&self) -> bool;
+}
+
 use std::time::Duration;
 
 use engine_core::{Rational, Timestamp};
@@ -68,6 +88,20 @@ impl AudioFrame {
             .unwrap_or(0)
             .min(self.frames());
         &self.samples[skip * usize::from(self.channels)..]
+    }
+
+    /// The samples in `[from, to)` (both in `1/sample_rate` ticks). Like
+    /// [`samples_from`](Self::samples_from), plus trimming of the encoder
+    /// padding after the end of the stream.
+    pub fn samples_between(&self, from: i64, to: i64) -> &[f32] {
+        let tail = self.samples_from(from);
+        let Some(start) = self.pts else {
+            return tail;
+        };
+        let first = start.max(from);
+        let keep = usize::try_from(to.saturating_sub(first)).unwrap_or(0);
+        let ch = usize::from(self.channels.max(1));
+        &tail[..tail.len().min(keep.saturating_mul(ch))]
     }
 
     pub fn duration(&self) -> Duration {
@@ -117,5 +151,8 @@ mod tests {
         assert_eq!(f.samples_from(0), &[3.0, 3.0, 4.0, 4.0]);
         assert_eq!(f.samples_from(-10), &f.samples[..]);
         assert!(f.samples_from(100).is_empty());
+        assert_eq!(f.samples_between(0, 1), &[3.0, 3.0]);
+        assert_eq!(f.samples_between(-1, 100), &[2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
+        assert!(f.samples_between(0, -5).is_empty());
     }
 }

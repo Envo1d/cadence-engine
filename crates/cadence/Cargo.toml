@@ -1,0 +1,20 @@
+[package]
+name = "cadence"
+description = "cadence-engine for applications: one dependency with the player, the platform decoders and the renderer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-media.workspace = true
+engine-codec.workspace = true
+engine-video.workspace = true
+engine-player.workspace = true
+platform-windows.workspace = true
+video-renderer.workspace = true
+
+[lints]
+workspace = true

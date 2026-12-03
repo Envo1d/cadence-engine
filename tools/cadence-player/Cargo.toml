@@ -1,0 +1,17 @@
+[package]
+name = "cadence-player"
+description = "A minimal windowed video player on top of the cadence facade: A/V sync, seeking, zero-copy D3D11 presentation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadence.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winit.workspace = true
+
+[lints]
+workspace = true

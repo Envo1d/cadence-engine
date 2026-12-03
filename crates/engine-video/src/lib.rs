@@ -1,9 +1,17 @@
 //! Decoded video for `cadence-engine`.
 //!
-//! A [`VideoFrame`] is a decoded picture in system memory, stored as one or
-//! more *planes*. Step 4 adds a GPU-resident variant (a D3D11 texture handed
-//! from the hardware decoder straight to the renderer without a copy); until
-//! then hardware decoders read their output back into these planes.
+//! A [`VideoFrame`] is a decoded picture. Its pixels live either in system
+//! memory as one or more *planes* ([`FrameData::Cpu`]) or on the GPU
+//! ([`FrameData::Gpu`]): a hardware decoder's output texture handed straight
+//! to the renderer without ever being copied to the CPU ("zero-copy").
+//!
+//! The GPU variant is an opaque [`GpuSurface`] trait object, so this crate
+//! (and everything above it) stays free of platform types. A renderer for a
+//! given API downcasts it with [`GpuSurface::as_any`] to the concrete type
+//! of its platform crate, e.g. `platform_windows::D3D11Surface`.
+
+use std::any::Any;
+use std::sync::Arc;
 
 use engine_core::{Rational, Timestamp};
 
@@ -68,8 +76,36 @@ impl std::fmt::Debug for Plane {
     }
 }
 
-/// A decoded picture in system memory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A decoded picture that lives in GPU memory.
+///
+/// Implemented by platform crates. Holding the value keeps the underlying
+/// surface alive (and out of the decoder's reuse pool), so consumers should
+/// drop frames they no longer display.
+pub trait GpuSurface: Send + Sync + std::fmt::Debug + 'static {
+    /// The graphics API, e.g. `"d3d11"`.
+    fn api(&self) -> &'static str;
+
+    /// Copies the visible picture back to system memory, in the frame's
+    /// pixel format. Slow (it waits for the GPU); meant for tests,
+    /// screenshots and CPU fallbacks.
+    fn download(&self) -> Result<Vec<Plane>, String>;
+
+    /// For downcasting to the platform's concrete surface type.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Where a frame's pixels are.
+#[derive(Clone, Debug)]
+pub enum FrameData {
+    Cpu(Vec<Plane>),
+    Gpu(Arc<dyn GpuSurface>),
+}
+
+/// A decoded picture.
+///
+/// Cloning is cheap for GPU frames (a reference count) and copies the
+/// pixels for CPU frames.
+#[derive(Clone, Debug)]
 pub struct VideoFrame {
     /// Presentation timestamp in `time_base` ticks (the stream's time base).
     pub pts: Option<i64>,
@@ -78,7 +114,7 @@ pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    pub planes: Vec<Plane>,
+    pub data: FrameData,
 }
 
 impl VideoFrame {
@@ -86,15 +122,49 @@ impl VideoFrame {
         self.pts.map(|t| Timestamp::new(t, self.time_base))
     }
 
+    /// The planes of a CPU frame; `None` for a GPU frame.
+    pub fn planes(&self) -> Option<&[Plane]> {
+        match &self.data {
+            FrameData::Cpu(p) => Some(p),
+            FrameData::Gpu(_) => None,
+        }
+    }
+
+    /// The surface of a GPU frame; `None` for a CPU frame.
+    pub fn gpu_surface(&self) -> Option<&Arc<dyn GpuSurface>> {
+        match &self.data {
+            FrameData::Gpu(s) => Some(s),
+            FrameData::Cpu(_) => None,
+        }
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        matches!(self.data, FrameData::Gpu(_))
+    }
+
+    /// A system-memory copy: the frame itself for CPU frames, a GPU readback otherwise.
+    pub fn to_cpu(&self) -> Result<VideoFrame, String> {
+        let planes = match &self.data {
+            FrameData::Cpu(p) => p.clone(),
+            FrameData::Gpu(s) => s.download()?,
+        };
+        Ok(VideoFrame {
+            data: FrameData::Cpu(planes),
+            ..self.clone()
+        })
+    }
+
     /// Iterates over the visible bytes of every row of every plane, ignoring
-    /// stride padding. `None` if a plane is too small for the declared size.
+    /// stride padding. `None` for GPU frames or if a plane is too small for
+    /// the declared size.
     pub fn visible_rows(&self) -> Option<Vec<&[u8]>> {
+        let planes = self.planes()?;
         let sizes = self.format.plane_sizes(self.width, self.height);
-        if sizes.len() != self.planes.len() {
+        if sizes.len() != planes.len() {
             return None;
         }
         let mut rows = Vec::new();
-        for (plane, (row_bytes, count)) in self.planes.iter().zip(sizes) {
+        for (plane, (row_bytes, count)) in planes.iter().zip(sizes) {
             for r in 0..count {
                 let start = r * plane.stride;
                 rows.push(plane.data.get(start..start + row_bytes)?);
@@ -103,7 +173,8 @@ impl VideoFrame {
         Some(rows)
     }
 
-    /// 64-bit FNV-1a hash of the visible picture data.
+    /// 64-bit FNV-1a hash of the visible picture data (CPU frames only;
+    /// use [`to_cpu`](Self::to_cpu) first for GPU frames).
     ///
     /// H.264 and HEVC decoding is bit-exact by specification, so two correct
     /// decoders produce the same hash for the same frame. Tests use this to
@@ -152,14 +223,64 @@ mod tests {
                 width: 2,
                 height: 2,
                 format: PixelFormat::Nv12,
-                planes: vec![Plane { data: y, stride }, Plane { data: uv, stride }],
+                data: FrameData::Cpu(vec![Plane { data: y, stride }, Plane { data: uv, stride }]),
             }
         };
         let tight = mk(2);
         let mut tight_fixed = tight.clone();
-        tight_fixed.planes[0].data = vec![1, 0xEE, 2, 0xEE];
+        if let FrameData::Cpu(p) = &mut tight_fixed.data {
+            p[0].data = vec![1, 0xEE, 2, 0xEE];
+        }
         assert_eq!(tight.content_hash(), tight_fixed.content_hash());
         assert_eq!(mk(2).content_hash(), mk(64).content_hash());
         assert!(mk(2).content_hash().is_some());
+    }
+
+    #[derive(Debug)]
+    struct FakeSurface;
+
+    impl GpuSurface for FakeSurface {
+        fn api(&self) -> &'static str {
+            "fake"
+        }
+        fn download(&self) -> Result<Vec<Plane>, String> {
+            Ok(vec![
+                Plane {
+                    data: vec![7; 4],
+                    stride: 2,
+                },
+                Plane {
+                    data: vec![9; 2],
+                    stride: 2,
+                },
+            ])
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn gpu_frames_download_for_hashing() {
+        let frame = VideoFrame {
+            pts: Some(1),
+            time_base: Rational::NANOSECOND,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Nv12,
+            data: FrameData::Gpu(Arc::new(FakeSurface)),
+        };
+        assert!(frame.is_gpu());
+        assert!(frame.content_hash().is_none());
+        assert!(
+            frame
+                .gpu_surface()
+                .is_some_and(|s| s.as_any().is::<FakeSurface>())
+        );
+        let cpu = frame.to_cpu();
+        assert!(
+            cpu.as_ref()
+                .is_ok_and(|c| !c.is_gpu() && c.content_hash().is_some())
+        );
     }
 }
