@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 codec-av1.workspace = true
+codec-vp8.workspace = true
 codec-vp9.workspace = true
 engine-audio.workspace = true
 engine-codec.workspace = true

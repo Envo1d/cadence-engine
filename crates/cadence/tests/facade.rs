@@ -166,15 +166,16 @@ fn plays_vp9_vp8_and_av1_to_the_end() {
     }
 }
 
-/// Without hardware decoding, AV1 and VP9 use the pure-Rust decoders, which
+/// Without hardware decoding, AV1, VP9 and VP8 use the pure-Rust decoders, which
 /// need no system codec packages; frames arrive in system memory as planar
 /// YUV.
 #[test]
-fn software_av1_and_vp9_use_the_rust_decoders() {
+fn software_av1_vp9_and_vp8_use_the_rust_decoders() {
     for (name, backend) in [
         ("av1-flac.mkv", "rav1d"),
         ("av1.mp4", "rav1d"),
         ("vp9-opus.webm", "vp9-mt"),
+        ("vp8-vorbis.webm", "vp8-decoder"),
     ] {
         let config = PlayerConfig {
             hardware: HardwarePolicy::Disable,

@@ -1,0 +1,21 @@
+[package]
+name = "codec-vp8"
+description = "Software VP8 decoding for cadence-engine through the pure-Rust vp8-decoder crate."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-codec.workspace = true
+engine-core.workspace = true
+engine-media.workspace = true
+engine-video.workspace = true
+vp8-decoder.workspace = true
+
+[dev-dependencies]
+engine-demux.workspace = true
+
+[lints]
+workspace = true

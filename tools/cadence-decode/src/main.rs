@@ -96,6 +96,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     // hardware decoders still come first (see HardwarePolicy).
     codec_av1::register(&mut registry);
     codec_vp9::register(&mut registry);
+    codec_vp8::register(&mut registry);
     platform_windows::register(&mut registry);
 
     let mut demuxer = engine_demux::open_file(&args.file)?;
