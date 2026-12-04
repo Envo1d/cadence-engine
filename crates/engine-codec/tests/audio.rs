@@ -203,3 +203,22 @@ fn flac_in_matroska_is_bit_exact() {
     }
     assert_eq!((count, hash), (176_400, 0x788e_8cc9_498b_a915));
 }
+
+/// Exactly the samples FFmpeg presents: pre-skip (CodecDelay) gives the
+/// first 312 samples negative timestamps, and DiscardPadding trims the end.
+#[test]
+fn opus_in_webm_is_trimmed_like_ffmpeg() {
+    let d = decode_audio("vp9-opus.webm");
+    assert_eq!(d.backend, "opus-decoder");
+    assert!(d.frames.iter().all(|f| f.channels == 2));
+    assert_eq!(d.frames[0].pts, Some(-312));
+    assert_eq!(presented_mono(&d.frames).len(), 48_000);
+    check_tone(&d, 48_000, Duration::from_secs(1));
+}
+
+/// DiscardPadding trims Vorbis too: FFmpeg presents exactly 1 s.
+#[test]
+fn vorbis_end_padding_is_trimmed() {
+    let d = decode_audio("vp8-vorbis.webm");
+    assert_eq!(presented_mono(&d.frames).len(), 44_100);
+}

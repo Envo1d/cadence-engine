@@ -24,6 +24,7 @@ pub(super) const TRACK_TYPE: u32 = 0x83;
 pub(super) const FLAG_DEFAULT: u32 = 0x88;
 pub(super) const DEFAULT_DURATION: u32 = 0x23_E383;
 pub(super) const CODEC_DELAY: u32 = 0x56AA;
+pub(super) const SEEK_PRE_ROLL: u32 = 0x56BB;
 pub(super) const NAME: u32 = 0x536E;
 pub(super) const LANGUAGE: u32 = 0x22_B59C;
 pub(super) const LANGUAGE_BCP47: u32 = 0x22_B59D;
@@ -53,6 +54,7 @@ pub(super) const BLOCK_GROUP: u32 = 0xA0;
 pub(super) const BLOCK: u32 = 0xA1;
 pub(super) const BLOCK_DURATION: u32 = 0x9B;
 pub(super) const REFERENCE_BLOCK: u32 = 0xFB;
+pub(super) const DISCARD_PADDING: u32 = 0x75A2;
 
 pub(super) const CUES: u32 = 0x1C53_BB6B;
 pub(super) const CUE_POINT: u32 = 0xBB;

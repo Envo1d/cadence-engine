@@ -42,6 +42,7 @@ mod registry;
 pub mod aac;
 pub mod flac;
 pub mod mp3;
+pub mod opus;
 pub mod pcm;
 pub mod vorbis;
 
@@ -175,6 +176,16 @@ impl SampleClock {
         {
             self.next = Some(engine_core::rescale(pts, time_base, tb));
         }
+    }
+
+    /// Whether a timestamp has been observed since the last reset.
+    pub(crate) fn is_anchored(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Anchors the clock on a sample position (in 1/rate units).
+    pub(crate) fn anchor(&mut self, sample: i64) {
+        self.next = Some(sample);
     }
 
     /// Returns the timestamp of a frame of `frames` samples and advances.

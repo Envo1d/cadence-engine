@@ -32,6 +32,9 @@ pub(super) struct TrackEntry {
     pub(super) default_duration_ns: Option<u64>,
     /// Decoder delay in nanoseconds, subtracted from every timestamp (RFC 9559 §5.1.4.1.15).
     pub(super) codec_delay_ns: u64,
+    /// How long a decoder must run before its output is correct after a
+    /// seek (80 ms for Opus), in nanoseconds (RFC 9559 §5.1.4.1.16).
+    pub(super) seek_pre_roll_ns: u64,
     pub(super) language: Option<String>,
     pub(super) name: Option<String>,
     pub(super) is_default: bool,
@@ -59,6 +62,7 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
     let mut private: Option<&[u8]> = None;
     let mut default_duration_ns = None;
     let mut codec_delay_ns = 0;
+    let mut seek_pre_roll_ns = 0;
     // RFC 9559: Language defaults to "eng"; LanguageBCP47 takes precedence.
     let mut language = Some("eng".to_owned());
     let mut bcp47 = None;
@@ -78,6 +82,7 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
             CODEC_PRIVATE => private = Some(body),
             DEFAULT_DURATION => default_duration_ns = Some(uint(body)?).filter(|&d| d > 0),
             CODEC_DELAY => codec_delay_ns = uint(body)?,
+            SEEK_PRE_ROLL => seek_pre_roll_ns = uint(body)?,
             LANGUAGE => language = Some(string(body)).filter(|l| l != "und"),
             LANGUAGE_BCP47 => bcp47 = Some(string(body)).filter(|l| l != "und"),
             NAME => name = Some(string(body)).filter(|n| !n.is_empty()),
@@ -156,6 +161,7 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
         codec,
         default_duration_ns,
         codec_delay_ns,
+        seek_pre_roll_ns,
         language: bcp47.or(language),
         name,
         is_default,

@@ -26,7 +26,7 @@ use engine_core::Rational;
 use engine_io::{MediaSource, ReadBytesExt};
 use engine_media::{ContainerFormat, MediaType, Packet, StreamInfo, TagKey, Tags};
 
-use self::ebml::{Elements, FMT, float, read_id, read_size, string, uint, vint};
+use self::ebml::{Elements, FMT, float, int, read_id, read_size, string, uint, vint};
 use self::ids::*;
 use self::tracks::{ContentEncoding, TrackEntry};
 use crate::{DemuxError, Demuxer, Result};
@@ -326,6 +326,7 @@ impl MkvDemuxer {
         byte_pos: u64,
         keyframe_hint: Option<bool>,
         block_duration: Option<u64>,
+        discard_padding_ns: i64,
     ) -> Result<()> {
         let (track_number, n) = vint(block)?;
         if block.len() < n + 3 {
@@ -388,6 +389,12 @@ impl MkvDemuxer {
                 time_base: self.time_base,
                 is_keyframe: keyframe,
                 byte_pos: Some(byte_pos),
+                // The padding is at the end of the block: its last frame.
+                discard_padding: if k + 1 == count {
+                    Duration::from_nanos(u64::try_from(discard_padding_ns).unwrap_or(0))
+                } else {
+                    Duration::ZERO
+                },
                 data,
             });
         }
@@ -738,22 +745,30 @@ impl MkvDemuxer {
                     let body = self.source.read_vec(n)?;
                     let body_pos = pos;
                     if id == SIMPLE_BLOCK {
-                        self.push_block(&body, body_pos, None, None)?;
+                        self.push_block(&body, body_pos, None, None, 0)?;
                     } else {
                         let mut block = None;
                         let mut duration = None;
                         let mut has_reference = false;
+                        let mut discard_padding = 0;
                         for el in Elements::new(&body) {
                             let (cid, v) = el?;
                             match cid {
                                 BLOCK => block = Some(v),
                                 BLOCK_DURATION => duration = Some(uint(v)?),
                                 REFERENCE_BLOCK => has_reference = true,
+                                DISCARD_PADDING => discard_padding = int(v)?,
                                 _ => {}
                             }
                         }
                         if let Some(b) = block {
-                            self.push_block(b, body_pos, Some(!has_reference), duration)?;
+                            self.push_block(
+                                b,
+                                body_pos,
+                                Some(!has_reference),
+                                duration,
+                                discard_padding,
+                            )?;
                         }
                     }
                 }
@@ -770,9 +785,18 @@ impl MkvDemuxer {
             self.source.seek(SeekFrom::End(0))?;
             return Ok(());
         }
-        let ticks = self.time_base.duration_to_ticks(target);
-
         let reference = self.reference_track();
+        // Audio-only files: start early enough for the decoder to converge
+        // (Opus needs 80 ms). With video, the keyframe cluster already
+        // starts before the target, and going back a whole GOP is costly.
+        let pre_roll = reference
+            .and_then(|n| self.by_number.get(&n))
+            .map(|&i| &self.tracks[i])
+            .filter(|t| t.media_type == MediaType::Audio)
+            .map_or(Duration::ZERO, |t| Duration::from_nanos(t.seek_pre_roll_ns));
+        let ticks = self
+            .time_base
+            .duration_to_ticks(target.saturating_sub(pre_roll));
         let cue = self
             .cues
             .iter()

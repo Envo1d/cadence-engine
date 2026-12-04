@@ -130,6 +130,18 @@ pub(super) fn uint(data: &[u8]) -> Result<u64> {
     Ok(data.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)))
 }
 
+/// A big-endian two's-complement integer of 0 to 8 bytes.
+pub(super) fn int(data: &[u8]) -> Result<i64> {
+    let bits = uint(data)?;
+    let len = data.len() as u32;
+    if len == 0 || len == 8 {
+        return Ok(bits as i64);
+    }
+    // Sign-extend from the top bit of the first byte.
+    let shift = 64 - 8 * len;
+    Ok(((bits << shift) as i64) >> shift)
+}
+
 pub(super) fn float(data: &[u8]) -> Result<f64> {
     match data.len() {
         0 => Ok(0.0),
@@ -154,6 +166,16 @@ pub(super) fn string(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn signed_integers() {
+        assert!(matches!(int(&[]), Ok(0)));
+        assert!(matches!(int(&[0x7F]), Ok(127)));
+        assert!(matches!(int(&[0xFF]), Ok(-1)));
+        assert!(matches!(int(&[0xFF, 0x38]), Ok(-200)));
+        assert!(matches!(int(&[0x80, 0, 0, 0, 0, 0, 0, 0]), Ok(i64::MIN)));
+        assert!(int(&[0; 9]).is_err());
+    }
 
     #[test]
     fn vint_lengths() -> Result<()> {

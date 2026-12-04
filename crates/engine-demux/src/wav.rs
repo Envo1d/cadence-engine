@@ -236,6 +236,7 @@ impl Demuxer for WavDemuxer {
             time_base: stream.time_base,
             is_keyframe: true,
             byte_pos: Some(byte_pos),
+            discard_padding: Duration::ZERO,
             data,
         }))
     }

@@ -96,12 +96,14 @@ impl AudioDecoder for VorbisStreamDecoder {
             Err(AudioReadError::AudioIsHeader) => return Ok(()),
             Err(e) => return Err(DecodeError::InvalidData(format!("Vorbis: {e:?}"))),
         };
-        let frames = planes.first().map_or(0, Vec::len);
+        let rate = self.ident.audio_sample_rate;
+        // Encoder padding at the end of the stream (Matroska DiscardPadding).
+        let padding = (packet.discard_padding.as_secs_f64() * f64::from(rate)).round() as usize;
+        let frames = planes.first().map_or(0, Vec::len).saturating_sub(padding);
         // The first packet after a reset only primes the overlap window.
         if frames == 0 {
             return Ok(());
         }
-        let rate = self.ident.audio_sample_rate;
         // A packet's output starts at the packet's timestamp; following
         // frames continue sample-exactly (Matroska rounds to 1 ms).
         self.clock.observe(packet.pts, packet.time_base, rate);
@@ -169,7 +171,7 @@ pub(crate) fn split_xiph_lacing(data: &[u8]) -> Result<[&[u8]; 3]> {
 
 /// Vorbis channel order (spec section 4.3.9) to WAVE order: entry `i` is the
 /// Vorbis index of WAVE channel `i`.
-fn wave_order(channels: u8) -> Option<&'static [usize]> {
+pub(crate) fn wave_order(channels: u8) -> Option<&'static [usize]> {
     Some(match channels {
         1 => &[0],
         2 => &[0, 1],

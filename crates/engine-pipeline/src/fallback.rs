@@ -451,6 +451,7 @@ mod tests {
             time_base: Rational::NANOSECOND,
             is_keyframe: key,
             byte_pos: None,
+            discard_padding: std::time::Duration::ZERO,
             data: vec![0; 16],
         }
     }

@@ -284,3 +284,22 @@ fn seek_webm_and_av1() {
     check_seek("av1-flac.mkv");
     check_seek("av1.mp4");
 }
+
+/// Matroska DiscardPadding reaches the last packet of the stream only:
+/// 648 samples at 48 kHz for Opus, 508 at 44.1 kHz for Vorbis.
+#[test]
+fn mkv_discard_padding_on_the_last_packet() {
+    for (name, ns) in [
+        ("vp9-opus.webm", 13_500_000),
+        ("vp8-vorbis.webm", 11_519_274),
+    ] {
+        let mut d = open(name);
+        let packets = read_all(&mut *d);
+        let audio = of_stream(&packets, 1);
+        let Some((last, rest)) = audio.split_last() else {
+            panic!("{name}: no audio");
+        };
+        assert!(rest.iter().all(|p| p.discard_padding.is_zero()), "{name}");
+        assert_eq!(last.discard_padding, Duration::from_nanos(ns), "{name}");
+    }
+}

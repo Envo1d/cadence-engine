@@ -59,6 +59,7 @@ rusty_mp3 = "=1.2.2"
 rusty_aac = "=2.3.0"
 lewton = { version = "=0.10.2", default-features = false }
 claxon = "=0.4.3"
+opus-decoder = "=0.1.1"
 vp9-mt = "=0.1.1"
 vp8-decoder = "=0.1.3"
 oxideav-prores = "=0.1.3"

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use engine_core::{Rational, Timestamp};
 
 /// One compressed unit of an elementary stream.
@@ -23,6 +25,10 @@ pub struct Packet {
     pub is_keyframe: bool,
     /// Byte offset of the payload in the source file, for diagnostics.
     pub byte_pos: Option<u64>,
+    /// Decoded audio at the end of this packet that is encoder padding and
+    /// must be dropped (Matroska `DiscardPadding`; zero for most packets).
+    /// Audio decoders that support it trim this packet's output.
+    pub discard_padding: Duration,
     pub data: Vec<u8>,
 }
 
@@ -47,6 +53,7 @@ impl std::fmt::Debug for Packet {
             .field("time_base", &self.time_base)
             .field("is_keyframe", &self.is_keyframe)
             .field("byte_pos", &self.byte_pos)
+            .field("discard_padding", &self.discard_padding)
             .field("size", &self.data.len())
             .finish()
     }

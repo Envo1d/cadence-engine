@@ -42,7 +42,7 @@ impl Registry {
         Self::default()
     }
 
-    /// A registry with this crate's pure-Rust backends: PCM, MP3, AAC, Vorbis, FLAC.
+    /// A registry with this crate's pure-Rust backends: PCM, MP3, AAC, Vorbis, FLAC, Opus.
     pub fn with_builtin() -> Self {
         let mut r = Self::new();
         r.register(crate::pcm::PcmBackend);
@@ -50,6 +50,7 @@ impl Registry {
         r.register(crate::aac::AacBackend);
         r.register(crate::vorbis::VorbisBackend);
         r.register(crate::flac::FlacBackend);
+        r.register(crate::opus::OpusBackend);
         r
     }
 

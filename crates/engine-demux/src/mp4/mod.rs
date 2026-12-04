@@ -212,6 +212,8 @@ impl Demuxer for Mp4Demuxer {
             time_base: info.time_base,
             is_keyframe: sample.keyframe,
             byte_pos: Some(sample.offset),
+            // MP4 trims encoder padding through the edit list instead.
+            discard_padding: Duration::ZERO,
             data,
         }))
     }
