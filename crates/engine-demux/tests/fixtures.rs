@@ -303,3 +303,178 @@ fn mkv_discard_padding_on_the_last_packet() {
         assert_eq!(last.discard_padding, Duration::from_nanos(ns), "{name}");
     }
 }
+
+/// Audio packets in order, with no gaps between timestamps.
+fn assert_contiguous(name: &str, packets: &[&Packet]) {
+    for w in packets.windows(2) {
+        assert_eq!(
+            w[0].pts.zip(w[0].duration).map(|(p, d)| p + d),
+            w[1].pts,
+            "{name}: gap between packets"
+        );
+    }
+}
+
+/// Seeks into the middle of an audio-only file: the first packet starts
+/// no later than the target and at most `slack_ms` before it.
+fn check_audio_seek(name: &str, target_ms: u64, slack_ms: u64) {
+    let mut d = open(name);
+    let tb = d.streams()[0].time_base;
+    let target = tb.duration_to_ticks(Duration::from_millis(target_ms));
+    d.seek(Duration::from_millis(target_ms))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let packets = read_all(&mut *d);
+    let Some(first) = packets.iter().find(|p| p.pts.is_some()) else {
+        panic!("{name}: no timed packets after seek");
+    };
+    let pts = first.pts.unwrap_or(0);
+    let slack = tb.duration_to_ticks(Duration::from_millis(slack_ms));
+    assert!(
+        pts <= target && pts + slack >= target,
+        "{name}: seek to {target} landed at {pts}"
+    );
+    d.seek(Duration::ZERO)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let again = read_all(&mut *d);
+    assert_eq!(
+        again.first().and_then(|p| p.pts),
+        read_all(&mut *open(name)).first().and_then(|p| p.pts)
+    );
+    d.seek(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(read_all(&mut *d).is_empty(), "{name}: packets past the end");
+}
+
+#[test]
+fn native_flac() {
+    let mut d = open("sine.flac");
+    assert_eq!(d.format(), ContainerFormat::Flac);
+    assert_eq!(d.tags().get(&TagKey::Title), Some("Fixture FLAC"));
+    assert_eq!(d.tags().get(&TagKey::Artist), Some("Cadence"));
+    assert_eq!(d.duration(), Some(Duration::from_secs(1)));
+    let s = d.streams()[0].clone();
+    assert_eq!(s.codec.codec, CodecId::Flac);
+    assert_eq!(
+        s.codec
+            .audio()
+            .map(|a| (a.sample_rate, a.channels, a.bits_per_sample)),
+        Some((44_100, 1, Some(16)))
+    );
+    assert!(
+        s.codec
+            .extra_data
+            .as_deref()
+            .is_some_and(|e| e.starts_with(b"fLaC\x80\0\0\x22"))
+    );
+    let packets = read_all(&mut *d);
+    let refs: Vec<&Packet> = packets.iter().collect();
+    assert_eq!(packets[0].pts, Some(0));
+    assert_contiguous("sine.flac", &refs);
+    assert_eq!(
+        packets.iter().filter_map(|p| p.duration).sum::<i64>(),
+        44_100
+    );
+    // The frame that contains the target (up to 4608 samples).
+    check_audio_seek("sine.flac", 500, 110);
+}
+
+#[test]
+fn flac_after_an_id3v2_tag() {
+    let flac = std::fs::read(fixture("sine.flac")).unwrap_or_else(|e| panic!("{e}"));
+    // ID3v2.4 header with a syncsafe size of 300 (2 × 128 + 44) bytes.
+    let mut file = b"ID3\x04\0\0\0\0\x02\x2C".to_vec();
+    file.extend(std::iter::repeat_n(0u8, 300));
+    file.extend(&flac);
+    let mut d =
+        engine_demux::open(Box::new(std::io::Cursor::new(file))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(d.format(), ContainerFormat::Flac);
+    assert_eq!(
+        read_all(&mut *d).len(),
+        read_all(&mut *open("sine.flac")).len()
+    );
+}
+
+#[test]
+fn ogg_vorbis() {
+    let mut d = open("vorbis.ogg");
+    assert_eq!(d.format(), ContainerFormat::Ogg);
+    assert_eq!(d.tags().get(&TagKey::Title), Some("Fixture Vorbis"));
+    assert_close(d.duration(), 1000);
+    let s = d.streams()[0].clone();
+    assert_eq!(s.codec.codec, CodecId::Vorbis);
+    assert_eq!(
+        s.codec.audio().map(|a| (a.sample_rate, a.channels)),
+        Some((44_100, 2))
+    );
+    // Xiph-laced headers, as in Matroska's CodecPrivate.
+    assert!(
+        s.codec
+            .extra_data
+            .as_deref()
+            .is_some_and(|e| e[0] == 2 && e[3..].starts_with(b"\x01vorbis"))
+    );
+    let packets = read_all(&mut *d);
+    let refs: Vec<&Packet> = packets.iter().collect();
+    assert_contiguous("vorbis.ogg", &refs);
+    let Some((last, rest)) = packets.split_last() else {
+        panic!("no packets");
+    };
+    assert!(rest.iter().all(|p| p.discard_padding.is_zero()));
+    let end = last.pts.unwrap_or(0) + last.duration.unwrap_or(0);
+    let padding = (last.discard_padding.as_secs_f64() * 44_100.0).round() as i64;
+    assert_eq!(end - padding, 44_100, "granule of the last page");
+    // Ogg lands on the page before the target (pages are 100 ms here).
+    check_audio_seek("vorbis.ogg", 500, 250);
+}
+
+#[test]
+fn ogg_opus() {
+    let mut d = open("opus.opus");
+    assert_eq!(d.format(), ContainerFormat::Ogg);
+    assert_eq!(d.tags().get(&TagKey::Title), Some("Fixture Opus"));
+    assert_eq!(d.duration(), Some(Duration::from_secs(1)));
+    let s = d.streams()[0].clone();
+    assert_eq!(s.codec.codec, CodecId::Opus);
+    assert!(
+        s.codec
+            .extra_data
+            .as_deref()
+            .is_some_and(|e| e.starts_with(b"OpusHead"))
+    );
+    let packets = read_all(&mut *d);
+    let refs: Vec<&Packet> = packets.iter().collect();
+    // Pre-skip: playback starts 312 samples into the first packet.
+    assert_eq!(packets[0].pts, Some(-312));
+    assert_contiguous("opus.opus", &refs);
+    // Same trimming FFmpeg reports: 648 samples of padding at the end.
+    assert_eq!(
+        packets.last().map(|p| p.discard_padding),
+        Some(Duration::from_micros(13_500))
+    );
+    // Plus 80 ms of Opus pre-roll.
+    check_audio_seek("opus.opus", 500, 250);
+}
+
+#[test]
+fn flac_in_ogg() {
+    let mut d = open("flac.oga");
+    assert_eq!(d.format(), ContainerFormat::Ogg);
+    assert_eq!(d.duration(), Some(Duration::from_secs(1)));
+    let s = d.streams()[0].clone();
+    assert_eq!(s.codec.codec, CodecId::Flac);
+    assert!(
+        s.codec
+            .extra_data
+            .as_deref()
+            .is_some_and(|e| e.starts_with(b"fLaC"))
+    );
+    let packets = read_all(&mut *d);
+    let refs: Vec<&Packet> = packets.iter().collect();
+    assert_eq!(packets[0].pts, Some(0));
+    assert_contiguous("flac.oga", &refs);
+    assert_eq!(
+        packets.iter().filter_map(|p| p.duration).sum::<i64>(),
+        44_100
+    );
+    check_audio_seek("flac.oga", 500, 250);
+}

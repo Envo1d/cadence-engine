@@ -222,3 +222,38 @@ fn vorbis_end_padding_is_trimmed() {
     let d = decode_audio("vp8-vorbis.webm");
     assert_eq!(presented_mono(&d.frames).len(), 44_100);
 }
+
+/// FNV-1a over the samples as 16-bit little-endian PCM.
+fn s16_hash(d: &Decoded) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut count = 0;
+    for s in d.frames.iter().flat_map(|f| &f.samples) {
+        for b in ((s * 32768.0) as i16).to_le_bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            count += 1;
+        }
+    }
+    (count, hash)
+}
+
+/// Native FLAC and FLAC in Ogg decode to exactly FFmpeg's samples
+/// (FNV-1a of `ffmpeg -i sine.flac -f s16le -`; both files hold the same audio).
+#[test]
+fn flac_files_and_flac_in_ogg_are_bit_exact() {
+    for name in ["sine.flac", "flac.oga"] {
+        let d = decode_audio(name);
+        assert_eq!(d.backend, "claxon", "{name}");
+        assert_eq!(s16_hash(&d), (88_200, 0x130de682064661b5), "{name}");
+    }
+}
+
+/// Ogg Vorbis and Ogg Opus present exactly FFmpeg's number of samples:
+/// granule positions trim both ends.
+#[test]
+fn ogg_vorbis_and_opus_are_trimmed_like_ffmpeg() {
+    for (name, rate) in [("vorbis.ogg", 44_100), ("opus.opus", 48_000)] {
+        let d = decode_audio(name);
+        assert_eq!(presented_mono(&d.frames).len(), rate as usize, "{name}");
+        check_tone(&d, rate, Duration::from_secs(1));
+    }
+}

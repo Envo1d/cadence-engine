@@ -6,7 +6,7 @@
 //! and handing out the compressed packets of each stream in a sensible order,
 //! without decoding them. Decoding is a separate concern (`engine-codec`).
 //!
-//! All three demuxers are written from scratch against the specifications,
+//! All demuxers are written from scratch against the specifications,
 //! with no external parsing dependencies:
 //!
 //! | Format | Spec | Notes |
@@ -14,15 +14,20 @@
 //! | WAV | RIFF/WAVE, `WAVE_FORMAT_EXTENSIBLE` | RF64 not yet supported |
 //! | MP4 | ISO/IEC 14496-12 / -14 | fragmented MP4 (`moof`) not yet supported |
 //! | Matroska / WebM | RFC 9559 | zlib/bzip2/LZO track compression and encryption not supported |
+//! | Ogg | RFC 3533, RFC 7845, Vorbis I | Vorbis, Opus and FLAC streams; chained files not supported |
+//! | FLAC | RFC 9639 | ID3v2 tags before `fLaC` are skipped |
 //!
 //! Start with [`open_file`] (or [`open`] for any [`MediaSource`]).
 
 mod codec_config;
 mod detect;
 mod error;
+mod flac;
 mod mkv;
 mod mp4;
+mod ogg;
 mod wav;
+mod xiph;
 
 use std::io::SeekFrom;
 use std::path::Path;
@@ -84,18 +89,42 @@ pub fn open_source(source: &Source) -> Result<Box<dyn Demuxer>> {
 /// Detects the format of `source` and returns the matching demuxer.
 pub fn open(mut source: Box<dyn MediaSource>) -> Result<Box<dyn Demuxer>> {
     source.seek(SeekFrom::Start(0))?;
-    let probe = source.read_vec(
-        source
-            .byte_len()
-            .map_or(PROBE_SIZE as u64, |l| l.min(PROBE_SIZE as u64)),
-    )?;
+    // FLAC files may start with an ID3v2 tag; formats are detected after it.
+    let start = id3v2_size(&read_probe(&mut *source, 0)?);
+    let probe = read_probe(&mut *source, start)?;
     source.seek(SeekFrom::Start(0))?;
     match detect_format(&probe) {
+        Some(ContainerFormat::Flac) => Ok(Box::new(flac::FlacDemuxer::open(source, start)?)),
+        _ if start > 0 => Err(DemuxError::UnknownFormat),
+        Some(ContainerFormat::Ogg) => Ok(Box::new(ogg::OggDemuxer::open(source)?)),
         Some(ContainerFormat::Wav) => Ok(Box::new(wav::WavDemuxer::open(source)?)),
         Some(ContainerFormat::Mp4) => Ok(Box::new(mp4::Mp4Demuxer::open(source)?)),
         Some(ContainerFormat::Matroska | ContainerFormat::WebM) => {
             Ok(Box::new(mkv::MkvDemuxer::open(source)?))
         }
-        None => Err(DemuxError::UnknownFormat),
+        _ => Err(DemuxError::UnknownFormat),
+    }
+}
+
+fn read_probe(source: &mut dyn MediaSource, at: u64) -> Result<Vec<u8>> {
+    source.seek(SeekFrom::Start(at))?;
+    let len = source.byte_len().map_or(PROBE_SIZE as u64, |l| {
+        l.saturating_sub(at).min(PROBE_SIZE as u64)
+    });
+    Ok(source.read_vec(len)?)
+}
+
+/// Total size of an ID3v2 tag at the start of `probe` (0 if none): a
+/// 10-byte header with a 28-bit "syncsafe" size, plus a 10-byte footer
+/// when flagged.
+fn id3v2_size(probe: &[u8]) -> u64 {
+    match probe {
+        [b'I', b'D', b'3', _, _, flags, s @ ..]
+            if s.len() >= 4 && s[..4].iter().all(|b| b & 0x80 == 0) =>
+        {
+            let size = s[..4].iter().fold(0u64, |a, &b| (a << 7) | u64::from(b));
+            10 + size + if flags & 0x10 != 0 { 10 } else { 0 }
+        }
+        _ => 0,
     }
 }

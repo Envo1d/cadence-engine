@@ -28,7 +28,7 @@ crates/
   engine-core       time bases, timestamps (no dependencies)
   engine-io         local seekable sources, binary read helpers
   engine-media      data model: streams, codec parameters, packets, tags
-  engine-demux      WAV, MP4/MOV, Matroska/WebM demuxers
+  engine-demux      WAV, MP4/MOV, Matroska/WebM, Ogg, FLAC demuxers
   engine-metadata   media inspection (probe_file)
   engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, lock-free ring
   engine-sync       audio master clock, system clock, frame selection for A/V sync

@@ -6,6 +6,7 @@ use crate::{CodecParameters, Tags};
 
 /// A container file format the engine can demux.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ContainerFormat {
     /// RIFF/WAVE.
     Wav,
@@ -15,6 +16,10 @@ pub enum ContainerFormat {
     Matroska,
     /// WebM, the restricted Matroska profile.
     WebM,
+    /// Ogg (`.ogg`, `.oga`, `.opus`) with Vorbis, Opus or FLAC.
+    Ogg,
+    /// Native FLAC (`.flac`).
+    Flac,
 }
 
 impl ContainerFormat {
@@ -24,6 +29,8 @@ impl ContainerFormat {
             Self::Mp4 => "MP4",
             Self::Matroska => "Matroska",
             Self::WebM => "WebM",
+            Self::Ogg => "Ogg",
+            Self::Flac => "FLAC",
         }
     }
 }

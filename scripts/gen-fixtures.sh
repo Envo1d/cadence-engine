@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates the small media fixtures in tests/fixtures/ with FFmpeg.
-# The fixtures are committed (all together under 200 KiB), so running
+# The fixtures are committed (all together under 250 KiB), so running
 # the tests does not require FFmpeg. Re-run only to change or add fixtures,
 # then update the expectations in crates/engine-demux/tests/fixtures.rs.
 set -euo pipefail
@@ -47,4 +47,12 @@ $FF -f lavfi -i "$SRC_P,format=yuva444p10le" -c:v prores_ks -profile:v 4444 -pix
 # tolerance comparison (crates/codec-prores/tests/decode.rs).
 ffmpeg -v error -y -i prores-hq.mov -frames:v 1 -f rawvideo -pix_fmt yuv422p10le prores-hq.frame0.yuv
 ffmpeg -v error -y -i prores-4444.mov -frames:v 1 -f rawvideo -pix_fmt yuv444p12le prores-4444.frame0.yuv
+# Audio-only Ogg (Vorbis, Opus, FLAC) and native FLAC. Ogg pages are cut every
+# 100 ms (FFmpeg defaults to 1 s) so seeking has pages to choose from.
+$FF -f lavfi -i "$SRC_A" -ac 1 -c:a flac -metadata title="Fixture FLAC" -metadata artist="Cadence" sine.flac
+$FF -f lavfi -i "$SRC_A" -c:a libvorbis -q:a 0 -ac 2 -metadata title="Fixture Vorbis" \
+    -page_duration 100000 vorbis.ogg
+$FF -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -c:a libopus -b:a 32k -ac 2 \
+    -metadata title="Fixture Opus" -page_duration 100000 opus.opus
+$FF -f lavfi -i "$SRC_A" -ac 1 -c:a flac -page_duration 100000 -f ogg flac.oga
 ls -l

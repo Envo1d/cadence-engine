@@ -6,7 +6,11 @@ use std::path::PathBuf;
 
 use engine_demux::{DemuxError, open};
 
-const FIXTURES: [&str; 4] = [
+const FIXTURES: [&str; 8] = [
+    "sine.flac",
+    "flac.oga",
+    "vorbis.ogg",
+    "opus.opus",
     "sine-8k-s16.wav",
     "h264-aac.mp4",
     "hevc-mp3.mkv",

@@ -9,6 +9,12 @@ pub fn detect_format(header: &[u8]) -> Option<ContainerFormat> {
     if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
         return Some(ContainerFormat::Wav);
     }
+    if header.starts_with(b"OggS") {
+        return Some(ContainerFormat::Ogg);
+    }
+    if header.starts_with(b"fLaC") {
+        return Some(ContainerFormat::Flac);
+    }
     if header.len() >= 4 && header[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Some(ContainerFormat::Matroska);
     }
