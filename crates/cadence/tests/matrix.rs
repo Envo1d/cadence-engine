@@ -45,6 +45,8 @@ struct Video {
     rotation: Rotation,
     frames: usize,
     bit_depth: u32,
+    /// HDR transfer function, declared by the container and on every frame.
+    hdr: bool,
     /// Times of the first and last frame, in seconds.
     first: f64,
     last: f64,
@@ -80,6 +82,7 @@ const fn video(
         rotation: Rotation::None,
         frames,
         bit_depth: 8,
+        hdr: false,
         first,
         last,
     }
@@ -320,6 +323,26 @@ fn matrix() -> Vec<Expect> {
             audio: None,
         },
         Expect {
+            file: "hevc-hdr10.mkv",
+            container: F::Matroska,
+            video: Some(Video {
+                bit_depth: 10,
+                hdr: true,
+                ..video(0, C::Hevc, (64, 48), 10, 0.0, 0.36)
+            }),
+            audio: None,
+        },
+        Expect {
+            file: "hevc-hdr10.mp4",
+            container: F::Mp4,
+            video: Some(Video {
+                bit_depth: 10,
+                hdr: true,
+                ..video(0, C::Hevc, (64, 48), 10, 0.0, 0.36)
+            }),
+            audio: None,
+        },
+        Expect {
             file: "vfr.mkv",
             container: F::Matroska,
             video: Some(video(0, C::H264, (64, 48), 25, 0.0, 1.52)),
@@ -491,6 +514,7 @@ struct Run {
     frames: Vec<f64>,
     sizes: Vec<(u32, u32)>,
     bit_depths: Vec<u32>,
+    hdr: Vec<bool>,
     audio_frames: usize,
     last_flush: Option<f64>,
     skipped: Vec<MediaType>,
@@ -532,6 +556,7 @@ fn play(file: &str, audio: Option<&Audio>, seek: Option<Duration>) -> Result<Run
                 .push(f.pts_timestamp().map_or(f64::NAN, Timestamp::as_secs_f64));
             run.sizes.push((f.width, f.height));
             run.bit_depths.push(f.format.bit_depth());
+            run.hdr.push(f.color.is_hdr());
             continue;
         }
         let video_done = p.video_stream().is_none() || p.video_decoded();
@@ -646,6 +671,10 @@ fn every_fixture_plays_as_expected() {
         report.check(f, "display size", display, v.display);
         let rotation = stream.and_then(|s| s.codec.video()).map(|p| p.rotation);
         report.check(f, "rotation", rotation, Some(v.rotation));
+        let hdr = stream
+            .and_then(|s| s.codec.video())
+            .map(|p| p.color.is_hdr());
+        report.check(f, "container HDR", hdr, Some(v.hdr));
         if !decodable(&v.codec) {
             report.check(
                 f,
@@ -679,6 +708,9 @@ fn every_fixture_plays_as_expected() {
                 f,
                 &format!("bit depths {:?}, want {}", run.bit_depths, v.bit_depth),
             );
+        }
+        if run.hdr.iter().any(|&h| h != v.hdr) {
+            report.fail(f, &format!("frame HDR flags {:?}, want {}", run.hdr, v.hdr));
         }
     }
     assert!(report.0.is_empty(), "\n{}", report.0);

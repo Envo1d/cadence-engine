@@ -131,6 +131,7 @@ impl VideoDecoder for FakeDecoder {
             width: 2,
             height: 2,
             format: PixelFormat::Nv12,
+            color: Default::default(),
             data: FrameData::Cpu(Vec::new()),
         }))
     }

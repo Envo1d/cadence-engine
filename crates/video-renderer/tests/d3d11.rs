@@ -38,6 +38,7 @@ fn flat(width: u32, height: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
         width,
         height,
         format: PixelFormat::Nv12,
+        color: Default::default(),
         data: FrameData::Cpu(vec![
             Plane {
                 data: vec![y; w * h],
@@ -187,4 +188,57 @@ fn gpu_frame_matches_its_cpu_copy() {
         a.chunks(4)
             .any(|p| p[0] != a[0] || p[1] != a[1] || p[2] != a[2])
     );
+}
+
+/// `flat` as 10-bit P010 (HDR video is 10-bit).
+fn flat10(width: u32, height: u32, y: u8, cb: u8, cr: u8) -> VideoFrame {
+    let mut f = flat(width, height, y, cb, cr);
+    if let FrameData::Cpu(planes) = &mut f.data {
+        for p in planes.iter_mut() {
+            p.data = p
+                .data
+                .iter()
+                .flat_map(|&v| (u16::from(v) << 8).to_le_bytes())
+                .collect();
+            p.stride *= 2;
+        }
+    }
+    f.format = PixelFormat::P010;
+    f
+}
+
+/// HDR10 pictures are tone mapped like the CPU path does it: diffuse
+/// levels kept, the peak on SDR white, saturated colours in gamut, and the
+/// bars around the picture still the background colour.
+#[test]
+fn hdr10_is_tone_mapped_like_the_cpu_path() {
+    use engine_video::{ColorInfo, TransferFunction, to_bgra};
+    let Some((gpu, mut r)) = gpu() else { return };
+    let pq = ColorInfo {
+        transfer: TransferFunction::Pq,
+        ..ColorInfo::default()
+    };
+    // Grey at 100 cd/m², peak white, BT.2020 red and green.
+    for (y, cb, cr) in [
+        (127, 128, 128),
+        (235, 128, 128),
+        (74, 97, 240),
+        (152, 70, 38),
+    ] {
+        let mut frame = flat10(64, 48, y, cb, cr);
+        frame.color = pq;
+        let gpu_px = px(&render(&mut r, &gpu, Some(&frame), (64, 48)), 64, 32, 24);
+        let cpu = to_bgra(&frame, 64, 48).unwrap_or_else(|e| panic!("{e}"));
+        let cpu_px = px(&cpu, 64, 32, 24);
+        assert!(
+            near(gpu_px, cpu_px, 8),
+            "YCbCr {y}/{cb}/{cr}: GPU {gpu_px:?}, CPU {cpu_px:?}"
+        );
+    }
+    r.set_background([0.0, 0.0, 0.5]);
+    let mut frame = flat10(64, 48, 235, 128, 128);
+    frame.color = pq;
+    let out = render(&mut r, &gpu, Some(&frame), (128, 64));
+    let bar = px(&out, 128, 5, 32);
+    assert!(near(bar, (128, 0, 0), 6), "bar {bar:?}");
 }

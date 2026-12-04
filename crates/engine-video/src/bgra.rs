@@ -4,16 +4,29 @@
 //! example a UI toolkit that draws images) when no GPU converter is
 //! available. It samples the nearest source pixel, so downscaling aliases;
 //! the GPU path (the platform video processor) filters properly.
+//!
+//! Colours follow the frame's [`ColorInfo`](crate::ColorInfo) (unknown
+//! properties guessed with [`ColorInfo::resolve`](crate::ColorInfo::resolve)):
+//! its matrix and range, and for HDR pictures tone mapping to SDR
+//! ([`crate::tonemap`]).
 
-use crate::{PixelFormat, Rotation, VideoFrame};
+use crate::tonemap::{ToneMapper, bt2020_to_bt709};
+use crate::{
+    ColorInfo, ColorPrimaries, ColorRange, MatrixCoefficients, PixelFormat, Rotation, VideoFrame,
+};
 
 /// YCbCr to RGB conversion matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColorMatrix {
     /// ITU-R BT.601, standard-definition video.
     Bt601,
     /// ITU-R BT.709, HD video.
     Bt709,
+    /// ITU-R BT.2020 non-constant luminance, UHD and HDR video.
+    Bt2020,
+    /// No matrix: the planes hold G, B and R (H.273 "identity").
+    Identity,
 }
 
 impl ColorMatrix {
@@ -28,23 +41,77 @@ impl ColorMatrix {
         }
     }
 
-    pub fn for_frame(frame: &VideoFrame) -> Self {
-        Self::guess(frame.width, frame.height)
+    /// The matrix of a resolved colour description.
+    pub fn from_color(color: &ColorInfo) -> Self {
+        match color.matrix {
+            MatrixCoefficients::Bt601 => Self::Bt601,
+            MatrixCoefficients::Bt2020Ncl => Self::Bt2020,
+            MatrixCoefficients::Identity => Self::Identity,
+            _ => Self::Bt709,
+        }
     }
 
-    /// (Cr to R, Cb to G, Cr to G, Cb to B) coefficients for studio-range
-    /// input, already scaled by 255/224.
-    fn coefficients(self) -> (f32, f32, f32, f32) {
+    /// The frame's own matrix, guessed from its size when unknown.
+    pub fn for_frame(frame: &VideoFrame) -> Self {
+        Self::from_color(&frame.color.resolve(frame.width, frame.height))
+    }
+
+    /// Luma weights (Kr, Kb).
+    fn luma_weights(self) -> (f32, f32) {
         match self {
-            Self::Bt601 => (1.596, 0.392, 0.813, 2.017),
-            Self::Bt709 => (1.793, 0.213, 0.533, 2.112),
+            Self::Bt601 => (0.299, 0.114),
+            Self::Bt709 | Self::Identity => (0.2126, 0.0722),
+            Self::Bt2020 => (0.2627, 0.0593),
         }
+    }
+}
+
+/// Integer samples to non-linear R'G'B' in 0..=1 (not clamped).
+struct Decode {
+    matrix: ColorMatrix,
+    y_offset: f32,
+    y_scale: f32,
+    c_offset: f32,
+    c_scale: f32,
+}
+
+impl Decode {
+    fn new(bit_depth: u32, range: ColorRange, matrix: ColorMatrix) -> Self {
+        let max = ((1u32 << bit_depth) - 1) as f32;
+        let unit = (1u32 << (bit_depth - 8)) as f32;
+        let (y_offset, y_scale, c_scale) = if range == ColorRange::Full {
+            (0.0, 1.0 / max, 1.0 / max)
+        } else {
+            (16.0 * unit, 1.0 / (219.0 * unit), 1.0 / (224.0 * unit))
+        };
+        Self {
+            matrix,
+            y_offset,
+            y_scale,
+            c_offset: (1u32 << (bit_depth - 1)) as f32,
+            c_scale,
+        }
+    }
+
+    fn rgb(&self, y: u16, cb: u16, cr: u16) -> [f32; 3] {
+        let l = (f32::from(y) - self.y_offset) * self.y_scale;
+        if self.matrix == ColorMatrix::Identity {
+            let full = |v: u16| (f32::from(v) - self.y_offset) * self.y_scale;
+            return [full(cr), l, full(cb)];
+        }
+        let u = (f32::from(cb) - self.c_offset) * self.c_scale;
+        let v = (f32::from(cr) - self.c_offset) * self.c_scale;
+        let (kr, kb) = self.matrix.luma_weights();
+        let r = l + 2.0 * (1.0 - kr) * v;
+        let b = l + 2.0 * (1.0 - kb) * u;
+        let g = (l - kr * r - kb * b) / (1.0 - kr - kb);
+        [r, g, b]
     }
 }
 
 /// Converts a CPU frame to `width` x `height` BGRA pixels (rows of
 /// `width * 4` bytes, alpha 255), scaling with nearest-neighbour sampling.
-/// Input is studio range (16-235), output full range.
+/// Output is full-range SDR; HDR pictures are tone mapped.
 ///
 /// Errors for GPU frames (download them first) and for planes smaller than
 /// the frame size.
@@ -66,27 +133,38 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
         Some(need(2)?)
     };
     let b = format.bytes_per_sample();
-    // Reduce to 8 bits: P010 keeps its value in the high bits (the high
-    // byte is enough); planar 10/12-bit keeps it in the low bits.
-    let shift = if b == 1 || format == PixelFormat::P010 {
-        0
-    } else {
-        format.bit_depth() - 8
-    };
-    let sample = |plane: &crate::Plane, row: usize, col: usize| -> Result<u8, String> {
+    // P010 keeps its value in the high bits, planar formats in the low.
+    let shift = if format == PixelFormat::P010 { 6 } else { 0 };
+    let sample = |plane: &crate::Plane, row: usize, col: usize| -> Result<u16, String> {
         let at = row * plane.stride + col * b;
         let bytes = plane
             .data
             .get(at..at + b)
             .ok_or_else(|| "plane smaller than the frame size".to_string())?;
-        Ok(match (b, shift) {
-            (1, _) => bytes[0],
-            (_, 0) => bytes[1],
-            _ => (u16::from_le_bytes([bytes[0], bytes[1]]) >> shift).min(255) as u8,
+        Ok(match bytes {
+            [v] => u16::from(*v),
+            [lo, hi, ..] => u16::from_le_bytes([*lo, *hi]) >> shift,
+            [] => 0,
         })
     };
     let (shx, shy) = format.chroma().shifts();
-    let (cr_r, cb_g, cr_g, cb_b) = ColorMatrix::for_frame(frame).coefficients();
+    let color = frame.color.resolve(frame.width, frame.height);
+    let decode = Decode::new(
+        format.bit_depth(),
+        color.range,
+        ColorMatrix::from_color(&color),
+    );
+    let tone = ToneMapper::new(&color);
+    let wide = color.primaries == ColorPrimaries::Bt2020;
+    let pixel = |rgb: [f32; 3]| -> [f32; 3] {
+        match &tone {
+            Some(t) => {
+                let nits = t.to_nits(rgb.map(|c| c.clamp(0.0, 1.0)));
+                t.to_sdr(if wide { bt2020_to_bt709(nits) } else { nits })
+            }
+            None => rgb,
+        }
+    };
 
     let mut out = vec![0u8; dw * dh * 4];
     for (oy, row) in out.chunks_exact_mut(dw * 4).enumerate() {
@@ -101,13 +179,11 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
                 Some(v) => (sample(p1, cy, cx)?, sample(v, cy, cx)?),
                 None => (sample(p1, cy, cx * 2)?, sample(p1, cy, cx * 2 + 1)?),
             };
-            let l = 1.164 * (f32::from(y) - 16.0);
-            let u = f32::from(cb) - 128.0;
-            let v = f32::from(cr) - 128.0;
-            let to8 = |x: f32| x.round().clamp(0.0, 255.0) as u8;
-            px[0] = to8(l + cb_b * u);
-            px[1] = to8(l - cb_g * u - cr_g * v);
-            px[2] = to8(l + cr_r * v);
+            let [r, g, b] = pixel(decode.rgb(y, cb, cr));
+            let to8 = |x: f32| (x * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[0] = to8(b);
+            px[1] = to8(g);
+            px[2] = to8(r);
             px[3] = 255;
         }
     }
@@ -215,6 +291,7 @@ mod tests {
             height: h,
             format,
             data: FrameData::Cpu(planes),
+            color: Default::default(),
         }
     }
 
@@ -255,6 +332,40 @@ mod tests {
                 .is_ok_and(|p| p[2] > 250 && p[1] < 5 && p[0] < 5),
             "{red:?}"
         );
+    }
+
+    #[test]
+    fn colour_description_is_followed() {
+        use crate::{ColorInfo, TransferFunction};
+        // Full range: 255 is white, 0 black.
+        let mut f = flat(PixelFormat::Nv12, 4, 4, 255, 128, 128);
+        f.color.range = ColorRange::Full;
+        assert!(to_bgra(&f, 2, 2).is_ok_and(|p| near(&p, (255, 255, 255))));
+        // BT.2020 red (Y 74, Cb 97, Cr 240 at 8 bits) in an SDR frame.
+        let mut f = flat(PixelFormat::P010, 4, 4, 74, 97, 240);
+        f.color.matrix = MatrixCoefficients::Bt2020Ncl;
+        let red = to_bgra(&f, 2, 2);
+        assert!(
+            red.as_ref()
+                .is_ok_and(|p| p[2] > 250 && p[1] < 5 && p[0] < 5),
+            "{red:?}"
+        );
+        // HDR10: grey at 100 cd/m² (PQ 0.508, Y 127) maps to 100/203 of
+        // SDR white; the 10 000 cd/m² peak (Y 235) to white.
+        let pq = ColorInfo {
+            transfer: TransferFunction::Pq,
+            ..ColorInfo::default()
+        };
+        for (y, want) in [(127u8, 185u8), (235, 255)] {
+            let mut f = flat(PixelFormat::Yuv420p10, 4, 4, y, 128, 128);
+            f.color = pq;
+            let grey = to_bgra(&f, 2, 2);
+            assert!(
+                grey.as_ref()
+                    .is_ok_and(|p| p[..3].iter().all(|&c| c.abs_diff(want) <= 4)),
+                "{y}: {grey:?}"
+            );
+        }
     }
 
     #[test]

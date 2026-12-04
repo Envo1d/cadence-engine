@@ -13,7 +13,10 @@ use engine_codec::{
     BackendKind, DecodeError, DecoderBackend, DecoderOptions, Registry, Result, VideoDecoder,
 };
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_video::{ChromaSubsampling, FrameData, PixelFormat, Plane, VideoFrame};
+use engine_video::{
+    ChromaSubsampling, ColorInfo, ColorRange, FrameData, MatrixCoefficients, PixelFormat, Plane,
+    VideoFrame,
+};
 use vp9_mt::{Error as Vp9Error, Picture, Vp9Decoder};
 
 /// Appends the VP9 backend to `registry`.
@@ -152,7 +155,28 @@ fn frame(picture: &Picture, time_base: engine_core::Rational) -> Result<VideoFra
         height: picture.height(),
         format,
         data: FrameData::Cpu(planes),
+        color: color(picture),
     })
+}
+
+/// VP9 signals only a matrix (`color_space`) and the range; primaries and
+/// transfer come from the container (WebM `Colour`), if at all.
+fn color(picture: &Picture) -> ColorInfo {
+    ColorInfo {
+        matrix: match picture.color_space() {
+            1 | 3 => MatrixCoefficients::Bt601,
+            2 => MatrixCoefficients::Bt709,
+            5 => MatrixCoefficients::Bt2020Ncl,
+            7 => MatrixCoefficients::Identity,
+            _ => MatrixCoefficients::Unspecified,
+        },
+        range: if picture.full_range() {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        },
+        ..ColorInfo::default()
+    }
 }
 
 /// Tightly packs the visible `w` x `h` samples: bytes at 8 bits, little-endian

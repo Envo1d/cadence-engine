@@ -5,8 +5,8 @@
 //! A decoder in MF is a *transform* (`IMFTransform`, "MFT"): compressed
 //! samples go in with `ProcessInput`, decoded samples come out of
 //! `ProcessOutput`. The transform is synchronous: it returns
-//! `MF_E_NOTACCEPTING` when its input queue is full (we must pull output
-//! first) and `MF_E_TRANSFORM_NEED_MORE_INPUT` when it has nothing to give.
+//! `MF_E_NOTACCEPTING` when its input queue is full (the sample waits until
+//! output has been pulled) and `MF_E_TRANSFORM_NEED_MORE_INPUT` when it has nothing to give.
 //! `MF_E_TRANSFORM_STREAM_CHANGE` means the output format changed (e.g. the
 //! real coded size became known) and must be negotiated again.
 //!
@@ -34,20 +34,17 @@ use engine_codec::{
 };
 use engine_core::{Rational, rescale};
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_video::{FrameData, PixelFormat, Plane, VideoFrame};
+use engine_video::{
+    ColorInfo, ColorPrimaries, ColorRange, FrameData, MatrixCoefficients, PixelFormat, Plane,
+    TransferFunction, VideoFrame,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
-use crate::d3d::{D3D11Surface, GpuContext};
-
-/// Output samples the hardware decoder keeps in its pool. GPU frames hold
-/// their slice until dropped, so the pool must cover the pipeline's frame
-/// queue plus the frame on screen, with headroom for the decoder's own
-/// reference frames.
-const GPU_POOL_SIZE: u32 = 16;
+use crate::d3d::{D3D11Surface, GpuContext, TexturePool};
 
 /// 100-nanosecond units, the MF time base.
 const HNS: Rational = match Rational::new(1, 10_000_000) {
@@ -182,6 +179,8 @@ pub(crate) struct OutputLayout {
     height: u32,
     /// Row pitch to assume for buffers that are not `IMF2DBuffer`.
     default_stride: Option<u32>,
+    /// What the decoder reports about colours (from the bitstream).
+    color: ColorInfo,
 }
 
 struct MfVideoDecoder {
@@ -191,16 +190,21 @@ struct MfVideoDecoder {
     activate: IMFActivate,
     _gpu: Option<GpuContext>,
     _runtime: MfRuntime,
-    /// Hand out D3D11 textures instead of copying to system memory.
-    gpu_output: bool,
+    /// Hand out D3D11 textures (copied into this pool) instead of copying
+    /// to system memory.
+    gpu_pool: Option<TexturePool>,
 
     backend: &'static str,
     converter: AnnexBConverter,
     time_base: Rational,
     output: Option<OutputLayout>,
-    queue: VecDeque<VideoFrame>,
+    /// Input samples the decoder has refused so far (see `feed`).
+    pending: VecDeque<IMFSample>,
     scratch: Vec<u8>,
+    /// `send_eof` was called: no more packets.
     draining: bool,
+    /// The drain command went to the decoder (after the last pending sample).
+    drain_sent: bool,
     /// Visible size declared by the container, used when MF reports none.
     container_size: (u32, u32),
 }
@@ -216,7 +220,7 @@ impl std::fmt::Debug for MfVideoDecoder {
         f.debug_struct("MfVideoDecoder")
             .field("backend", &self.backend)
             .field("output", &self.output)
-            .field("queued", &self.queue.len())
+            .field("pending", &self.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -271,8 +275,14 @@ impl MfVideoDecoder {
             }
             Device::Shared(ctx) => (Some(ctx), true),
         };
+        let gpu_pool = match (&gpu, gpu_output) {
+            (Some(ctx), true) => Some(
+                TexturePool::new(ctx.device()).map_err(|e| mf_err(backend, "texture pool", &e))?,
+            ),
+            _ => None,
+        };
         if let Some(ctx) = &gpu {
-            attach_device(&transform, ctx.manager(), gpu_output, backend)?;
+            attach_device(&transform, ctx.manager(), backend)?;
         } else if let Some(threads) = options.threads {
             // Only the software decoder uses worker threads; with a device
             // the GPU does the work.
@@ -284,14 +294,15 @@ impl MfVideoDecoder {
             activate,
             _gpu: gpu,
             _runtime: runtime,
-            gpu_output,
+            gpu_pool,
             backend,
             converter,
             time_base: stream.time_base,
             output: None,
-            queue: VecDeque::new(),
+            pending: VecDeque::new(),
             scratch: Vec::new(),
             draining: false,
+            drain_sent: false,
             container_size: (video.width, video.height),
         };
         decoder.set_input_type(subtype, video.width, video.height, stream.frame_rate)?;
@@ -411,6 +422,7 @@ impl MfVideoDecoder {
                 width: width.min(coded_w.max(width)),
                 height,
                 default_stride: t.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok(),
+                color: media_type_color(t),
             }
         }
     }
@@ -446,6 +458,47 @@ impl MfVideoDecoder {
             }
         };
         build().map_err(|e| mf_err(backend, "create input sample", &e))
+    }
+
+    /// Hands pending input samples to the decoder until it refuses one
+    /// (`MF_E_NOTACCEPTING`: its queue is full until output is taken), then,
+    /// after end of stream, the drain command. Returns whether anything
+    /// went in.
+    ///
+    /// Refused samples wait here rather than making us pull output to make
+    /// room: frames pulled early would have to be kept somewhere, and GPU
+    /// frames hold the decoder's pooled textures. With all of them held,
+    /// the Microsoft decoders block inside `ProcessOutput` instead of
+    /// reporting an empty pool, and decoding deadlocks.
+    fn feed(&mut self) -> Result<bool> {
+        let mut fed = false;
+        while let Some(sample) = self.pending.front() {
+            // SAFETY: `sample` is a valid owned sample for input stream 0.
+            match unsafe { self.transform.ProcessInput(0, sample, 0) } {
+                Ok(()) => {
+                    self.pending.pop_front();
+                    fed = true;
+                }
+                Err(e) if e.code() == MF_E_NOTACCEPTING => return Ok(fed),
+                Err(e) => {
+                    // A bad sample is dropped so it does not block the rest.
+                    self.pending.pop_front();
+                    return Err(mf_err(self.backend, "ProcessInput", &e));
+                }
+            }
+        }
+        if self.draining && !self.drain_sent {
+            self.drain_sent = true;
+            // SAFETY: plain messages without pointer parameters.
+            unsafe {
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
+                    .and_then(|()| self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))
+            }
+            .map_err(|e| mf_err(self.backend, "drain", &e))?;
+            fed = true;
+        }
+        Ok(fed)
     }
 
     /// Runs `ProcessOutput` until it yields a frame or needs more input.
@@ -515,8 +568,8 @@ impl MfVideoDecoder {
         })?;
         // SAFETY: reads the sample time of an owned sample.
         let pts = unsafe { sample.GetSampleTime() }.ok();
-        let data = if self.gpu_output {
-            FrameData::Gpu(Arc::new(surface_from_sample(sample, out, backend)?))
+        let data = if let Some(pool) = &self.gpu_pool {
+            FrameData::Gpu(Arc::new(surface_from_sample(&sample, pool, out, backend)?))
         } else {
             FrameData::Cpu(read_sample_planes(&sample, &out, backend)?)
         };
@@ -526,21 +579,63 @@ impl MfVideoDecoder {
             width: out.width,
             height: out.height,
             format: out.format,
+            color: out.color,
             data,
         })
     }
 }
 
-/// Wraps the D3D11 texture slice behind a decoded sample.
+/// The colour attributes of a decoder's output type, which the Microsoft
+/// decoders fill in from the bitstream (VUI / sequence header). Values
+/// are MF's own enumerations (`MFVideoPrimaries`, `MFVideoTransferFunction`,
+/// `MFVideoTransferMatrix`, `MFNominalRange`), not H.273 code points.
+fn media_type_color(t: &IMFMediaType) -> ColorInfo {
+    // SAFETY: attribute reads on an owned media type.
+    let get = |key: &GUID| unsafe { t.GetUINT32(key) }.unwrap_or(0);
+    ColorInfo {
+        primaries: match get(&MF_MT_VIDEO_PRIMARIES) {
+            2 => ColorPrimaries::Bt709,
+            4 => ColorPrimaries::Bt601Pal,
+            5 | 6 => ColorPrimaries::Bt601Ntsc,
+            9 => ColorPrimaries::Bt2020,
+            13 => ColorPrimaries::DisplayP3,
+            _ => ColorPrimaries::Unspecified,
+        },
+        transfer: match get(&MF_MT_TRANSFER_FUNCTION) {
+            5 | 13 => TransferFunction::Bt709,
+            7 => TransferFunction::Srgb,
+            1 => TransferFunction::Linear,
+            15 => TransferFunction::Pq,
+            16 => TransferFunction::Hlg,
+            _ => TransferFunction::Unspecified,
+        },
+        matrix: match get(&MF_MT_YUV_MATRIX) {
+            1 => MatrixCoefficients::Bt709,
+            2 => MatrixCoefficients::Bt601,
+            4 | 5 => MatrixCoefficients::Bt2020Ncl,
+            _ => MatrixCoefficients::Unspecified,
+        },
+        range: match get(&MF_MT_VIDEO_NOMINAL_RANGE) {
+            1 => ColorRange::Full,
+            2 => ColorRange::Limited,
+            _ => ColorRange::Unspecified,
+        },
+        ..ColorInfo::default()
+    }
+}
+
+/// Copies the D3D11 texture slice behind a decoded sample into a texture of
+/// `pool`; the sample (and with it the decoder's slice) can then be released.
 fn surface_from_sample(
-    sample: IMFSample,
+    sample: &IMFSample,
+    pool: &TexturePool,
     layout: OutputLayout,
     backend: &'static str,
 ) -> Result<D3D11Surface> {
     // SAFETY: COM calls on owned pointers. GetResource writes an owned,
     // AddRef'd ID3D11Texture2D pointer into `raw`, which `from_raw` adopts
     // exactly once.
-    unsafe {
+    let (texture, subresource) = unsafe {
         let buffer = sample
             .GetBufferByIndex(0)
             .map_err(|e| mf_err(backend, "output buffer", &e))?;
@@ -560,13 +655,12 @@ fn surface_from_sample(
         let subresource = dxgi
             .GetSubresourceIndex()
             .map_err(|e| mf_err(backend, "GetSubresourceIndex", &e))?;
-        Ok(D3D11Surface {
-            sample,
-            texture,
-            subresource,
-            layout,
-        })
-    }
+        (texture, subresource)
+    };
+    let texture = pool
+        .copy(&texture, subresource)
+        .map_err(|e| mf_err(backend, "copy decoded picture", &e))?;
+    Ok(D3D11Surface { texture, layout })
 }
 
 /// Copies a decoded sample (system memory or D3D11 texture) into tightly
@@ -631,7 +725,7 @@ pub(crate) fn read_sample_planes(
 ///
 /// `scan0` must point to a locked buffer holding at least `len` bytes if
 /// `len` is given, or `coded_height * 3 / 2` rows of `pitch` bytes otherwise.
-unsafe fn copy_planes(
+pub(crate) unsafe fn copy_planes(
     scan0: *const u8,
     pitch: i32,
     len: Option<usize>,
@@ -699,62 +793,47 @@ impl VideoDecoder for MfVideoDecoder {
         self.scratch = scratch;
         converted?;
         let sample = self.make_sample(packet)?;
-        let backend = self.backend;
-        for _ in 0..2 {
-            // SAFETY: `sample` is a valid owned sample for input stream 0.
-            match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-                Ok(()) => return Ok(()),
-                Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                    // Input queue full: move ready frames to our queue, retry.
-                    while let Some(f) = self.pull()? {
-                        self.queue.push_back(f);
-                    }
-                }
-                Err(e) => return Err(mf_err(backend, "ProcessInput", &e)),
-            }
-        }
-        Err(DecodeError::Backend {
-            backend,
-            message: "decoder refuses input although its output is drained".into(),
-        })
+        self.pending.push_back(sample);
+        self.feed()?;
+        Ok(())
     }
 
     fn receive_frame(&mut self) -> Result<Option<VideoFrame>> {
         ensure_com();
-        if let Some(f) = self.queue.pop_front() {
-            return Ok(Some(f));
+        loop {
+            if let Some(f) = self.pull()? {
+                return Ok(Some(f));
+            }
+            // No output: hand over input the decoder refused earlier, then
+            // ask again. Done when nothing more goes in.
+            if !self.feed()? {
+                return Ok(None);
+            }
         }
-        self.pull()
     }
 
     fn send_eof(&mut self) -> Result<()> {
         ensure_com();
-        if self.draining {
-            return Ok(());
-        }
         self.draining = true;
-        // SAFETY: plain messages without pointer parameters.
-        unsafe {
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
-                .and_then(|()| self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))
-        }
-        .map_err(|e| mf_err(self.backend, "drain", &e))
+        // The drain command follows the last refused packet (see `feed`).
+        self.feed()?;
+        Ok(())
     }
 
     fn flush(&mut self) {
         ensure_com();
-        self.queue.clear();
+        self.pending.clear();
         // SAFETY: plain messages without pointer parameters.
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-            if self.draining {
+            if self.drain_sent {
                 let _ = self
                     .transform
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             }
         }
         self.draining = false;
+        self.drain_sent = false;
     }
 }
 
@@ -890,21 +969,12 @@ fn set_worker_threads(transform: &IMFTransform, threads: usize) {
 fn attach_device(
     transform: &IMFTransform,
     manager: &IMFDXGIDeviceManager,
-    gpu_output: bool,
     backend: &'static str,
 ) -> Result<()> {
     // SAFETY: reads/writes attributes and passes a live COM pointer as the
     // message parameter, as MFT_MESSAGE_SET_D3D_MANAGER requires; the
     // transform takes its own reference.
     unsafe {
-        if gpu_output {
-            // Frames are held downstream (queue + screen); enlarge the pool
-            // so the decoder does not starve. Best effort: older decoders
-            // ignore the attribute.
-            if let Ok(out_attrs) = transform.GetOutputStreamAttributes(0) {
-                let _ = out_attrs.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, GPU_POOL_SIZE);
-            }
-        }
         let attrs = transform
             .GetAttributes()
             .map_err(|e| mf_err(backend, "GetAttributes", &e))?;

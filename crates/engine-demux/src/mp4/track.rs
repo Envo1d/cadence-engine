@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use engine_core::Rational;
+use engine_core::{
+    ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,
+    Rational, TransferFunction,
+};
 use engine_media::{
     AudioParams, CodecId, CodecParameters, MediaParams, MediaType, PcmEncoding, Rotation,
     StreamInfo, VideoParams,
@@ -416,6 +419,7 @@ fn parse_visual_entry(entry: &[u8], codec_id: CodecId, tag: String) -> Result<Sa
         display_width: None,
         display_height: None,
         rotation: Rotation::None,
+        color: ColorInfo::default(),
     };
     for b in Boxes::new(children) {
         let (k, payload) = b?;
@@ -430,6 +434,12 @@ fn parse_visual_entry(entry: &[u8], codec_id: CodecId, tag: String) -> Result<Sa
             }
         } else if &k == b"btrt" {
             codec.bit_rate = parse_btrt(payload);
+        } else if &k == b"colr" {
+            parse_colr(payload, &mut video.color);
+        } else if &k == b"mdcv" {
+            video.color.mastering = parse_mdcv(payload);
+        } else if &k == b"clli" {
+            video.color.light_level = parse_clli(payload);
         }
     }
     codec.profile = match (&codec.codec, codec.extra_data.as_deref()) {
@@ -444,6 +454,52 @@ fn parse_visual_entry(entry: &[u8], codec_id: CodecId, tag: String) -> Result<Sa
     Ok(SampleDescription {
         codec,
         pcm_frame_bytes: None,
+    })
+}
+
+/// `colr` of type `nclx` (ISO 23001-8 code points and a full-range flag) or
+/// QuickTime's `nclc` (code points only). ICC profiles are ignored.
+fn parse_colr(payload: &[u8], color: &mut ColorInfo) {
+    let mut p = SliceReader::new(payload, FMT);
+    let Ok(kind) = p.bytes(4) else { return };
+    let (Ok(primaries), Ok(transfer), Ok(matrix)) = (p.u16_be(), p.u16_be(), p.u16_be()) else {
+        return;
+    };
+    color.primaries = ColorPrimaries::from_h273(u64::from(primaries));
+    color.transfer = TransferFunction::from_h273(u64::from(transfer));
+    color.matrix = MatrixCoefficients::from_h273(u64::from(matrix));
+    if kind == b"nclx" {
+        color.range = match p.u8() {
+            Ok(b) if b & 0x80 != 0 => ColorRange::Full,
+            Ok(_) => ColorRange::Limited,
+            Err(_) => ColorRange::Unspecified,
+        };
+    }
+}
+
+/// `mdcv` (ISO 23001-8): primaries in G, B, R order as in the HEVC SEI,
+/// white point, then peak and black luminance.
+fn parse_mdcv(payload: &[u8]) -> Option<MasteringDisplay> {
+    let mut p = SliceReader::new(payload, FMT);
+    let mut xy = [(0u16, 0u16); 4];
+    for v in &mut xy {
+        *v = (p.u16_be().ok()?, p.u16_be().ok()?);
+    }
+    let (max, min) = (p.u32_be().ok()?, p.u32_be().ok()?);
+    (max > 0).then_some(MasteringDisplay {
+        primaries: [xy[2], xy[0], xy[1]],
+        white_point: xy[3],
+        max_luminance: max,
+        min_luminance: min,
+    })
+}
+
+/// `clli`: MaxCLL and MaxFALL in cd/m².
+fn parse_clli(payload: &[u8]) -> Option<ContentLightLevel> {
+    let mut p = SliceReader::new(payload, FMT);
+    Some(ContentLightLevel {
+        max_cll: p.u16_be().ok()?,
+        max_fall: p.u16_be().ok()?,
     })
 }
 

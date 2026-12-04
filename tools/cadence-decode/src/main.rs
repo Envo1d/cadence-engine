@@ -2,7 +2,8 @@
 //! reports which backend was used, how many frames came out and how fast.
 //!
 //! ```text
-//! cadence-decode [--hw | --sw] [--threads N] [--hashes] [--wav OUT.wav] <file>
+//! cadence-decode [--hw | --sw] [--threads N] [--hashes] [--wav OUT.wav]
+//!                [--convert WxH [--snapshot OUT.ppm]] <file>
 //! ```
 //!
 //! * `--hw` requires a hardware video decoder, `--sw` forbids one
@@ -12,6 +13,12 @@
 //!   H.264, HEVC, VP8, VP9 and AV1 decoding is bit-exact, so the hashes must
 //!   match FFmpeg's.
 //! * `--wav` writes the decoded audio (32-bit float, pre-roll trimmed).
+//! * `--convert WxH` (Windows) decodes on a shared GPU device and converts
+//!   every video frame to BGRA in system memory with the GPU frame
+//!   converter, scaled to fit `W` x `H`, as the gpui view does, and reports
+//!   the cost per frame: the display path of 2K/4K video.
+//! * `--snapshot` saves the last converted frame as a PPM image and prints
+//!   the colour description of the frames, e.g. to check HDR tone mapping.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,16 +36,20 @@ struct Args {
     options: DecoderOptions,
     hashes: bool,
     wav: Option<PathBuf>,
+    convert: Option<(u32, u32)>,
+    snapshot: Option<PathBuf>,
     file: PathBuf,
 }
 
-const USAGE: &str =
-    "usage: cadence-decode [--hw | --sw] [--threads N] [--hashes] [--wav OUT.wav] <file>";
+const USAGE: &str = "usage: cadence-decode [--hw | --sw] [--threads N] [--hashes] \
+                     [--wav OUT.wav] [--convert WxH [--snapshot OUT.ppm]] <file>";
 
 fn parse_args() -> Result<Args, String> {
     let mut options = DecoderOptions::default();
     let mut hashes = false;
     let mut wav = None;
+    let mut convert = None;
+    let mut snapshot = None;
     let mut file = None;
     let mut it = std::env::args_os().skip(1);
     while let Some(a) = it.next() {
@@ -52,7 +63,18 @@ fn parse_args() -> Result<Args, String> {
                 options.threads = Some(n.ok_or("--threads needs a positive number")?);
             }
             Some("--hashes") => hashes = true,
+            Some("--snapshot") => {
+                snapshot = Some(PathBuf::from(it.next().ok_or("--snapshot needs a path")?));
+            }
             Some("--wav") => wav = Some(PathBuf::from(it.next().ok_or("--wav needs a path")?)),
+            Some("--convert") => {
+                let size = it.next().and_then(|v| {
+                    let (w, h) = v.to_str()?.split_once('x')?;
+                    Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+                });
+                let size = size.filter(|&(w, h)| w > 0 && h > 0);
+                convert = Some(size.ok_or("--convert needs a size like 1920x1080")?);
+            }
             Some(s) if s.starts_with("--") => return Err(format!("unknown option {s}")),
             _ => file = Some(PathBuf::from(a)),
         }
@@ -61,6 +83,8 @@ fn parse_args() -> Result<Args, String> {
         options,
         hashes,
         wav,
+        convert,
+        snapshot,
         file: file.ok_or("no input file")?,
     })
 }
@@ -98,12 +122,25 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     codec_vp9::register(&mut registry);
     codec_vp8::register(&mut registry);
     codec_prores::register(&mut registry);
-    platform_windows::register(&mut registry);
+    let mut converter = match args.convert {
+        Some(max) => Some(Converter::new(&mut registry, max, args.snapshot.is_some())?),
+        None => {
+            platform_windows::register(&mut registry);
+            None
+        }
+    };
 
     let mut demuxer = engine_demux::open_file(&args.file)?;
     let streams = demuxer.streams().to_vec();
     let audio_stream = streams.iter().find(|s| s.media_type == MediaType::Audio);
     let video_stream = streams.iter().find(|s| s.media_type == MediaType::Video);
+    // As the pipeline does: the container fills what the bitstream leaves out.
+    if let (Some(c), Some(v)) = (
+        converter.as_mut(),
+        video_stream.and_then(|s| s.codec.video()),
+    ) {
+        c.container = v.color;
+    }
 
     let mut audio: Option<(usize, Box<dyn AudioDecoder>)> = None;
     if let Some(s) = audio_stream {
@@ -159,13 +196,14 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 v_stats.errors += 1;
                 eprintln!("video packet error: {e}");
             }
-            while let Some(f) = dec.receive_frame()? {
-                v_stats.frames += 1;
-                if keep_video {
-                    v_frames.push(f);
-                }
-            }
             v_stats.time += t.elapsed();
+            receive_video(
+                dec.as_mut(),
+                &mut v_stats,
+                &mut converter,
+                &mut v_frames,
+                keep_video,
+            )?;
         }
     }
     if let Some((_, dec)) = audio.as_mut() {
@@ -178,13 +216,14 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some((_, dec)) = video.as_mut() {
         let t = Instant::now();
         dec.send_eof()?;
-        while let Some(f) = dec.receive_frame()? {
-            v_stats.frames += 1;
-            if keep_video {
-                v_frames.push(f);
-            }
-        }
         v_stats.time += t.elapsed();
+        receive_video(
+            dec.as_mut(),
+            &mut v_stats,
+            &mut converter,
+            &mut v_frames,
+            keep_video,
+        )?;
     }
 
     if audio.is_some() {
@@ -208,6 +247,13 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             v_stats.time.as_secs_f64() * 1e3
         );
     }
+    if let Some(c) = &converter {
+        c.report();
+        if let Some(path) = &args.snapshot {
+            c.write_snapshot(path)?;
+            println!("wrote {}", path.display());
+        }
+    }
     if args.hashes {
         v_frames.sort_by_key(|f| f.pts.unwrap_or(i64::MIN));
         for f in &v_frames {
@@ -226,6 +272,124 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         println!("wrote {}", path.display());
     }
     Ok(())
+}
+
+/// Takes every frame the video decoder has ready. Each is converted (and
+/// dropped) before the next is asked for: hardware frames hold a texture
+/// of the decoder's small pool, and a decoder whose pool is used up blocks.
+fn receive_video(
+    dec: &mut dyn VideoDecoder,
+    stats: &mut Stats,
+    converter: &mut Option<Converter>,
+    keep: &mut Vec<VideoFrame>,
+    keep_video: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    loop {
+        let t = Instant::now();
+        let frame = dec.receive_frame()?;
+        stats.time += t.elapsed();
+        let Some(mut f) = frame else { return Ok(()) };
+        stats.frames += 1;
+        if let Some(c) = converter.as_mut() {
+            f.color = f.color.or(c.container);
+            c.convert(&f)?;
+        }
+        if keep_video {
+            // A copy, so the GPU texture goes back to the decoder.
+            keep.push(if f.is_gpu() { f.to_cpu()? } else { f });
+        }
+    }
+}
+
+/// Times the GPU conversion of decoded frames to BGRA (`--convert`).
+struct Converter {
+    #[cfg(windows)]
+    inner: video_renderer::d3d11::FrameConverter,
+    max: (u32, u32),
+    out: Option<(u32, u32)>,
+    times: Vec<Duration>,
+    /// The last image, kept for `--snapshot`.
+    last: Option<Vec<u8>>,
+    keep_last: bool,
+    color: Option<engine_video::ColorInfo>,
+    /// The stream's colour description from the container.
+    container: engine_video::ColorInfo,
+}
+
+impl Converter {
+    /// Registers the platform decoders on a shared GPU device, so hardware
+    /// frames reach the converter without a copy, as in playback.
+    #[cfg(windows)]
+    fn new(
+        registry: &mut Registry,
+        max: (u32, u32),
+        keep_last: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let gpu = platform_windows::GpuContext::new()?;
+        platform_windows::register_with_gpu(registry, &gpu);
+        Ok(Self {
+            inner: video_renderer::d3d11::FrameConverter::new(&gpu)?,
+            max,
+            out: None,
+            times: Vec::new(),
+            last: None,
+            keep_last,
+            color: None,
+            container: Default::default(),
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn new(_: &mut Registry, _: (u32, u32), _: bool) -> Result<Self, Box<dyn std::error::Error>> {
+        Err("--convert needs the D3D11 converter (Windows only)".into())
+    }
+
+    fn convert(&mut self, frame: &VideoFrame) -> Result<(), Box<dyn std::error::Error>> {
+        let native = (frame.width, frame.height);
+        let aspect = f64::from(native.0) / f64::from(native.1.max(1));
+        let (w, h) = video_renderer::output_size(aspect, native, self.max)
+            .ok_or("empty frame or output size")?;
+        self.out = Some((w, h));
+        let t = Instant::now();
+        #[cfg(windows)]
+        let image = self
+            .inner
+            .convert(frame, engine_video::Rotation::None, w, h)?;
+        self.times.push(t.elapsed());
+        self.color.get_or_insert(frame.color);
+        #[cfg(windows)]
+        if self.keep_last {
+            self.last = Some(image);
+        }
+        Ok(())
+    }
+
+    fn report(&self) {
+        let mut t: Vec<f64> = self.times.iter().map(|d| d.as_secs_f64() * 1e3).collect();
+        if t.is_empty() {
+            println!("convert: no frames");
+            return;
+        }
+        t.sort_by(f64::total_cmp);
+        let mean = t.iter().sum::<f64>() / t.len() as f64;
+        let pct = |p: f64| t[((t.len() - 1) as f64 * p).round() as usize];
+        let (w, h) = self.out.unwrap_or_default();
+        println!(
+            "convert to {w}x{h} BGRA: {} frames, mean {mean:.2} ms, p50 {:.2}, \
+             p95 {:.2}, max {:.2} ms ({:.0} fps)",
+            t.len(),
+            pct(0.5),
+            pct(0.95),
+            pct(1.0),
+            1e3 / mean
+        );
+        if let Some(c) = &self.color {
+            println!(
+                "frame colour: {:?} / {:?} / {:?} / {:?}, mastering {:?}, light level {:?}",
+                c.primaries, c.transfer, c.matrix, c.range, c.mastering, c.light_level
+            );
+        }
+    }
 }
 
 /// Writes 32-bit float WAV, dropping samples with negative timestamps.
@@ -259,4 +423,19 @@ fn write_wav(path: &PathBuf, frames: &[AudioFrame]) -> std::io::Result<()> {
     w.write_all(&(data.len() as u32).to_le_bytes())?;
     w.write_all(&data)?;
     w.flush()
+}
+
+impl Converter {
+    /// Writes the last converted image as a binary PPM.
+    fn write_snapshot(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let (Some(bgra), Some((w, h))) = (&self.last, self.out) else {
+            return Err("--snapshot: no frame was converted".into());
+        };
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in bgra.as_chunks::<4>().0 {
+            out.extend([px[2], px[1], px[0]]);
+        }
+        std::fs::write(path, out)?;
+        Ok(())
+    }
 }

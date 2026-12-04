@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use engine_core::Rotation;
+use engine_core::{ColorInfo, Rotation};
 
 use crate::MediaType;
 
@@ -176,6 +176,10 @@ pub struct VideoParams {
     pub display_height: Option<u32>,
     /// Clockwise turn that shows the picture upright.
     pub rotation: Rotation,
+    /// Colour description from the container (MP4 `colr`/`mdcv`/`clli`,
+    /// Matroska `Colour`); fields it does not state are unspecified.
+    /// Decoders may know more from the bitstream: see `VideoFrame::color`.
+    pub color: ColorInfo,
 }
 
 /// Type-specific parameters of a stream.

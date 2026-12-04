@@ -9,11 +9,14 @@
 //!
 //! Everything must use the device of the [`GpuContext`] that the decoder
 //! uses (see `platform_windows::register_with_gpu`): a hardware-decoded frame
-//! is a slice of the decoder's texture array, and textures cannot cross
-//! devices. Frames in system memory, and GPU frames of another kind, are
+//! is a texture on that device, and textures cannot cross devices. Frames in system memory, and GPU frames of another kind, are
 //! uploaded into a texture first.
 
-use engine_video::{FrameData, PixelFormat, Rotation, VideoFrame, to_semi_planar};
+use engine_video::tonemap::ToneMapper;
+use engine_video::{
+    ColorInfo, ColorRange, FrameData, MatrixCoefficients, PixelFormat, Rotation, TransferFunction,
+    VideoFrame, to_semi_planar,
+};
 use platform_windows::{D3D11Surface, GpuContext};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -31,13 +34,19 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_ROTATION_270, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorEnumerator1, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-    DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020, DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -46,11 +55,11 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use crate::d3d11_hdr::{HdrPass, INTERMEDIATE_FORMAT};
 use crate::{ColorMatrix, Rect, RenderError, fit_rect};
 
 type Result<T> = std::result::Result<T, RenderError>;
 
-/// Names the failing call in the error, e.g. `VideoProcessorBlt: ...`.
 const fn d3d11_rotation(rotation: Rotation) -> D3D11_VIDEO_PROCESSOR_ROTATION {
     match rotation {
         Rotation::None => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
@@ -60,6 +69,7 @@ const fn d3d11_rotation(rotation: Rotation) -> D3D11_VIDEO_PROCESSOR_ROTATION {
     }
 }
 
+/// Names the failing call in the error, e.g. `VideoProcessorBlt: ...`.
 fn api(call: &'static str) -> impl Fn(windows::core::Error) -> RenderError {
     move |e| RenderError::Api(format!("{call}: {e}"))
 }
@@ -75,6 +85,9 @@ struct Processor {
     processor: ID3D11VideoProcessor,
     /// The driver can turn the picture (`FEATURE_CAPS_ROTATION`).
     can_rotate: bool,
+    /// Whether the driver converts this input format and colour space to
+    /// scRGB, for the HDR pass; checked on first use.
+    hdr_support: Option<(DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +109,13 @@ pub struct VideoRenderer {
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
+    /// Colour spaces as DXGI types (Windows 10+); without it only the
+    /// BT.601/709 bitfield of `ID3D11VideoContext` is available.
+    video_context1: Option<ID3D11VideoContext1>,
+    /// Tone mapping of HDR pictures, created on the first one.
+    hdr: Option<HdrPass>,
+    /// Creating the HDR pass failed; HDR goes through the driver.
+    hdr_failed: bool,
     processor: Option<Processor>,
     upload: Option<Upload>,
     /// GPU-to-GPU copy target for decoder slices the video processor
@@ -132,11 +152,15 @@ impl VideoRenderer {
             let video_context: ID3D11VideoContext = context.cast()?;
             (context, video_device, video_context)
         };
+        let video_context1 = video_context.cast::<ID3D11VideoContext1>().ok();
         Ok(Self {
             device,
             context,
             video_device,
             video_context,
+            video_context1,
+            hdr: None,
+            hdr_failed: false,
             processor: None,
             upload: None,
             scratch: None,
@@ -194,7 +218,7 @@ impl VideoRenderer {
         } else {
             match self.input_view(&texture, slice) {
                 Ok(v) => v,
-                // The decoder's texture may carry bind flags the video
+                // A GPU frame's texture may carry bind flags the video
                 // processor rejects as input. Copy the slice on the GPU
                 // into a texture it accepts, from now on.
                 Err(_) if frame.is_gpu() => {
@@ -205,7 +229,17 @@ impl VideoRenderer {
                 Err(e) => return Err(e),
             }
         };
-        let output = self.output_view(target)?;
+        let color = frame.color.resolve(frame.width, frame.height);
+        let stream_space = stream_color_space(&color);
+        // HDR pictures are tone mapped by our own pass when the driver can
+        // convert them to scRGB; otherwise the driver maps them to SDR.
+        let tone = ToneMapper::new(&color)
+            .filter(|_| self.hdr_ready(texture_format(&texture), stream_space));
+        let vp_target = match (&tone, &mut self.hdr) {
+            (Some(_), Some(hdr)) => hdr.intermediate(out_size)?,
+            _ => target.clone(),
+        };
+        let output = self.output_view(&vp_target)?;
         let Some(p) = &self.processor else {
             return Err(RenderError::Api("video processor missing".into()));
         };
@@ -238,19 +272,29 @@ impl VideoRenderer {
             right: out_size.0,
             bottom: out_size.1,
         });
-        // Colour space bitfield (D3D11_VIDEO_PROCESSOR_COLOR_SPACE):
-        // bit 0 usage (0 = playback), bit 1 RGB range (0 = full 0-255),
-        // bit 2 YCbCr matrix (0 = BT.601, 1 = BT.709), bits 4-5 nominal
-        // range (1 = studio 16-235). Decoded H.264/HEVC is studio range.
-        let matrix = match ColorMatrix::for_frame(frame) {
+        // Without ID3D11VideoContext1, the colour space bitfield
+        // (D3D11_VIDEO_PROCESSOR_COLOR_SPACE): bit 0 usage (0 = playback),
+        // bit 1 RGB range (0 = full 0-255), bit 2 YCbCr matrix (0 = BT.601,
+        // 1 = BT.709), bits 4-5 nominal range (1 = 16-235, 2 = 0-255).
+        let matrix = match ColorMatrix::from_color(&color) {
             ColorMatrix::Bt601 => 0,
-            ColorMatrix::Bt709 => 1 << 2,
+            _ => 1 << 2,
+        };
+        let nominal = if color.range == ColorRange::Full {
+            2
+        } else {
+            1
         };
         let stream_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: matrix | (1 << 4),
+            _bitfield: matrix | (nominal << 4),
         };
         let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-        let background = self.background_color();
+        let output_space = if tone.is_some() {
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        } else {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        };
+        let background = self.background_color(tone.is_some());
 
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -270,8 +314,13 @@ impl VideoRenderer {
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
             vc.VideoProcessorSetStreamAutoProcessingMode(&p.processor, 0, false);
-            vc.VideoProcessorSetStreamColorSpace(&p.processor, 0, &stream_cs);
-            vc.VideoProcessorSetOutputColorSpace(&p.processor, &output_cs);
+            if let Some(vc1) = &self.video_context1 {
+                vc1.VideoProcessorSetStreamColorSpace1(&p.processor, 0, stream_space);
+                vc1.VideoProcessorSetOutputColorSpace1(&p.processor, output_space);
+            } else {
+                vc.VideoProcessorSetStreamColorSpace(&p.processor, 0, &stream_cs);
+                vc.VideoProcessorSetOutputColorSpace(&p.processor, &output_cs);
+            }
             vc.VideoProcessorSetStreamSourceRect(&p.processor, 0, true, Some(&src));
             vc.VideoProcessorSetStreamDestRect(&p.processor, 0, true, Some(&dest));
             vc.VideoProcessorSetStreamRotation(
@@ -289,7 +338,56 @@ impl VideoRenderer {
         // SAFETY: the view was moved into the ManuallyDrop above and is
         // dropped exactly once, here.
         unsafe { std::mem::ManuallyDrop::drop(&mut stream.pInputSurface) };
-        result
+        result?;
+        match (tone, &mut self.hdr) {
+            (Some(t), Some(hdr)) => {
+                let picture = [dest.left, dest.top, dest.right, dest.bottom].map(|v| v as f32);
+                hdr.run(t.eetf(), picture, self.background, target)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether HDR pictures of this input format and colour space can go
+    /// through the tone-mapping pass; creates it on first use.
+    fn hdr_ready(&mut self, format: DXGI_FORMAT, space: DXGI_COLOR_SPACE_TYPE) -> bool {
+        if self.hdr_failed || self.video_context1.is_none() {
+            return false;
+        }
+        let Some(p) = &mut self.processor else {
+            return false;
+        };
+        let supported = match p.hdr_support {
+            Some((f, s, ok)) if f == format && s == space => ok,
+            _ => {
+                let ok = p
+                    .enumerator
+                    .cast::<ID3D11VideoProcessorEnumerator1>()
+                    .ok()
+                    .and_then(|e| {
+                        // SAFETY: a query on a live enumerator with plain values.
+                        unsafe {
+                            e.CheckVideoProcessorFormatConversion(
+                                format,
+                                space,
+                                INTERMEDIATE_FORMAT,
+                                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                            )
+                        }
+                        .ok()
+                    })
+                    .is_some_and(|b| b.as_bool());
+                p.hdr_support = Some((format, space, ok));
+                ok
+            }
+        };
+        if supported && self.hdr.is_none() {
+            match HdrPass::new(&self.device, &self.context) {
+                Ok(h) => self.hdr = Some(h),
+                Err(_) => self.hdr_failed = true,
+            }
+        }
+        supported && self.hdr.is_some()
     }
 
     /// Fills `target` with the background colour.
@@ -309,8 +407,11 @@ impl VideoRenderer {
         Ok(())
     }
 
-    fn background_color(&self) -> D3D11_VIDEO_COLOR {
-        let [r, g, b] = self.background;
+    /// The background for the video processor. Black for the HDR pass,
+    /// which draws the bars itself (drivers disagree on how a background
+    /// colour maps to scRGB).
+    fn background_color(&self, hdr: bool) -> D3D11_VIDEO_COLOR {
+        let [r, g, b] = if hdr { [0.0; 3] } else { self.background };
         D3D11_VIDEO_COLOR {
             Anonymous: D3D11_VIDEO_COLOR_0 {
                 RGBA: D3D11_VIDEO_COLOR_RGBA {
@@ -470,6 +571,7 @@ impl VideoRenderer {
             enumerator,
             processor,
             can_rotate,
+            hdr_support: None,
         });
         Ok(())
     }
@@ -545,6 +647,9 @@ impl VideoRenderer {
     /// chain resizes its buffers (which requires all references released).
     fn release_output(&mut self) {
         self.output = None;
+        if let Some(h) = &mut self.hdr {
+            h.release_target();
+        }
     }
 }
 
@@ -863,4 +968,28 @@ impl OffscreenTarget {
         }
         Ok(out)
     }
+}
+
+/// The DXGI colour space of a resolved colour description.
+fn stream_color_space(c: &ColorInfo) -> DXGI_COLOR_SPACE_TYPE {
+    let full = c.range == ColorRange::Full;
+    match (c.transfer, c.matrix) {
+        // DXGI has no full-range PQ YCbCr space.
+        (TransferFunction::Pq, _) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+        (TransferFunction::Hlg, _) if full => DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
+        (TransferFunction::Hlg, _) => DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020,
+        (_, MatrixCoefficients::Bt2020Ncl) if full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020,
+        (_, MatrixCoefficients::Bt2020Ncl) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020,
+        (_, MatrixCoefficients::Bt601) if full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+        (_, MatrixCoefficients::Bt601) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+        _ if full => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+        _ => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    }
+}
+
+fn texture_format(texture: &ID3D11Texture2D) -> DXGI_FORMAT {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: GetDesc writes into the local `desc`.
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Format
 }

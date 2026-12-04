@@ -129,6 +129,7 @@ fn frame(p: &Picture<'_>, pts: Option<i64>, time_base: Rational) -> VideoFrame {
         width: p.width,
         height: p.height,
         format: PixelFormat::Yuv420p,
+        color: Default::default(),
         data: FrameData::Cpu(vec![
             plane(p.y, p.y_stride, w, h),
             plane(p.u, p.uv_stride, cw, ch),

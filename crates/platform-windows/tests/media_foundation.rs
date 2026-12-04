@@ -50,7 +50,7 @@ fn gpu_registry() -> Option<Registry> {
 }
 
 /// Decoded frames, with GPU frames copied to system memory as they arrive
-/// (holding on to GPU frames would exhaust the decoder's texture pool).
+/// (the readback is what is compared with FFmpeg).
 /// Returns the frames and how many arrived on the GPU.
 fn collect(frame: VideoFrame, frames: &mut Vec<VideoFrame>, gpu: &mut usize) {
     if frame.is_gpu() {
@@ -308,5 +308,70 @@ fn vp9_and_av1_flush_after_seek_resume_at_keyframe() {
         };
         let hashes: Vec<u64> = frames.iter().filter_map(VideoFrame::content_hash).collect();
         assert_eq!(hashes, expected[10..].to_vec(), "{name}");
+    }
+}
+
+/// Playback keeps decoded GPU frames alive (the frame queue, the picture on
+/// screen, whatever the host keeps) while it feeds the decoder. The
+/// Microsoft H.264 decoder keeps only about eight pictures in its pool and
+/// blocks inside `ProcessOutput` for good when all are held, so frames are
+/// copied out of it; holding more than its pool must not stall decoding.
+#[test]
+fn gpu_decoding_continues_while_frames_are_held() {
+    const HELD: usize = 20;
+    for name in ["h264-aac.mp4", "hevc-mp3.mkv"] {
+        let Some(registry) = gpu_registry() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // On a thread, so a deadlock fails the test instead of hanging it.
+        std::thread::spawn(move || {
+            let mut demuxer = open_file(fixture(name)).unwrap_or_else(|e| panic!("{e}"));
+            let Some(stream) = demuxer
+                .streams()
+                .iter()
+                .find(|s| s.media_type == MediaType::Video)
+                .cloned()
+            else {
+                panic!("{name}: no video");
+            };
+            let opened = match registry.open_video(&stream, &options(HardwarePolicy::Require, None))
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("SKIPPED {name}: {e}");
+                    let _ = tx.send(None);
+                    return;
+                }
+            };
+            let mut dec = opened.decoder;
+            let mut held = std::collections::VecDeque::new();
+            let mut count = 0;
+            let mut take = |f: VideoFrame| {
+                count += 1;
+                held.push_back(f);
+                if held.len() > HELD {
+                    held.pop_front();
+                }
+            };
+            while let Some(p) = demuxer.read_packet().unwrap_or_else(|e| panic!("{e}")) {
+                if p.stream_index == stream.index {
+                    dec.send_packet(&p).unwrap_or_else(|e| panic!("{e}"));
+                    while let Some(f) = dec.receive_frame().unwrap_or_else(|e| panic!("{e}")) {
+                        take(f);
+                    }
+                }
+            }
+            dec.send_eof().unwrap_or_else(|e| panic!("{e}"));
+            while let Some(f) = dec.receive_frame().unwrap_or_else(|e| panic!("{e}")) {
+                take(f);
+            }
+            let _ = tx.send(Some(count));
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Some(n)) => assert!(n > 0, "{name}: no frames"),
+            Ok(None) => {}
+            Err(_) => panic!("{name}: decoding stalled while {HELD} frames were held"),
+        }
     }
 }

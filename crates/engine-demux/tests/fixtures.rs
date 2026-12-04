@@ -5,7 +5,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use engine_core::Rational;
+use engine_core::{
+    ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,
+    Rational, TransferFunction,
+};
 use engine_demux::{Demuxer, open_file};
 use engine_media::{CodecId, ContainerFormat, MediaType, Packet, PcmEncoding, TagKey};
 
@@ -613,4 +616,35 @@ fn mp3_seek_beyond_read_frames_is_frame_exact() {
         );
         assert_eq!(packets.len() as i64, (820 * 576 - first) / 576);
     }
+}
+
+/// HDR10 colour description: MP4 `colr`/`mdcv`/`clli` and Matroska
+/// `Colour`/`MasteringMetadata` give the same values.
+#[test]
+fn hdr10_colour_metadata() {
+    let expected = ColorInfo {
+        primaries: ColorPrimaries::Bt2020,
+        transfer: TransferFunction::Pq,
+        matrix: MatrixCoefficients::Bt2020Ncl,
+        range: ColorRange::Limited,
+        mastering: Some(MasteringDisplay {
+            primaries: [(34_000, 16_000), (13_250, 34_500), (7_500, 3_000)],
+            white_point: (15_635, 16_450),
+            max_luminance: 10_000_000,
+            min_luminance: 1,
+        }),
+        light_level: Some(ContentLightLevel {
+            max_cll: 1000,
+            max_fall: 400,
+        }),
+    };
+    for name in ["hevc-hdr10.mp4", "hevc-hdr10.mkv"] {
+        let d = open(name);
+        let video = d.streams()[0].codec.video().map(|v| v.color);
+        assert_eq!(video, Some(expected), "{name}");
+    }
+    // Untagged streams stay unspecified.
+    let d = open("hevc-main10.mkv");
+    let color = d.streams()[0].codec.video().map(|v| v.color);
+    assert!(color.is_some_and(|c| !c.is_hdr() && c.mastering.is_none()));
 }

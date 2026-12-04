@@ -194,6 +194,7 @@ mod tests {
             height: 2,
             format,
             data: FrameData::Cpu(Vec::new()),
+            color: Default::default(),
         }
     }
 

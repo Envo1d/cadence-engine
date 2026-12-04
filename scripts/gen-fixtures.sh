@@ -77,6 +77,17 @@ $FF -f lavfi -i "$SRC_V" -f lavfi -i "$A48:duration=1" -f lavfi -i "sine=frequen
     -shortest two-audio.mkv
 $FF -f lavfi -i "$SRC_V" -c:v libx265 -preset ultrafast -x265-params log-level=error:keyint=10 \
     -pix_fmt yuv420p10le hevc-main10.mkv
+# HDR10 (BT.2020, PQ) with mastering display and content light level. The
+# metadata reaches the container through frame side data, so the stream
+# is encoded twice: once with the SEI, then from its decoded frames.
+HDR="log-level=error:keyint=10:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400"
+$FF -f lavfi -i "testsrc2=size=64x48:rate=25:duration=0.4" \
+    -vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv \
+    -c:v libx265 -preset ultrafast -x265-params "$HDR" -pix_fmt yuv420p10le -f hevc hdr10.tmp
+for ext in mp4 mkv; do
+    $FF -f hevc -i hdr10.tmp -c:v libx265 -preset ultrafast -x265-params "$HDR" -pix_fmt yuv420p10le hevc-hdr10.$ext
+done
+rm hdr10.tmp
 $FF -f lavfi -i "$SRC_V" -c:v libvpx-vp9 -profile:v 2 -g 10 -b:v 100k -pix_fmt yuv420p10le vp9-10bit.webm
 $FF -f lavfi -i "$SRC_V" -c:v libsvtav1 -svtav1-params log-level=0 -g 10 -pix_fmt yuv420p10le av1-10bit.mkv
 # No decoder handles H.264 High 10 (Media Foundation refuses it): the

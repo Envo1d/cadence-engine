@@ -389,6 +389,7 @@ mod tests {
             height: 2,
             format: PixelFormat::Nv12,
             data: FrameData::Cpu(Vec::new()),
+            color: Default::default(),
         }
     }
 

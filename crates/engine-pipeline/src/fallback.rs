@@ -223,8 +223,12 @@ impl VideoDecoding {
         }
     }
 
-    fn frame(&mut self, frame: VideoFrame, out: &Output<'_>, emit: &mut dyn FnMut(VideoFrame)) {
+    fn frame(&mut self, mut frame: VideoFrame, out: &Output<'_>, emit: &mut dyn FnMut(VideoFrame)) {
         out.meter.frame();
+        // The bitstream wins; the container fills what it leaves out.
+        if let Some(v) = self.reopen.stream.codec.video() {
+            frame.color = frame.color.or(v.color);
+        }
         self.produced = true;
         self.early_errors = 0;
         if let Some(s) = out.stats {
@@ -404,6 +408,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 format: PixelFormat::Nv12,
+                color: Default::default(),
                 data: FrameData::Cpu(Vec::new()),
             }))
         }

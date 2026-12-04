@@ -12,9 +12,13 @@
 
 mod bgra;
 mod semiplanar;
+pub mod tonemap;
 
 pub use bgra::{ColorMatrix, rotate_bgra, to_bgra};
-pub use engine_core::Rotation;
+pub use engine_core::{
+    ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,
+    Rotation, TransferFunction,
+};
 pub use semiplanar::{SemiPlanar, to_semi_planar};
 
 use std::any::Any;
@@ -219,8 +223,8 @@ impl std::fmt::Debug for Plane {
 /// A decoded picture that lives in GPU memory.
 ///
 /// Implemented by platform crates. Holding the value keeps the underlying
-/// surface alive (and out of the decoder's reuse pool), so consumers should
-/// drop frames they no longer display.
+/// surface alive (a platform crate may recycle it once dropped), so
+/// consumers should drop frames they no longer display.
 pub trait GpuSurface: Send + Sync + std::fmt::Debug + 'static {
     /// The graphics API, e.g. `"d3d11"`.
     fn api(&self) -> &'static str;
@@ -255,6 +259,11 @@ pub struct VideoFrame {
     pub height: u32,
     pub format: PixelFormat,
     pub data: FrameData,
+    /// How the samples map to colours. Decoders fill in what the bitstream
+    /// says; the pipeline completes it with the container's description
+    /// ([`ColorInfo::or`]). Renderers call [`ColorInfo::resolve`] for the
+    /// rest.
+    pub color: ColorInfo,
 }
 
 impl VideoFrame {
@@ -363,6 +372,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 format: PixelFormat::Nv12,
+                color: Default::default(),
                 data: FrameData::Cpu(vec![Plane { data: y, stride }, Plane { data: uv, stride }]),
             }
         };
@@ -408,6 +418,7 @@ mod tests {
             width: 2,
             height: 2,
             format: PixelFormat::Nv12,
+            color: Default::default(),
             data: FrameData::Gpu(Arc::new(FakeSurface)),
         };
         assert!(frame.is_gpu());

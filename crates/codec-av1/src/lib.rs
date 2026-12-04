@@ -210,6 +210,7 @@ fn frame(picture: &Picture, time_base: Rational) -> Result<VideoFrame> {
         height,
         format,
         data: FrameData::Cpu(planes),
+        color: picture.color(),
     })
 }
 

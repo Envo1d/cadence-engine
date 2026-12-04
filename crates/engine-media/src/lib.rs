@@ -23,4 +23,7 @@ pub use packet::Packet;
 pub use stream::{ContainerFormat, MediaType, StreamInfo};
 pub use tags::{TagKey, Tags};
 
-pub use engine_core::{Rational, Rotation, Timestamp};
+pub use engine_core::{
+    ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,
+    Rational, Rotation, Timestamp, TransferFunction,
+};

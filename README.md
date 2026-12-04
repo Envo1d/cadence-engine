@@ -82,7 +82,7 @@ player.set_speed(1.5); // optional: 0.25x to 4x, pitch unchanged
 player.update();
 if let Some(frame) = player.current_frame() {
     // Windows + hardware decoding: cadence::d3d11_texture(frame) gives the
-    // decoder's texture and slice; draw it with cadence::windows::VideoRenderer.
+    // frame's D3D11 texture and slice; draw it with cadence::windows::VideoRenderer.
 }
 ```
 

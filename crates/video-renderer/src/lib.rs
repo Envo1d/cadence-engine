@@ -11,14 +11,19 @@
 //! decoder's texture to the screen without leaving the GPU.
 //!
 //! The platform-independent part, letterboxing ([`fit_rect`]) and output
-//! sizing ([`output_size`]), lives here and is tested on every OS. The
-//! colour matrix choice is [`ColorMatrix`] from `engine-video`.
+//! sizing ([`output_size`]), lives here and is tested on every OS. Colours
+//! follow each frame's `ColorInfo`; HDR10 and HLG pictures are tone mapped
+//! to SDR with the curve of `engine_video::tonemap`, in a shader pass after
+//! the video processor (ADR 0016).
 
 pub use engine_video::ColorMatrix;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod d3d11;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod d3d11_hdr;
 
 /// A pixel rectangle, `left`/`top` inclusive, `right`/`bottom` exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

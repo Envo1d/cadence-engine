@@ -64,6 +64,11 @@ fn decode(name: &str, seek: Option<Duration>) -> Vec<VideoFrame> {
             }
         }
     }
+    // Frames decode on worker threads; the last ones arrive after the end.
+    dec.send_eof().unwrap_or_else(|e| panic!("{e}"));
+    while let Some(f) = dec.receive_frame().unwrap_or_else(|e| panic!("{e}")) {
+        frames.push(f);
+    }
     frames
 }
 
@@ -135,4 +140,54 @@ fn only_prores_is_claimed() {
     let b = codec_prores::ProResBackend;
     assert!(b.supports(&CodecId::ProRes));
     assert!(!b.supports(&CodecId::H264));
+}
+
+/// Frames decoded on worker threads come out in packet order, identical to
+/// inline decoding, and a flush in the middle drops frames still decoding.
+#[test]
+fn threaded_decoding_keeps_order_and_flushes() {
+    let name = "prores-hq.mov";
+    let mut demuxer = open_file(fixture(name)).unwrap_or_else(|e| panic!("{e}"));
+    let stream = demuxer
+        .streams()
+        .iter()
+        .find(|s| s.media_type == MediaType::Video)
+        .cloned()
+        .unwrap_or_else(|| panic!("no video"));
+    let mut packets = Vec::new();
+    while let Some(p) = demuxer.read_packet().unwrap_or_else(|e| panic!("{e}")) {
+        if p.stream_index == stream.index {
+            packets.push(p);
+        }
+    }
+    for threads in [1, 2, 4] {
+        let options = DecoderOptions {
+            threads: std::num::NonZeroUsize::new(threads),
+            ..DecoderOptions::default()
+        };
+        let mut dec = codec_prores::ProResBackend
+            .open_video(&stream, &options)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // Half the stream, then a flush (a seek back to the start).
+        for p in &packets[..3] {
+            dec.send_packet(p).unwrap_or_else(|e| panic!("{e}"));
+        }
+        dec.flush();
+        let mut out = Vec::new();
+        for p in &packets {
+            dec.send_packet(p).unwrap_or_else(|e| panic!("{e}"));
+            while let Some(f) = dec.receive_frame().unwrap_or_else(|e| panic!("{e}")) {
+                out.push(f);
+            }
+        }
+        dec.send_eof().unwrap_or_else(|e| panic!("{e}"));
+        while let Some(f) = dec.receive_frame().unwrap_or_else(|e| panic!("{e}")) {
+            out.push(f);
+        }
+        let pts: Vec<_> = out.iter().map(|f| f.pts).collect();
+        let expected: Vec<_> = packets.iter().map(|p| p.pts).collect();
+        assert_eq!(pts, expected, "{threads} threads: order");
+        let hashes: Vec<u64> = out.iter().filter_map(VideoFrame::content_hash).collect();
+        assert_eq!(hashes, HQ, "{threads} threads: pictures");
+    }
 }

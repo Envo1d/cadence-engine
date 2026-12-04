@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use engine_media::{
-    AudioParams, CodecId, CodecParameters, MediaParams, MediaType, PcmEncoding, Rotation,
-    VideoParams,
+    AudioParams, CodecId, CodecParameters, ColorInfo, ColorPrimaries, ColorRange,
+    ContentLightLevel, MasteringDisplay, MatrixCoefficients, MediaParams, MediaType, PcmEncoding,
+    Rotation, TransferFunction, VideoParams,
 };
 
 use super::ebml::{Elements, FMT, float, string, uint};
@@ -177,6 +178,7 @@ fn parse_video(data: &[u8]) -> Result<VideoParams> {
         display_width: None,
         display_height: None,
         rotation: Rotation::None,
+        color: ColorInfo::default(),
     };
     for el in Elements::new(data) {
         let (id, body) = el?;
@@ -187,6 +189,7 @@ fn parse_video(data: &[u8]) -> Result<VideoParams> {
             DISPLAY_WIDTH => v.display_width = Some(val()?),
             DISPLAY_HEIGHT => v.display_height = Some(val()?),
             PROJECTION => v.rotation = parse_projection(body)?,
+            COLOUR => v.color = parse_colour(body)?,
             _ => {}
         }
     }
@@ -196,6 +199,75 @@ fn parse_video(data: &[u8]) -> Result<VideoParams> {
         v.display_height = None;
     }
     Ok(v)
+}
+
+/// The `Colour` element: H.273 code points, range, HDR10 light levels and
+/// mastering display (floats, converted to the MP4/HEVC integer units).
+fn parse_colour(data: &[u8]) -> Result<ColorInfo> {
+    let mut c = ColorInfo::default();
+    let mut light = ContentLightLevel::default();
+    for el in Elements::new(data) {
+        let (id, body) = el?;
+        match id {
+            MATRIX_COEFFICIENTS => c.matrix = MatrixCoefficients::from_h273(uint(body)?),
+            TRANSFER_CHARACTERISTICS => c.transfer = TransferFunction::from_h273(uint(body)?),
+            PRIMARIES => c.primaries = ColorPrimaries::from_h273(uint(body)?),
+            COLOUR_RANGE => {
+                c.range = match uint(body)? {
+                    1 => ColorRange::Limited,
+                    2 => ColorRange::Full,
+                    _ => ColorRange::Unspecified,
+                }
+            }
+            MAX_CLL => light.max_cll = u16::try_from(uint(body)?).unwrap_or(u16::MAX),
+            MAX_FALL => light.max_fall = u16::try_from(uint(body)?).unwrap_or(u16::MAX),
+            MASTERING_METADATA => c.mastering = parse_mastering(body)?,
+            _ => {}
+        }
+    }
+    if light != ContentLightLevel::default() {
+        c.light_level = Some(light);
+    }
+    Ok(c)
+}
+
+/// `MasteringMetadata`; `None` unless it states a peak luminance.
+fn parse_mastering(data: &[u8]) -> Result<Option<MasteringDisplay>> {
+    let mut xy = [0.0f64; 8];
+    let (mut max, mut min) = (0.0, 0.0);
+    for el in Elements::new(data) {
+        let (id, body) = el?;
+        let slot = match id {
+            PRIMARY_R_CHROMATICITY_X => 0,
+            PRIMARY_R_CHROMATICITY_Y => 1,
+            PRIMARY_G_CHROMATICITY_X => 2,
+            PRIMARY_G_CHROMATICITY_Y => 3,
+            PRIMARY_B_CHROMATICITY_X => 4,
+            PRIMARY_B_CHROMATICITY_Y => 5,
+            WHITE_POINT_CHROMATICITY_X => 6,
+            WHITE_POINT_CHROMATICITY_Y => 7,
+            LUMINANCE_MAX => {
+                max = float(body)?;
+                continue;
+            }
+            LUMINANCE_MIN => {
+                min = float(body)?;
+                continue;
+            }
+            _ => continue,
+        };
+        xy[slot] = float(body)?;
+    }
+    if !(max.is_finite() && max > 0.0) {
+        return Ok(None);
+    }
+    let c = |i: usize| MasteringDisplay::chromaticity(xy[i]);
+    Ok(Some(MasteringDisplay {
+        primaries: [(c(0), c(1)), (c(2), c(3)), (c(4), c(5))],
+        white_point: (c(6), c(7)),
+        max_luminance: MasteringDisplay::luminance(max),
+        min_luminance: MasteringDisplay::luminance(if min.is_finite() { min } else { 0.0 }),
+    }))
 }
 
 /// The display rotation of a flat (rectangular) projection. Matroska's roll

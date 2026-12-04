@@ -6,6 +6,10 @@
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
+use engine_core::{
+    ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,
+    TransferFunction,
+};
 use rav1d::Dav1dResult;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dLogger, Dav1dSettings};
@@ -221,6 +225,53 @@ impl Picture {
 
     pub(crate) fn pts(&self) -> Option<i64> {
         Some(self.raw.m.timestamp).filter(|&t| t != NO_TIMESTAMP)
+    }
+
+    /// The colour description of the sequence header, with the HDR
+    /// metadata OBUs that came with this picture. AV1 stores mastering
+    /// chromaticities as 0.16 fixed point and luminance as 24.8 (peak) and
+    /// 18.14 (black); they are converted to the ST 2086 integer units.
+    pub(crate) fn color(&self) -> ColorInfo {
+        let mut c = ColorInfo::default();
+        // SAFETY: rav1d keeps the headers and metadata a picture points to
+        // alive (reference-counted) for as long as the picture is held,
+        // which `self` does; they are only read.
+        unsafe {
+            if let Some(seq) = self.raw.seq_hdr {
+                let seq = seq.as_ref();
+                c.primaries = ColorPrimaries::from_h273(u64::from(seq.pri));
+                c.transfer = TransferFunction::from_h273(u64::from(seq.trc));
+                c.matrix = MatrixCoefficients::from_h273(u64::from(seq.mtrx));
+                c.range = if seq.color_range != 0 {
+                    ColorRange::Full
+                } else {
+                    ColorRange::Limited
+                };
+            }
+            if let Some(light) = self.raw.content_light {
+                let light = light.as_ref();
+                c.light_level = Some(ContentLightLevel {
+                    max_cll: light.max_content_light_level,
+                    max_fall: light.max_frame_average_light_level,
+                });
+            }
+            if let Some(m) = self.raw.mastering_display {
+                let m = m.as_ref();
+                let xy = |v: [u16; 2]| {
+                    let s = |x: u16| MasteringDisplay::chromaticity(f64::from(x) / 65536.0);
+                    (s(v[0]), s(v[1]))
+                };
+                c.mastering = Some(MasteringDisplay {
+                    primaries: [xy(m.primaries[0]), xy(m.primaries[1]), xy(m.primaries[2])],
+                    white_point: xy(m.white_point),
+                    max_luminance: MasteringDisplay::luminance(f64::from(m.max_luminance) / 256.0),
+                    min_luminance: MasteringDisplay::luminance(
+                        f64::from(m.min_luminance) / 16384.0,
+                    ),
+                });
+            }
+        }
+        c
     }
 
     /// Plane `i` (0 Y, 1 U, 2 V) as `(rows of bytes, row length in bytes)`;
