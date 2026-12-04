@@ -11,17 +11,20 @@
 //! * [`ChannelMixer`]: channel count conversion (mono→stereo, 5.1→stereo, ...).
 //! * [`Resampler`]: sample-rate conversion with exact timing.
 //! * [`AudioConverter`]: both of the above, driven by decoder frames.
+//! * [`TimeStretch`]: playback speed changes that keep the pitch (WSOLA).
 //! * [`sample_ring`]: the lock-free hand-off to the real-time audio callback.
 
 mod convert;
 mod mix;
 mod resample;
 mod ring;
+mod stretch;
 
 pub use convert::AudioConverter;
 pub use mix::ChannelMixer;
 pub use resample::{ResampleError, Resampler};
 pub use ring::{RingConsumer, RingProducer, sample_ring};
+pub use stretch::TimeStretch;
 
 /// Where decoded, converted audio goes: the writing end of an audio output.
 ///
@@ -37,6 +40,12 @@ pub trait AudioSink: Send + std::fmt::Debug {
     /// Drops everything written so far; playback continues at `position`
     /// with the samples written after this call.
     fn flush(&mut self, position: Timestamp);
+    /// The samples written from now on play at `speed`: each carries `speed`
+    /// times its duration of media time, which the playback clock counts.
+    /// Returns `false` (and changes nothing) while a previous change has not
+    /// reached the device yet; the caller keeps its speed and asks again.
+    /// Never blocks.
+    fn set_speed(&mut self, speed: Speed) -> bool;
     /// No more samples will follow (until the next `flush`).
     fn finish(&mut self);
     /// `true` after `finish` once every sample has been consumed.
@@ -45,7 +54,7 @@ pub trait AudioSink: Send + std::fmt::Debug {
 
 use std::time::Duration;
 
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 
 /// A block of decoded, interleaved `f32` PCM.
 ///

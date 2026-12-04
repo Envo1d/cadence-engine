@@ -4,7 +4,8 @@
 //! cargo run --release -p cadence-gpui --example player -- movie.mp4
 //! ```
 //!
-//! Space play/pause, Left/Right seek -/+5 s, Up/Down volume, Esc quit.
+//! Space play/pause, Left/Right seek -/+5 s, Up/Down volume, `[` and `]` speed
+//! -/+0.25x, Esc quit.
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
@@ -35,6 +36,8 @@ mod app {
             SeekForward,
             VolumeUp,
             VolumeDown,
+            SpeedDown,
+            SpeedUp,
             Quit
         ]
     );
@@ -122,7 +125,7 @@ mod app {
                 clock(v.position()),
                 v.duration().map_or_else(|| "?".to_string(), clock)
             );
-            let volume = format!("vol {:.0}%", v.volume() * 100.0);
+            let volume = format!("vol {:.0}%  {}x", v.volume() * 100.0, v.speed());
             let play_label = if v.is_playing() { "Pause" } else { "Play" };
 
             div()
@@ -148,6 +151,18 @@ mod app {
                     this.with_video(cx, |v, cx| {
                         let vol = v.volume();
                         v.set_volume((vol - 0.1).max(0.0), cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &SpeedDown, _, cx| {
+                    this.with_video(cx, |v, cx| {
+                        let speed = v.speed();
+                        v.set_speed(speed - 0.25, cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &SpeedUp, _, cx| {
+                    this.with_video(cx, |v, cx| {
+                        let speed = v.speed();
+                        v.set_speed(speed + 0.25, cx);
                     });
                 }))
                 .on_action(|_: &Quit, _, cx| cx.quit())
@@ -218,6 +233,8 @@ mod app {
                 KeyBinding::new("right", SeekForward, None),
                 KeyBinding::new("up", VolumeUp, None),
                 KeyBinding::new("down", VolumeDown, None),
+                KeyBinding::new("[", SpeedDown, None),
+                KeyBinding::new("]", SpeedUp, None),
                 KeyBinding::new("escape", Quit, None),
             ]);
             cx.on_window_closed(|cx| {

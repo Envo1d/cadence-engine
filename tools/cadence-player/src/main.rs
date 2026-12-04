@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Keys: Space play/pause, Left/Right seek -/+5 s, Up/Down volume,
-//! F fullscreen, Esc quit. The title bar shows the position.
+//! `[` and `]` speed -/+0.25x, F fullscreen, Esc quit. The title bar shows
+//! the position.
 //!
 //! It is a thin host for `cadence::Player`: every redraw it calls
 //! `update`, then draws `current_frame` with the D3D11 renderer and
@@ -228,13 +229,15 @@ mod app {
     impl Running {
         fn key(&mut self, event_loop: &ActiveEventLoop, key: &Key) -> Result<(), String> {
             let p = &mut self.player;
-            let volume = p.volume();
+            let (volume, speed) = (p.volume(), p.speed());
             match key {
                 Key::Named(NamedKey::Space) => p.toggle_pause().map_err(|e| e.to_string())?,
                 Key::Named(NamedKey::ArrowLeft) => p.seek_by(-5.0),
                 Key::Named(NamedKey::ArrowRight) => p.seek_by(5.0),
                 Key::Named(NamedKey::ArrowUp) => p.set_volume((volume + 0.1).min(2.0)),
                 Key::Named(NamedKey::ArrowDown) => p.set_volume((volume - 0.1).max(0.0)),
+                Key::Character(c) if c.as_str() == "[" => p.set_speed(speed - 0.25),
+                Key::Character(c) if c.as_str() == "]" => p.set_speed(speed + 0.25),
                 Key::Named(NamedKey::Escape) => event_loop.exit(),
                 Key::Character(c) if c.eq_ignore_ascii_case("f") => {
                     let full = self.window.fullscreen().is_some();
@@ -285,10 +288,11 @@ mod app {
             };
             let total = p.duration().map_or_else(|| "?".into(), clock);
             format!(
-                "{}  {} / {total}  vol {:.0}%{state}",
+                "{}  {} / {total}  vol {:.0}%  {}x{state}",
                 self.name,
                 clock(p.position()),
-                p.volume() * 100.0
+                p.volume() * 100.0,
+                p.speed()
             )
         }
     }

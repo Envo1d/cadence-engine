@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use engine_audio::{AudioConverter, AudioSink};
+use engine_audio::{AudioConverter, AudioSink, TimeStretch};
 use engine_codec::AudioDecoder;
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 use engine_demux::Demuxer;
 use engine_media::MediaType;
 use engine_video::VideoFrame;
@@ -153,7 +153,8 @@ pub(crate) fn demux(
     }
 }
 
-/// Decodes audio, converts it to the sink's format and writes it.
+/// Decodes audio, converts it to the sink's format, stretches it to the
+/// playback speed and writes it.
 pub(crate) fn audio(
     shared: &Shared,
     end: Option<Duration>,
@@ -175,6 +176,8 @@ pub(crate) fn audio(
             return;
         }
     };
+    let mut stretch = TimeStretch::new(sink.sample_rate(), sink.channels());
+    let mut converted = Vec::new();
     let mut out = Vec::new();
     // Samples before this time are dropped: encoder pre-roll at the start,
     // the overshoot of a keyframe seek after one.
@@ -191,10 +194,17 @@ pub(crate) fn audio(
         if generation < current(shared) {
             continue;
         }
+        // A new speed applies from the next samples written; the sink may
+        // ask to wait while its previous change is still buffered.
+        let speed = Speed::from_bits(shared.speed.load(Ordering::Relaxed));
+        if speed != stretch.speed() && sink.set_speed(speed) {
+            stretch.set_speed(speed);
+        }
         let at_eof = match item {
             Item::Flush { target, .. } => {
                 decoder.flush();
                 converter.reset();
+                stretch.reset();
                 sink.flush(ns(target));
                 trim = target;
                 continue;
@@ -214,6 +224,7 @@ pub(crate) fn audio(
             }
         };
         out.clear();
+        converted.clear();
         loop {
             match meter.call(|| decoder.receive_frame()) {
                 Ok(Some(frame)) => {
@@ -225,7 +236,7 @@ pub(crate) fn audio(
                     let to = end.map_or(i64::MAX, |e| (e.as_secs_f64() * rate).round() as i64);
                     let samples = frame.samples_between(from, to);
                     if !samples.is_empty()
-                        && let Err(e) = converter.push(&frame, samples, &mut out)
+                        && let Err(e) = converter.push(&frame, samples, &mut converted)
                     {
                         report(e.to_string());
                     }
@@ -237,8 +248,12 @@ pub(crate) fn audio(
                 }
             }
         }
-        if at_eof && let Err(e) = converter.finish(&mut out) {
+        if at_eof && let Err(e) = converter.finish(&mut converted) {
             report(e.to_string());
+        }
+        stretch.push(&converted, &mut out);
+        if at_eof {
+            stretch.finish(&mut out);
         }
         if !write_all(shared, sink.as_mut(), &out, generation) {
             continue;

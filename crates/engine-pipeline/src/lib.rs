@@ -34,14 +34,14 @@ mod threads;
 
 pub use stats::DecoderInfo;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use engine_audio::AudioSink;
 use engine_codec::{BackendKind, DecoderOptions, Registry};
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 use engine_io::Source;
 use engine_media::{MediaType, StreamInfo};
 use engine_video::VideoFrame;
@@ -169,6 +169,8 @@ pub(crate) struct Shared {
     pub(crate) wake: Arc<Wake>,
     pub(crate) stop: AtomicBool,
     pub(crate) generation: AtomicU64,
+    /// Playback speed ([`Speed::to_bits`]), applied by the audio thread.
+    pub(crate) speed: AtomicU32,
     pub(crate) audio_q: Option<PacketQueue>,
     pub(crate) video_q: Option<PacketQueue>,
     pub(crate) frames: FrameQueue,
@@ -267,6 +269,7 @@ impl Pipeline {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             generation: AtomicU64::new(0),
+            speed: AtomicU32::new(Speed::ONE.to_bits()),
             audio_q: audio
                 .as_ref()
                 .map(|_| PacketQueue::new(config.packet_queue)),
@@ -386,6 +389,20 @@ impl Pipeline {
     /// step is missed.
     pub fn rearm_waker(&self) {
         self.shared.wake.pending.store(false, Ordering::Release);
+    }
+
+    /// Plays the audio at `speed` without changing its pitch (time
+    /// stretching on the audio thread). The audio already buffered for the
+    /// device plays out at the old speed first, so the change is heard
+    /// within the output buffer length; the sink's clock follows the
+    /// samples exactly. Without an audio stream this only records the
+    /// speed: the caller's clock decides how fast video runs.
+    pub fn set_speed(&self, speed: Speed) {
+        self.shared.speed.store(speed.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn speed(&self) -> Speed {
+        Speed::from_bits(self.shared.speed.load(Ordering::Relaxed))
     }
 
     /// The current seek generation (increases with every [`seek`](Self::seek)).

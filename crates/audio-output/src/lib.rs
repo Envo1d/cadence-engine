@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use engine_audio::{AudioSink, RingProducer, sample_ring};
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 use engine_sync::{AudioClock, audio_clock};
 
 use render::Renderer;
@@ -104,6 +104,13 @@ pub(crate) struct Control {
     pub(crate) flush_mark: AtomicUsize,
     /// New clock base after the flush, in nanoseconds.
     pub(crate) flush_base_ns: AtomicI64,
+    /// Incremented by every speed change; the callback stores the value it
+    /// applied in `speed_ack`. Unequal: a change is pending.
+    pub(crate) speed_gen: AtomicU64,
+    pub(crate) speed_ack: AtomicU64,
+    /// Producer position from which the pending speed applies.
+    pub(crate) speed_mark: AtomicUsize,
+    pub(crate) speed_bits: AtomicU32,
     pub(crate) volume_bits: AtomicU32,
     /// Set by `finish`: an empty ring is the end of the stream, not an underrun.
     pub(crate) ended: AtomicBool,
@@ -119,6 +126,10 @@ impl Control {
             flush_gen: AtomicU64::new(0),
             flush_mark: AtomicUsize::new(0),
             flush_base_ns: AtomicI64::new(0),
+            speed_gen: AtomicU64::new(0),
+            speed_ack: AtomicU64::new(0),
+            speed_mark: AtomicUsize::new(0),
+            speed_bits: AtomicU32::new(Speed::ONE.to_bits()),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             ended: AtomicBool::new(false),
             drained: AtomicBool::new(false),
@@ -213,11 +224,18 @@ impl AudioOutput {
         // explicit `play` after pre-filling.
         let _ = stream.pause();
 
+        // The ring rounds up to a power of two; fill only what was asked
+        // for, so the configured buffer is what is queued ahead of the
+        // device (and how long a speed change takes to be heard).
+        let channels = usize::from(format.channels.max(1));
+        let limit = (ring_samples.div_ceil(channels) * channels).min(producer.capacity());
         let writer = AudioWriter {
             producer,
+            limit,
             control: Arc::clone(&control),
             clock: clock.clone(),
             format,
+            speed: Speed::ONE,
         };
         let output = Self {
             stream,
@@ -314,9 +332,13 @@ impl AudioOutput {
 /// device callback. `Send`, so it can be moved to the decoding thread.
 pub struct AudioWriter {
     producer: RingProducer,
+    /// Most samples queued at once: the configured buffer length.
+    limit: usize,
     control: Arc<Control>,
     clock: AudioClock,
     format: OutputFormat,
+    /// The speed of the samples written last.
+    speed: Speed,
 }
 
 impl std::fmt::Debug for AudioWriter {
@@ -336,12 +358,13 @@ impl AudioWriter {
     /// Writes as many samples as fit and returns how many were taken. Never
     /// blocks; the caller decides whether to wait and retry.
     pub fn write(&mut self, samples: &[f32]) -> usize {
-        self.producer.push(samples)
+        let n = samples.len().min(self.free());
+        self.producer.push(&samples[..n])
     }
 
     /// Samples that [`write`](Self::write) would accept now.
     pub fn free(&self) -> usize {
-        self.producer.free()
+        self.limit.saturating_sub(self.queued())
     }
 
     /// Samples queued in the ring (not yet handed to the device).
@@ -349,8 +372,9 @@ impl AudioWriter {
         self.producer.capacity() - self.producer.free()
     }
 
+    /// Most samples queued at once: the configured buffer length.
     pub fn capacity(&self) -> usize {
-        self.producer.capacity()
+        self.limit
     }
 
     /// Discards everything written so far and restarts the clock at `position`.
@@ -372,6 +396,28 @@ impl AudioWriter {
         c.drained.store(false, Ordering::Relaxed);
         // Release publishes mark and base together with the new generation.
         c.flush_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// The samples written from now on play at `speed` (see
+    /// [`AudioSink::set_speed`]); the callback switches the clock to it when
+    /// it reaches the first of them. `false` while the previous change is
+    /// still on its way through the ring (at most the buffer length).
+    pub fn set_speed(&mut self, speed: Speed) -> bool {
+        if speed == self.speed {
+            return true;
+        }
+        let c = &*self.control;
+        let generation = c.speed_gen.load(Ordering::Relaxed);
+        if c.speed_ack.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        c.speed_mark
+            .store(self.producer.written(), Ordering::Relaxed);
+        c.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
+        // Release publishes mark and speed together with the generation.
+        c.speed_gen.store(generation + 1, Ordering::Release);
+        self.speed = speed;
+        true
     }
 
     /// Marks the end of the stream: once the ring drains, silence is expected
@@ -407,6 +453,10 @@ impl AudioSink for AudioWriter {
 
     fn finish(&mut self) {
         AudioWriter::finish(self);
+    }
+
+    fn set_speed(&mut self, speed: Speed) -> bool {
+        AudioWriter::set_speed(self, speed)
     }
 
     fn is_drained(&self) -> bool {

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use engine_audio::AudioSink;
 use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoDecoder};
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 use engine_io::Source;
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_pipeline::{Pipeline, PipelineConfig};
@@ -27,6 +27,7 @@ fn fixture(name: &str) -> PathBuf {
 struct SinkState {
     samples_since_flush: usize,
     flushes: Vec<Timestamp>,
+    speeds: Vec<Speed>,
     finished: bool,
 }
 
@@ -67,6 +68,12 @@ impl AudioSink for MemorySink {
     }
     fn is_drained(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.finished)
+    }
+    fn set_speed(&mut self, speed: Speed) -> bool {
+        if let Ok(mut s) = self.state.lock() {
+            s.speeds.push(speed);
+        }
+        true
     }
 }
 
@@ -194,6 +201,24 @@ fn audio_only_file_reaches_the_sink_resampled() {
     let s = state.lock().map(|s| (s.samples_since_flush, s.finished));
     // 1 s of 8 kHz audio becomes exactly 1 s at 48 kHz, stereo.
     assert_eq!(s.ok(), Some((48_000 * 2, true)));
+}
+
+#[test]
+fn audio_is_stretched_to_the_playback_speed() {
+    let (p, state) = open("sine-8k-s16.wav", true);
+    p.set_speed(Speed::new(2.0));
+    assert_eq!(p.speed(), Speed::new(2.0));
+    // Restart, so all of the audio goes through at the new speed.
+    p.seek(Duration::ZERO);
+    wait(|| p.audio_finished());
+    let Ok(s) = state.lock() else {
+        panic!("sink state");
+    };
+    assert_eq!(s.speeds, [Speed::new(2.0)]);
+    // 1 s at 48 kHz stereo, played twice as fast: half a second.
+    let frames = s.samples_since_flush / 2;
+    assert!(frames.abs_diff(24_000) <= 2, "{frames} frames");
+    assert!(s.finished);
 }
 
 #[test]

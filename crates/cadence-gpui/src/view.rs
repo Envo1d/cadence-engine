@@ -145,6 +145,11 @@ impl VideoPlayer {
         self.player.volume()
     }
 
+    /// The playback speed (1.0 is normal).
+    pub fn speed(&self) -> f64 {
+        self.player.speed()
+    }
+
     /// Which backend decodes the video, with counters; its `Display` is a
     /// log line.
     pub fn video_decoder(&self) -> Option<cadence::DecoderInfo> {
@@ -188,6 +193,14 @@ impl VideoPlayer {
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.player.set_volume(volume);
         cx.notify();
+    }
+
+    /// Plays faster or slower without changing the pitch, 0.25 to 4.0 (see
+    /// `cadence::Player::set_speed`).
+    pub fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        self.player.set_speed(speed);
+        // Redraw, so the next wake-up is scheduled for the new speed.
+        self.changed(cx);
     }
 
     /// After any control call: report state and position and redraw.

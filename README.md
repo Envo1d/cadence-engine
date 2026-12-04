@@ -30,8 +30,8 @@ crates/
   engine-media      data model: streams, codec parameters, packets, tags
   engine-demux      WAV, MP4/MOV, Matroska/WebM, Ogg, FLAC demuxers
   engine-metadata   media inspection (probe_file)
-  engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, lock-free ring
-  engine-sync       audio master clock, system clock, frame selection for A/V sync
+  engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, time stretching, lock-free ring
+  engine-sync       audio master clock, system clock, playback speed, frame selection for A/V sync
   engine-video      decoded video frames (CPU planes or GPU surfaces), pixel formats, YUV conversion
   engine-codec      decoder traits, backend registry, PCM/MP3/AAC/Vorbis/FLAC/Opus backends, Annex B conversion
   engine-pipeline   demux/decode threads, bounded queues, generation-based seeking
@@ -76,6 +76,7 @@ cadence = { path = "../cadence-engine/crates/cadence" }
 ```rust
 let mut player = cadence::Player::open("movie.mp4")?;
 player.play()?;
+player.set_speed(1.5); // optional: 0.25x to 4x, pitch unchanged
 // once per displayed frame:
 player.update();
 if let Some(frame) = player.current_frame() {

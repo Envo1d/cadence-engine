@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cpal::{FromSample, Sample};
 use engine_audio::RingConsumer;
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 use engine_sync::ClockWriter;
 
 use crate::Control;
@@ -25,6 +25,11 @@ pub(crate) struct Renderer {
     control: Arc<Control>,
     channels: usize,
     seen_gen: u64,
+    /// Speed of the samples being played.
+    speed: Speed,
+    /// A speed change waiting for its first sample: (ring position, speed).
+    pending_speed: Option<(usize, Speed)>,
+    seen_speed_gen: u64,
     scratch: Box<[f32]>,
 }
 
@@ -44,6 +49,9 @@ impl Renderer {
             control,
             channels,
             seen_gen: 0,
+            speed: Speed::ONE,
+            pending_speed: None,
+            seen_speed_gen: 0,
             scratch: vec![0.0; scratch_len].into_boxed_slice(),
         }
     }
@@ -56,13 +64,23 @@ impl Renderer {
         let c = Arc::clone(&self.control);
         c.callbacks.fetch_add(1, Ordering::Relaxed);
         self.apply_flush();
+        self.take_speed_change();
 
         let volume = f32::from_bits(c.volume_bits.load(Ordering::Relaxed));
         // Only whole frames are taken from the ring, so channels never shift.
         let wanted = out.len() - out.len() % self.channels;
         let mut filled = 0;
+        let speed_before = self.speed;
+        // Samples played before the speed changed in this callback.
+        let mut switched_at = None;
         while filled < wanted {
-            let n = (wanted - filled).min(self.scratch.len());
+            // Stop at a pending speed change, so each sample is counted at
+            // the speed it was produced for.
+            let before_change = self.apply_speed_if_reached();
+            if self.speed != speed_before && switched_at.is_none() {
+                switched_at = Some(filled);
+            }
+            let n = (wanted - filled).min(self.scratch.len()).min(before_change);
             let got = self.consumer.pop(&mut self.scratch[..n]);
             for (o, &s) in out[filled..filled + got]
                 .iter_mut()
@@ -88,7 +106,53 @@ impl Renderer {
         if filled < wanted && had_audio && !ended {
             c.underruns.fetch_add(1, Ordering::Relaxed);
         }
-        self.clock.advance(frames, now, latency);
+        match switched_at {
+            Some(first) if first > 0 => {
+                let first = (first / self.channels) as u64;
+                self.clock.advance_switching(
+                    first,
+                    speed_before,
+                    frames - first,
+                    self.speed,
+                    now,
+                    latency,
+                );
+            }
+            _ => self.clock.advance(frames, self.speed, now, latency),
+        }
+    }
+
+    /// Picks up a speed change the writer published.
+    fn take_speed_change(&mut self) {
+        let c = &*self.control;
+        let generation = c.speed_gen.load(Ordering::Acquire);
+        if generation == self.seen_speed_gen {
+            return;
+        }
+        self.seen_speed_gen = generation;
+        let mark = c.speed_mark.load(Ordering::Relaxed);
+        let speed = Speed::from_bits(c.speed_bits.load(Ordering::Relaxed));
+        self.pending_speed = Some((mark, speed));
+    }
+
+    /// Switches to the pending speed once its first sample is next. Returns
+    /// how many samples may be read before the next switch.
+    fn apply_speed_if_reached(&mut self) -> usize {
+        let Some((mark, speed)) = self.pending_speed else {
+            return usize::MAX;
+        };
+        // Positions only grow; one behind the read position (skipped by a
+        // flush) wraps to a huge distance.
+        let ahead = mark.wrapping_sub(self.consumer.consumed());
+        if ahead >= self.channels && ahead <= self.consumer.capacity() {
+            return ahead - ahead % self.channels;
+        }
+        self.speed = speed;
+        self.pending_speed = None;
+        self.control
+            .speed_ack
+            .store(self.seen_speed_gen, Ordering::Release);
+        usize::MAX
     }
 
     fn apply_flush(&mut self) {
@@ -209,6 +273,53 @@ mod tests {
         renderer.render(&mut out, Instant::now(), Duration::ZERO);
         assert_eq!(out, data);
         assert_eq!(clock.frames_played(), 5_000);
+    }
+
+    #[test]
+    fn speed_changes_apply_at_their_sample() {
+        let mut r = rig();
+        r.producer.push(&[0.1; 8]);
+        // What `AudioWriter::set_speed` publishes: 2x from here on.
+        r.control
+            .speed_mark
+            .store(r.producer.written(), Ordering::Relaxed);
+        r.control
+            .speed_bits
+            .store(Speed::new(2.0).to_bits(), Ordering::Relaxed);
+        r.control.speed_gen.store(1, Ordering::Release);
+        r.producer.push(&[0.2; 8]);
+        let mut out = [0.0f32; 16];
+        let t0 = Instant::now();
+        r.renderer.render(&mut out, t0, Duration::ZERO);
+        assert_eq!(r.clock.frames_played(), 8);
+        assert_eq!(r.control.speed_ack.load(Ordering::Acquire), 1);
+        // 4 frames at 1x and 4 at 2x: 12 ms of media at 1 kHz.
+        let pos = r.clock.position_at(t0 + Duration::from_secs(1));
+        assert!((pos.as_secs_f64() - 0.012).abs() < 1e-6, "{pos:?}");
+    }
+
+    #[test]
+    fn a_flush_applies_a_pending_speed_at_once() {
+        let mut r = rig();
+        r.producer.push(&[0.1; 8]);
+        r.control
+            .speed_mark
+            .store(r.producer.written(), Ordering::Relaxed);
+        r.control
+            .speed_bits
+            .store(Speed::new(0.5).to_bits(), Ordering::Relaxed);
+        r.control.speed_gen.store(1, Ordering::Release);
+        r.control
+            .flush_mark
+            .store(r.producer.written(), Ordering::Relaxed);
+        r.control.flush_gen.fetch_add(1, Ordering::Release);
+        r.producer.push(&[0.2; 4]);
+        let mut out = [0.0f32; 4];
+        let t0 = Instant::now();
+        r.renderer.render(&mut out, t0, Duration::ZERO);
+        assert_eq!(out, [0.2; 4]);
+        let pos = r.clock.position_at(t0 + Duration::from_secs(1));
+        assert!((pos.as_secs_f64() - 0.001).abs() < 1e-6, "{pos:?}");
     }
 
     #[test]

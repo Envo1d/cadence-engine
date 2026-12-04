@@ -34,6 +34,15 @@
 //! while playing, nothing while paused). Each new picture is also reported
 //! as [`PlayerEvent::FrameReady`].
 //!
+//! # Speed
+//!
+//! [`Player::set_speed`] plays faster or slower (0.25x to 4x) without
+//! changing the pitch: the audio thread time-stretches the sound
+//! (`engine_audio::TimeStretch`) and the clock counts each played sample
+//! at the speed it was stretched for, so video stays in sync. The change
+//! is heard once the audio already buffered for the device has played
+//! (about [`PlayerConfig::audio_buffer`]); without audio it is immediate.
+//!
 //! # Clocks
 //!
 //! With audio, the sound card is the master clock (`engine_sync::AudioClock`)
@@ -48,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use audio_output::{AudioOutput, OutputConfig, OutputError};
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
-use engine_core::{Rational, Timestamp};
+use engine_core::{Rational, Speed, Timestamp};
 use engine_media::{MediaType, StreamInfo};
 use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_sync::{AudioClock, SystemClock};
@@ -200,6 +209,7 @@ pub struct Player {
     events: VecDeque<PlayerEvent>,
     tolerance: Duration,
     volume: f32,
+    speed: Speed,
     /// When the audio output was first seen drained at the end.
     drained_at: Option<Instant>,
 }
@@ -291,6 +301,7 @@ impl Player {
             events,
             tolerance: config.frame_tolerance,
             volume: 1.0,
+            speed: Speed::ONE,
             drained_at: None,
         })
     }
@@ -412,7 +423,7 @@ impl Player {
         if self.output.is_none()
             && let Clock::Audio(_) = self.clock
         {
-            self.clock = Clock::System(SystemClock::new());
+            self.clock = Clock::System(self.system_clock(ts(Duration::ZERO), false));
         }
         // Back to the audio clock if an earlier end-of-audio switched away.
         if let (Some(o), Clock::System(_)) = (&self.output, &self.clock)
@@ -466,6 +477,44 @@ impl Player {
         self.volume
     }
 
+    /// Plays `speed` times as fast as normal (1.0) without changing the
+    /// pitch. Clamped to 0.25..=4.0 (and rounded to 1/65536); not-a-number
+    /// means 1.0. Works while paused too. See the module docs for when the
+    /// change is heard.
+    pub fn set_speed(&mut self, speed: f64) {
+        let speed = Speed::new(speed);
+        if speed == self.speed {
+            return;
+        }
+        self.speed = speed;
+        self.pipeline.set_speed(speed);
+        if let Clock::System(c) = &mut self.clock {
+            c.set_speed(speed, Instant::now());
+        }
+    }
+
+    /// The playback speed, as applied by [`set_speed`](Self::set_speed).
+    pub fn speed(&self) -> f64 {
+        self.speed.as_f64()
+    }
+
+    /// A running or paused system clock at `position`, at the current speed.
+    fn system_clock(&self, position: Timestamp, running: bool) -> SystemClock {
+        let now = Instant::now();
+        let mut c = SystemClock::new();
+        c.set_speed(self.speed, now);
+        c.set(position, now);
+        if running {
+            c.play(now);
+        }
+        c
+    }
+
+    /// Wall-clock time for `media` time to pass at the current speed.
+    fn real_time(&self, media: Duration) -> Duration {
+        media.div_f64(self.speed.as_f64())
+    }
+
     pub fn stats(&self) -> PlayerStats {
         PlayerStats {
             audio_underruns: self.output.as_ref().map_or(0, |o| o.stats().underruns),
@@ -508,12 +557,12 @@ impl Player {
             let now = i64::try_from(self.position().as_nanos()).unwrap_or(i64::MAX);
             let tol = i64::try_from(self.tolerance.as_nanos()).unwrap_or(0);
             let ns = u64::try_from(due.saturating_sub(now).saturating_sub(tol)).unwrap_or(0);
-            wait = wait.min(Duration::from_nanos(ns));
+            wait = wait.min(self.real_time(Duration::from_nanos(ns)));
         }
         // Near the end, wake when it is reached (not more often than every
         // 5 ms while the device drains its last samples).
         if let Some(end) = self.duration() {
-            let left = end.saturating_sub(self.position());
+            let left = self.real_time(end.saturating_sub(self.position()));
             wait = wait.min(left.max(Duration::from_millis(5)));
         }
         if let (Some(since), Clock::Audio(c)) = (self.drained_at, &self.clock) {
@@ -602,12 +651,8 @@ impl Player {
         let lost = self.output.as_ref().and_then(AudioOutput::poll_error);
         if let Some(e) = lost {
             // Continue on the system clock from where the sound stopped.
-            let mut c = SystemClock::new();
-            c.set(ts(self.position()), Instant::now());
-            if self.state == PlayerState::Playing {
-                c.play(Instant::now());
-            }
-            self.clock = Clock::System(c);
+            let running = self.state == PlayerState::Playing;
+            self.clock = Clock::System(self.system_clock(ts(self.position()), running));
             self.output = None;
             self.events.push_back(PlayerEvent::AudioLost(e.to_string()));
         }
@@ -620,10 +665,7 @@ impl Player {
         if let Clock::Audio(c) = &self.clock {
             if audio_done && !video_done {
                 // Audio is over but video continues: keep time on the system clock.
-                let mut s = SystemClock::new();
-                s.set(c.position(), Instant::now());
-                s.play(Instant::now());
-                self.clock = Clock::System(s);
+                self.clock = Clock::System(self.system_clock(c.position(), true));
                 return;
             }
             if audio_done && video_done {

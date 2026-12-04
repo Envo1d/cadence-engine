@@ -422,3 +422,69 @@ fn frame_ready_events_merge() {
     assert_eq!(seen.first(), Some(&Some(Duration::ZERO)));
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
 }
+
+#[test]
+fn speed_is_clamped_and_shortens_playback() {
+    let mut p = open("h264-aac.mp4");
+    assert_eq!(p.speed(), 1.0);
+    p.set_speed(10.0);
+    assert_eq!(p.speed(), 4.0);
+    p.set_speed(f64::NAN);
+    assert_eq!(p.speed(), 1.0);
+    p.set_speed(2.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    p.set_waker(Some(std::sync::Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    let start = Instant::now();
+    assert!(p.play().is_ok());
+    // Paced by the waker and next_wakeup, as a host that redraws on
+    // demand would be: the frames still keep up with the faster clock.
+    let deadline = start + Duration::from_secs(5);
+    let mut max_lag = 0f64;
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline);
+        p.update();
+        if p.current_frame().is_some() {
+            let lag = p.position().as_secs_f64() - frame_secs(&p);
+            assert!(lag > -0.01, "frame ahead of clock by {lag}");
+            max_lag = max_lag.max(lag);
+        }
+        if let Some(wait) = p.next_wakeup() {
+            let _ = rx.recv_timeout(wait);
+        }
+    }
+    // One frame interval (40 ms of media) plus 2x the scheduling slack.
+    assert!(max_lag < 0.04 + 0.06, "max lag {max_lag}");
+    let took = start.elapsed();
+    // One second of media at 2x.
+    assert!(
+        took >= Duration::from_millis(480) && took < Duration::from_millis(800),
+        "{took:?}"
+    );
+    assert_eq!(p.position(), Duration::from_secs(1));
+}
+
+#[test]
+fn changing_speed_while_playing_keeps_the_position() {
+    let mut p = open("h264-aac.mp4");
+    assert!(p.play().is_ok());
+    run_until(&mut p, |p| p.position() >= Duration::from_millis(200));
+    let before = p.position();
+    p.set_speed(0.5);
+    let after = p.position();
+    assert!(
+        after.abs_diff(before) < Duration::from_millis(5),
+        "{before:?} -> {after:?}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let moved = p.position() - after;
+    assert!(
+        moved >= Duration::from_millis(45) && moved < Duration::from_millis(70),
+        "{moved:?} in 100 ms at 0.5x"
+    );
+    // Pausing and resuming keeps the speed.
+    assert!(p.pause().is_ok());
+    assert!(p.play().is_ok());
+    assert_eq!(p.speed(), 0.5);
+}
