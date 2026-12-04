@@ -21,5 +21,10 @@ engine-player.workspace = true
 platform-windows.workspace = true
 video-renderer.workspace = true
 
+[dev-dependencies]
+engine-audio.workspace = true
+engine-demux.workspace = true
+engine-pipeline.workspace = true
+
 [lints]
 workspace = true

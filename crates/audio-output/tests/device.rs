@@ -84,3 +84,43 @@ fn pause_freezes_and_seek_while_paused_moves_clock() {
     assert!((pos - 42.0).abs() < 1e-9, "{pos}");
     assert_eq!(w.queued(), w.capacity() - w.free());
 }
+
+/// The clock never steps back, also during the first callbacks after a
+/// start, when WASAPI's reported latency is still settling.
+#[test]
+fn clock_never_moves_back_after_play() {
+    let Some((mut out, mut w)) = open() else {
+        return;
+    };
+    let f = out.format();
+    let total = f.sample_rate as usize * usize::from(f.channels) / 2; // 500 ms
+    let silence = vec![0.0f32; total];
+    let mut written = w.write(&silence);
+    assert!(out.play().is_ok());
+    let clock = out.clock();
+    let start = Instant::now();
+    let mut last = 0.0f64;
+    let mut worst = 0.0f64;
+    let mut samples = 0;
+    while start.elapsed() < Duration::from_millis(400) {
+        if written < total {
+            written += w.write(&silence[written..]);
+        }
+        let pos = clock.position().as_secs_f64();
+        worst = worst.max(last - pos);
+        last = pos;
+        samples += 1;
+        std::hint::spin_loop();
+    }
+    println!(
+        "{samples} reads, largest step back {:.3} ms, latency {:?}",
+        worst * 1e3,
+        clock.latency()
+    );
+    // A reader that reads the old state just before a callback publishes
+    // can be ahead of the new state by the few microseconds the callback
+    // took; anything under one sample period is noise.
+    let sample = 1.0 / f64::from(f.sample_rate);
+    assert!(worst < sample, "clock moved back by {:.3} ms", worst * 1e3);
+    assert!(last > 0.2, "clock at {last} s after 400 ms");
+}

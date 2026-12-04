@@ -7,10 +7,12 @@
 //!
 //! Because the index is complete up front, this demuxer reads `moov` into
 //! memory once, flattens each sample table into a `Vec<Sample>`, and then
-//! serves packets by seeking straight to their offsets. Seeking is a binary
+//! serves packets by seeking straight to their offsets. Fragmented files
+//! (`moof` boxes after `moov`) are merged into the same tables on open. Seeking is a binary
 //! search over that table; no scanning of media data is ever needed.
 
 mod boxes;
+mod fragment;
 mod meta;
 mod track;
 
@@ -54,10 +56,12 @@ impl Mp4Demuxer {
     pub(crate) fn open(mut source: Box<dyn MediaSource>) -> Result<Self> {
         let file_len = source.byte_len();
         let mut moov: Option<Vec<u8>> = None;
+        // Movie fragments with the file offset of each box.
+        let mut moofs: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut pos = 0u64;
         source.seek(SeekFrom::Start(0))?;
 
-        // Walk the top-level boxes, reading only `moov`.
+        // Walk the top-level boxes, reading only `moov` and `moof`.
         loop {
             if file_len.is_some_and(|l| pos + 8 > l) {
                 break;
@@ -87,7 +91,11 @@ impl Mp4Demuxer {
                     moov = Some(source.read_vec(body)?);
                 }
                 b"moof" => {
-                    return Err(DemuxError::unsupported(FMT, "fragmented MP4 (moof)"));
+                    let body = size - header;
+                    if body > MAX_MOOV_SIZE {
+                        return Err(DemuxError::invalid(FMT, "moof box is implausibly large"));
+                    }
+                    moofs.push((pos, source.read_vec(body)?));
                 }
                 _ => {}
             }
@@ -97,9 +105,10 @@ impl Mp4Demuxer {
             };
         }
         let moov = moov.ok_or_else(|| DemuxError::invalid(FMT, "no moov box"))?;
-        if find(&moov, b"mvex")?.is_some() {
-            return Err(DemuxError::unsupported(FMT, "fragmented MP4 (mvex)"));
-        }
+        let mvex = find(&moov, b"mvex")?
+            .map(fragment::parse_mvex)
+            .transpose()?;
+        let fragmented = mvex.is_some();
 
         let (movie_timescale, movie_duration) = match find(&moov, b"mvhd")? {
             Some(mvhd) => {
@@ -119,10 +128,23 @@ impl Mp4Demuxer {
         for b in Boxes::new(&moov) {
             let (kind, payload) = b?;
             if &kind == b"trak"
-                && let Some(t) = track::parse_trak(payload, tracks.len(), movie_timescale)?
+                && let Some(t) =
+                    track::parse_trak(payload, tracks.len(), movie_timescale, fragmented)?
             {
                 tracks.push(t);
             }
+        }
+        let mut fragment_duration = None;
+        if let Some((trex, mehd)) = &mvex {
+            for (start, moof) in &moofs {
+                fragment::append_moof(moof, *start, trex, &mut tracks)?;
+            }
+            tracks.retain(|t| !t.samples.is_empty());
+            for (i, t) in tracks.iter_mut().enumerate() {
+                t.info.index = i;
+                t.finish();
+            }
+            fragment_duration = *mehd;
         }
         if tracks.is_empty() {
             return Err(DemuxError::invalid(FMT, "no playable tracks"));
@@ -130,6 +152,13 @@ impl Mp4Demuxer {
         mark_defaults(&mut tracks);
 
         let tags = meta::parse_movie_tags(&moov)?;
+        // In a fragmented file `mvhd` covers only the samples in `moov`;
+        // `mehd` (when the writer knew it) gives the whole duration.
+        let movie_duration = if fragmented {
+            fragment_duration.unwrap_or(0)
+        } else {
+            movie_duration
+        };
         let duration = Rational::per_second(u64::from(movie_timescale))
             .filter(|_| movie_duration > 0 && movie_duration != u64::from(u32::MAX))
             .and_then(|tb| tb.ticks_to_duration(i64::try_from(movie_duration).ok()?))

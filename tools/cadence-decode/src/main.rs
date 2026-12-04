@@ -143,8 +143,9 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             let _ = idx;
             a_stats.packets += 1;
             let t = Instant::now();
-            if dec.send_packet(&p).is_err() {
+            if let Err(e) = dec.send_packet(&p) {
                 a_stats.errors += 1;
+                eprintln!("audio packet error: {e}");
             }
             while let Some(f) = dec.receive_frame()? {
                 a_stats.frames += 1;

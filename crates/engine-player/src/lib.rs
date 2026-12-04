@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use audio_output::{AudioOutput, OutputConfig, OutputError};
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
-use engine_core::{Rational, Speed, Timestamp};
+use engine_core::{Rational, Rotation, Speed, Timestamp};
 use engine_media::{MediaType, StreamInfo};
 use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_sync::{AudioClock, SystemClock};
@@ -359,14 +359,25 @@ impl Player {
             })
     }
 
-    /// Width / height of the displayed picture: the container's display
-    /// size if it declares one (anamorphic video), otherwise the pixel size.
+    /// How the picture must be turned to be shown upright, as the container
+    /// declares it (portrait video from phones). [`video_size`](Self::video_size)
+    /// and the frames are not turned; renderers and converters take this.
+    pub fn video_rotation(&self) -> Rotation {
+        self.video_stream()
+            .and_then(|s| s.codec.video())
+            .map_or(Rotation::None, |v| v.rotation)
+    }
+
+    /// Width / height of the picture as shown: the container's display
+    /// size if it declares one (anamorphic video), otherwise the pixel size,
+    /// turned by [`video_rotation`](Self::video_rotation).
     pub fn display_aspect(&self) -> Option<f64> {
         let declared = self
             .video_stream()
             .and_then(|s| s.codec.video())
             .and_then(|v| Some((v.display_width?, v.display_height?)));
-        let (w, h) = declared.or_else(|| self.video_size())?;
+        let size = declared.or_else(|| self.video_size())?;
+        let (w, h) = self.video_rotation().apply(size);
         (w > 0 && h > 0).then(|| f64::from(w) / f64::from(h))
     }
 
@@ -448,7 +459,10 @@ impl Player {
     /// Relative seek, e.g. `seek_by(5.0)` or `seek_by(-5.0)` seconds.
     pub fn seek_by(&mut self, seconds: f64) {
         let target = (self.position().as_secs_f64() + seconds).max(0.0);
-        self.seek(Duration::from_secs_f64(target));
+        // Only an infinite offset fails to convert: go to the end.
+        let target = Duration::try_from_secs_f64(target)
+            .unwrap_or_else(|_| self.duration().unwrap_or_default());
+        self.seek(target);
     }
 
     /// The media time being presented now.

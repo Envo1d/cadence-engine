@@ -13,7 +13,8 @@
 mod bgra;
 mod semiplanar;
 
-pub use bgra::{ColorMatrix, to_bgra};
+pub use bgra::{ColorMatrix, rotate_bgra, to_bgra};
+pub use engine_core::Rotation;
 pub use semiplanar::{SemiPlanar, to_semi_planar};
 
 use std::any::Any;

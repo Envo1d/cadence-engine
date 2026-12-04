@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use engine_core::Rational;
 use engine_media::{
-    AudioParams, CodecId, CodecParameters, MediaParams, MediaType, PcmEncoding, StreamInfo,
-    VideoParams,
+    AudioParams, CodecId, CodecParameters, MediaParams, MediaType, PcmEncoding, Rotation,
+    StreamInfo, VideoParams,
 };
 
 use super::boxes::{Boxes, FMT, FourCc, find, fourcc_str, full_box};
@@ -14,7 +14,7 @@ use crate::{DemuxError, Result};
 
 /// Upper bound on samples per track. A 24-hour 60 fps video has ~5.2 M
 /// samples; anything far beyond this is a corrupt or hostile file.
-const MAX_SAMPLES: u64 = 50_000_000;
+pub(super) const MAX_SAMPLES: u64 = 50_000_000;
 
 /// One sample (= one packet) of a track, fully resolved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,22 @@ pub(super) struct Sample {
 pub(super) struct Track {
     pub(super) info: StreamInfo,
     pub(super) samples: Vec<Sample>,
+    timing: Timing,
+}
+
+/// What `Track::finish` needs to derive the stream information again after
+/// movie fragments added samples.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    track_id: u32,
+    timescale: u32,
+    edit: Edit,
+    /// `mdhd` duration, in media ticks.
+    media_duration: u64,
+    /// Samples listed in `moov`; the ones after came from fragments.
+    indexed: usize,
+    /// The sample description gave a bit rate; do not estimate one.
+    bit_rate_known: bool,
 }
 
 struct SampleDescription {
@@ -41,7 +57,14 @@ struct SampleDescription {
 
 /// Parses one `trak`. Returns `Ok(None)` for tracks without samples or with
 /// an unusable timescale, which are skipped rather than failing the file.
-pub(super) fn parse_trak(trak: &[u8], index: usize, movie_timescale: u32) -> Result<Option<Track>> {
+/// In a `fragmented` file (`moov` has `mvex`) a track without samples is
+/// kept: its samples come from the movie fragments.
+pub(super) fn parse_trak(
+    trak: &[u8],
+    index: usize,
+    movie_timescale: u32,
+    fragmented: bool,
+) -> Result<Option<Track>> {
     let tkhd = find(trak, b"tkhd")?.ok_or_else(|| DemuxError::invalid(FMT, "trak without tkhd"))?;
     let (v, _flags, mut r) = full_box(tkhd)?;
     let track_id = if v == 1 {
@@ -51,6 +74,11 @@ pub(super) fn parse_trak(trak: &[u8], index: usize, movie_timescale: u32) -> Res
         r.skip(8)?;
         r.u32_be()?
     };
+    // reserved, duration, reserved, layer, alternate group, volume, reserved
+    let rotation = r
+        .skip(if v == 1 { 28 } else { 24 })
+        .and_then(|()| matrix_rotation(&mut r))
+        .unwrap_or_default();
 
     let mdia = find(trak, b"mdia")?.ok_or_else(|| DemuxError::invalid(FMT, "trak without mdia"))?;
     let mdhd = find(mdia, b"mdhd")?.ok_or_else(|| DemuxError::invalid(FMT, "mdia without mdhd"))?;
@@ -85,7 +113,10 @@ pub(super) fn parse_trak(trak: &[u8], index: usize, movie_timescale: u32) -> Res
         .ok_or_else(|| DemuxError::invalid(FMT, "track without stbl"))?;
 
     let stsd = find(stbl, b"stsd")?.ok_or_else(|| DemuxError::invalid(FMT, "stbl without stsd"))?;
-    let desc = parse_stsd(stsd)?;
+    let mut desc = parse_stsd(stsd)?;
+    if let MediaParams::Video(v) = &mut desc.codec.params {
+        v.rotation = rotation;
+    }
 
     let edit = match find(trak, b"edts")?
         .map(|e| find(e, b"elst"))
@@ -98,47 +129,150 @@ pub(super) fn parse_trak(trak: &[u8], index: usize, movie_timescale: u32) -> Res
     let edit_shift = edit.shift;
 
     let samples = build_samples(stbl, &desc, edit_shift)?;
-    if samples.is_empty() {
+    // In a fragmented file the samples may all live in `moof` boxes.
+    if samples.is_empty() && !fragmented {
         return Ok(None);
     }
 
-    let mut codec = desc.codec;
-    let total_bytes: u64 = samples.iter().map(|s| u64::from(s.size)).sum();
-    let span: u64 = samples.iter().map(|s| u64::from(s.duration)).sum();
-    // The edit list, when present, defines the presented duration (it trims
-    // e.g. AAC encoder priming); otherwise use the media header, then the
-    // sum of sample durations.
-    let duration = if let Some(d) = edit.presented {
-        d
-    } else if media_duration > 0 && media_duration != u64::from(u32::MAX) {
-        media_duration
-    } else {
-        span
-    };
-    if codec.bit_rate.is_none() && duration > 0 {
-        codec.bit_rate = Some(
-            (u128::from(total_bytes) * 8 * u128::from(timescale) / u128::from(duration)) as u64,
-        );
-    }
-
+    let codec = desc.codec;
     let media_type = match (&codec.codec, &handler) {
         (CodecId::Unknown(_), b"vide") => MediaType::Video,
         (CodecId::Unknown(_), b"soun") => MediaType::Audio,
         (CodecId::Unknown(_), b"sbtl" | b"subt" | b"text" | b"clcp") => MediaType::Subtitle,
         (c, _) => c.media_type(),
     };
+    let timing = Timing {
+        track_id,
+        timescale,
+        edit,
+        media_duration,
+        indexed: samples.len(),
+        bit_rate_known: codec.bit_rate.is_some(),
+    };
 
     let mut info = StreamInfo::new(index, codec, time_base);
     info.container_id = u64::from(track_id);
     info.media_type = media_type;
-    info.start_time = samples.iter().map(|s| s.pts).min();
-    info.duration = i64::try_from(duration).ok();
-    info.packet_count = Some(samples.len() as u64);
     info.language = language;
-    if media_type == MediaType::Video && span > 0 {
-        info.frame_rate = Rational::new(samples.len() as u64 * u64::from(timescale), span);
+    let mut track = Track {
+        info,
+        samples,
+        timing,
+    };
+    track.finish();
+    Ok(Some(track))
+}
+
+impl Track {
+    pub(super) fn track_id(&self) -> u32 {
+        self.timing.track_id
     }
-    Ok(Some(Track { info, samples }))
+
+    /// Decode time, in media ticks before the edit shift, right after the
+    /// last sample: where a fragment without `tfdt` continues.
+    pub(super) fn next_decode_time(&self) -> i64 {
+        self.samples.last().map_or(0, |s| {
+            s.dts - self.timing.edit.shift + i64::from(s.duration)
+        })
+    }
+
+    /// Appends a sample read from a movie fragment. `decode_time` is in
+    /// media ticks before the edit shift, as `tfdt` stores it.
+    pub(super) fn push_fragment_sample(
+        &mut self,
+        offset: u64,
+        size: u32,
+        duration: u32,
+        decode_time: i64,
+        composition_offset: i32,
+        keyframe: bool,
+    ) -> Result<()> {
+        if self.samples.len() as u64 >= MAX_SAMPLES {
+            return Err(DemuxError::invalid(
+                FMT,
+                "too many samples in movie fragments",
+            ));
+        }
+        let dts = decode_time
+            .checked_add(self.timing.edit.shift)
+            .ok_or_else(|| DemuxError::invalid(FMT, "fragment decode time overflows"))?;
+        self.samples.push(Sample {
+            offset,
+            size,
+            duration,
+            dts,
+            pts: dts + i64::from(composition_offset),
+            keyframe,
+        });
+        Ok(())
+    }
+
+    /// Fills in what the stream information derives from the sample table:
+    /// start, duration, packet count, frame rate and average bit rate.
+    /// Called again after movie fragments added samples.
+    pub(super) fn finish(&mut self) {
+        let t = self.timing;
+        let samples = &self.samples;
+        let span_of = |s: &[Sample]| s.iter().map(|s| u64::from(s.duration)).sum::<u64>();
+        let span = span_of(samples);
+        let total_bytes: u64 = samples.iter().map(|s| u64::from(s.size)).sum();
+        let skip = t.edit.skip;
+        let duration = if samples.len() == t.indexed {
+            // The edit list, when present, defines the presented duration
+            // (it trims e.g. AAC encoder priming); otherwise use the media
+            // header, then the sum of sample durations.
+            if let Some(d) = t.edit.presented {
+                d
+            } else if t.media_duration > 0 && t.media_duration != u64::from(u32::MAX) {
+                t.media_duration
+            } else {
+                span.saturating_sub(skip)
+            }
+        } else {
+            // Fragments added samples, so the media header only covers the
+            // samples in `moov` (FFmpeg writes exactly that). Trust an edit
+            // only if it reaches beyond them, i.e. was written knowing the
+            // fragments; otherwise count the samples.
+            let indexed = span_of(&samples[..t.indexed]).saturating_sub(skip);
+            t.edit
+                .presented
+                .filter(|&d| d > indexed)
+                .unwrap_or(span.saturating_sub(skip))
+        };
+
+        let info = &mut self.info;
+        if !t.bit_rate_known {
+            info.codec.bit_rate = (duration > 0).then(|| {
+                (u128::from(total_bytes) * 8 * u128::from(t.timescale) / u128::from(duration))
+                    as u64
+            });
+        }
+        info.start_time = samples.iter().map(|s| s.pts).min();
+        info.duration = i64::try_from(duration).ok();
+        info.packet_count = Some(samples.len() as u64);
+        if info.media_type == MediaType::Video && span > 0 {
+            info.frame_rate = Rational::new(samples.len() as u64 * u64::from(t.timescale), span);
+        }
+    }
+}
+
+/// The rotation a track header's transformation matrix describes. The
+/// matrix maps a point as `x' = a·x + c·y + tx`, `y' = b·x + d·y + ty`
+/// (16.16 fixed point; y points down), so a quarter turn clockwise is
+/// `a = d = 0, b = 1, c = -1`. Scaling is ignored; mirrored and other
+/// matrices give no rotation.
+fn matrix_rotation(r: &mut SliceReader<'_>) -> Result<Rotation> {
+    let a = r.i32_be()?;
+    let b = r.i32_be()?;
+    r.skip(4)?; // u
+    let c = r.i32_be()?;
+    let d = r.i32_be()?;
+    Ok(match (a.signum(), b.signum(), c.signum(), d.signum()) {
+        (-1, 0, 0, -1) => Rotation::Cw180,
+        (0, 1, -1, 0) => Rotation::Cw90,
+        (0, -1, 1, 0) => Rotation::Cw270,
+        _ => Rotation::None,
+    })
 }
 
 /// ISO-639-2/T code packed as three 5-bit letters offset by 0x60.
@@ -157,6 +291,8 @@ struct Edit {
     shift: i64,
     /// Presented duration of the first media segment, in media ticks.
     presented: Option<u64>,
+    /// Media ticks the edit skips at the start (its `media_time`).
+    skip: u64,
 }
 
 /// Interprets the edit list.
@@ -188,12 +324,14 @@ fn parse_elst(elst: &[u8], movie_timescale: u32, media_timescale: u32) -> Result
             return Ok(Edit {
                 shift: delay - media_time,
                 presented: to_media(seg_duration).filter(|&d| d > 0),
+                skip: u64::try_from(media_time).unwrap_or(0),
             });
         }
     }
     Ok(Edit {
         shift: delay,
         presented: None,
+        skip: 0,
     })
 }
 
@@ -277,6 +415,7 @@ fn parse_visual_entry(entry: &[u8], codec_id: CodecId, tag: String) -> Result<Sa
         height,
         display_width: None,
         display_height: None,
+        rotation: Rotation::None,
     };
     for b in Boxes::new(children) {
         let (k, payload) = b?;
@@ -860,5 +999,29 @@ mod tests {
     fn count_check_rejects_overrun() {
         assert!(check_count(1_000_000, 16, 4).is_err());
         assert!(check_count(4, 16, 4).is_ok());
+    }
+
+    fn rotation(m: [i32; 4]) -> Rotation {
+        let [a, b, c, d] = m;
+        let mut bytes = Vec::new();
+        for v in [a, b, 0, c, d] {
+            bytes.extend_from_slice(&v.to_be_bytes());
+        }
+        matrix_rotation(&mut SliceReader::new(&bytes, FMT)).unwrap_or_default()
+    }
+
+    #[test]
+    fn track_matrix_rotations() {
+        const ONE: i32 = 0x1_0000;
+        assert_eq!(rotation([ONE, 0, 0, ONE]), Rotation::None);
+        // iPhone portrait.
+        assert_eq!(rotation([0, ONE, -ONE, 0]), Rotation::Cw90);
+        assert_eq!(rotation([-ONE, 0, 0, -ONE]), Rotation::Cw180);
+        assert_eq!(rotation([0, -ONE, ONE, 0]), Rotation::Cw270);
+        // Scaled the same way: still a quarter turn.
+        assert_eq!(rotation([0, 2 * ONE, -2 * ONE, 0]), Rotation::Cw90);
+        // Mirrored: not a rotation.
+        assert_eq!(rotation([-ONE, 0, 0, ONE]), Rotation::None);
+        assert_eq!(rotation([0, ONE, ONE, 0]), Rotation::None);
     }
 }

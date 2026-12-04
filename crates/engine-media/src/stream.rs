@@ -20,6 +20,10 @@ pub enum ContainerFormat {
     Ogg,
     /// Native FLAC (`.flac`).
     Flac,
+    /// Raw MPEG audio frames (`.mp3`, `.mp2`), optionally with ID3 tags.
+    Mp3,
+    /// Raw AAC in ADTS frames (`.aac`).
+    Adts,
 }
 
 impl ContainerFormat {
@@ -31,6 +35,8 @@ impl ContainerFormat {
             Self::WebM => "WebM",
             Self::Ogg => "Ogg",
             Self::Flac => "FLAC",
+            Self::Mp3 => "MPEG audio",
+            Self::Adts => "ADTS",
         }
     }
 }
@@ -74,7 +80,12 @@ pub struct StreamInfo {
     pub media_type: MediaType,
     pub codec: CodecParameters,
     pub time_base: Rational,
+    /// Timestamp of the earliest packet. Negative when the stream starts
+    /// with encoder priming (AAC, MP3) that is decoded but not presented.
     pub start_time: Option<i64>,
+    /// Presented length: from where presentation begins (`start_time`, or
+    /// zero when that is negative) to the end of the real content. Encoder
+    /// padding after the end is not counted.
     pub duration: Option<i64>,
     /// Number of packets (samples, in MP4 terms), when the container records it.
     pub packet_count: Option<u64>,
@@ -111,5 +122,14 @@ impl StreamInfo {
     pub fn duration_as(&self) -> Option<std::time::Duration> {
         self.duration
             .and_then(|d| self.time_base.ticks_to_duration(d))
+    }
+
+    /// Where the presented content ends: the start of presentation plus
+    /// [`duration`](Self::duration). Decoded samples after it are encoder
+    /// padding.
+    pub fn end_as(&self) -> Option<std::time::Duration> {
+        let start = self.start_time.unwrap_or(0).max(0);
+        self.duration
+            .and_then(|d| self.time_base.ticks_to_duration(start.saturating_add(d)))
     }
 }

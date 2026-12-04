@@ -5,7 +5,7 @@
 //! available. It samples the nearest source pixel, so downscaling aliases;
 //! the GPU path (the platform video processor) filters properly.
 
-use crate::{PixelFormat, VideoFrame};
+use crate::{PixelFormat, Rotation, VideoFrame};
 
 /// YCbCr to RGB conversion matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,11 +114,64 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+/// Turns `width` x `height` BGRA pixels (rows of `width * 4` bytes) by
+/// `rotation`. The result is `rotation.apply((width, height))` pixels.
+/// Errors if `data` is not exactly that many pixels.
+pub fn rotate_bgra(
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    rotation: Rotation,
+) -> Result<Vec<u8>, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(data.len()) {
+        return Err(format!(
+            "{} bytes are not {width}x{height} BGRA pixels",
+            data.len()
+        ));
+    }
+    if rotation == Rotation::None {
+        return Ok(data);
+    }
+    let (src, _) = data.as_chunks::<4>();
+    let mut out = vec![0u8; data.len()];
+    let (dst, _) = out.as_chunks_mut::<4>();
+    // Source pixel (x, y) lands at (x', y') in a picture `h` wide for a
+    // quarter turn, `w` wide for a half turn.
+    let target = |x: usize, y: usize| match rotation {
+        Rotation::Cw90 => x * h + (h - 1 - y),
+        Rotation::Cw270 => (w - 1 - x) * h + y,
+        _ => (h - 1 - y) * w + (w - 1 - x),
+    };
+    for (y, row) in src.chunks_exact(w).enumerate() {
+        for (x, px) in row.iter().enumerate() {
+            dst[target(x, y)] = *px;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{FrameData, Plane};
     use engine_core::Rational;
+
+    #[test]
+    fn rotation_moves_corners() {
+        // 3x2 pixels numbered 0..6 in the blue byte.
+        let data: Vec<u8> = (0..6u8).flat_map(|i| [i, 0, 0, 255]).collect();
+        let blue = |d: Vec<u8>| -> Vec<u8> { d.as_chunks::<4>().0.iter().map(|p| p[0]).collect() };
+        let turn = |r| rotate_bgra(data.clone(), 3, 2, r).map(blue);
+        // 0 1 2      3 0      5 4 3      2 5
+        // 3 4 5  ->  4 1  ;   2 1 0  ;   1 4
+        //            5 2                 0 3
+        assert_eq!(turn(Rotation::None), Ok(vec![0, 1, 2, 3, 4, 5]));
+        assert_eq!(turn(Rotation::Cw90), Ok(vec![3, 0, 4, 1, 5, 2]));
+        assert_eq!(turn(Rotation::Cw180), Ok(vec![5, 4, 3, 2, 1, 0]));
+        assert_eq!(turn(Rotation::Cw270), Ok(vec![2, 5, 1, 4, 0, 3]));
+        assert!(rotate_bgra(vec![0; 20], 3, 2, Rotation::Cw90).is_err());
+    }
 
     /// A flat frame of 8-bit studio values `y`, `cb`, `cr`, stored in the
     /// format's own depth and layout (with row padding).

@@ -1,4 +1,5 @@
-//! Opus decoding through the pure-Rust `opus-decoder` crate.
+//! Opus decoding through the pure-Rust `opus-rs` crate, a port of libopus
+//! (its output matches libopus to float rounding).
 //!
 //! The stream header comes from the extra data: an Ogg-style `OpusHead`
 //! (Matroska's CodecPrivate, and the Ogg demuxer) or an MP4 `dOps` box,
@@ -15,7 +16,8 @@ use std::collections::VecDeque;
 use engine_audio::AudioFrame;
 use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
-use opus_decoder::{OpusDecoder, OpusError, OpusMultistreamDecoder};
+use opus_rs::OpusDecoder;
+use opus_rs::multistream::{ChannelMappingTable, MultistreamDecoder};
 
 use crate::vorbis::wave_order;
 use crate::{
@@ -32,7 +34,7 @@ pub struct OpusBackend;
 
 impl DecoderBackend for OpusBackend {
     fn name(&self) -> &'static str {
-        "opus-decoder"
+        "opus-rs"
     }
     fn kind(&self) -> BackendKind {
         BackendKind::Software
@@ -48,31 +50,26 @@ impl DecoderBackend for OpusBackend {
             .ok_or_else(|| DecodeError::InvalidData("Opus without a header".into()))?;
         let head = OpusHead::parse(extra)?;
         let channels = usize::from(head.channels);
-        let inner = match &head.mapping {
-            None => Inner::Single(Box::new(
-                OpusDecoder::new(RATE, channels).map_err(opus_error)?,
-            )),
+        let table = match &head.mapping {
+            None => None,
             Some(m) => {
                 // Mapping family 1 lists channels in Vorbis order; reorder
                 // the table itself so the decoder writes WAVE order.
                 let order = wave_order(head.channels).ok_or_else(|| {
                     DecodeError::Unsupported(format!("Opus with {} channels", head.channels))
                 })?;
-                let mapping: Vec<u8> = order.iter().map(|&i| m.table[i]).collect();
-                Inner::Multi(
-                    OpusMultistreamDecoder::new(
-                        RATE,
-                        channels,
-                        usize::from(m.streams),
-                        usize::from(m.coupled),
-                        &mapping,
-                    )
-                    .map_err(opus_error)?,
-                )
+                Some(ChannelMappingTable {
+                    channels: head.channels,
+                    stream_count: m.streams,
+                    coupled_count: m.coupled,
+                    mapping: order.iter().map(|&i| m.table[i]).collect(),
+                })
             }
         };
+        let inner = Inner::new(channels, table.as_ref())?;
         Ok(Box::new(OpusStreamDecoder {
             inner,
+            table,
             channels: head.channels,
             gain: head.linear_gain(),
             pre_skip: i64::from(head.pre_skip),
@@ -85,11 +82,24 @@ impl DecoderBackend for OpusBackend {
 
 enum Inner {
     Single(Box<OpusDecoder>),
-    Multi(OpusMultistreamDecoder),
+    Multi(Box<MultistreamDecoder>),
+}
+
+impl Inner {
+    fn new(channels: usize, table: Option<&ChannelMappingTable>) -> Result<Self> {
+        let rate = RATE as i32;
+        match table {
+            None => OpusDecoder::new(rate, channels).map(|d| Self::Single(Box::new(d))),
+            Some(t) => MultistreamDecoder::new(rate, t.clone()).map(|d| Self::Multi(Box::new(d))),
+        }
+        .map_err(opus_error)
+    }
 }
 
 struct OpusStreamDecoder {
     inner: Inner,
+    /// The multistream layout, kept to rebuild the decoder on `flush`.
+    table: Option<ChannelMappingTable>,
     channels: u8,
     /// Output gain from the header, as a factor (1.0 for almost all files).
     gain: f32,
@@ -116,8 +126,8 @@ impl AudioDecoder for OpusStreamDecoder {
             return Ok(());
         }
         let frames = match &mut self.inner {
-            Inner::Single(d) => d.decode_float(&packet.data, &mut self.buffer, false),
-            Inner::Multi(d) => d.decode_float(&packet.data, &mut self.buffer, false),
+            Inner::Single(d) => d.decode(&packet.data, MAX_FRAMES, &mut self.buffer),
+            Inner::Multi(d) => d.decode(&packet.data, MAX_FRAMES, &mut self.buffer),
         }
         .map_err(opus_error)?;
         let padding = (packet.discard_padding.as_secs_f64() * f64::from(RATE)).round() as usize;
@@ -158,20 +168,18 @@ impl AudioDecoder for OpusStreamDecoder {
     }
 
     fn flush(&mut self) {
-        match &mut self.inner {
-            Inner::Single(d) => d.reset(),
-            Inner::Multi(d) => d.reset(),
+        // The decoders have no reset; a new one is cheap and the layout
+        // was valid when the stream was opened.
+        if let Ok(inner) = Inner::new(usize::from(self.channels), self.table.as_ref()) {
+            self.inner = inner;
         }
         self.clock.reset();
         self.out.clear();
     }
 }
 
-fn opus_error(e: OpusError) -> DecodeError {
-    match e {
-        OpusError::InvalidArgument(what) => DecodeError::Unsupported(format!("Opus: {what}")),
-        e => DecodeError::InvalidData(format!("Opus: {e}")),
-    }
+fn opus_error(e: &'static str) -> DecodeError {
+    DecodeError::InvalidData(format!("Opus: {e}"))
 }
 
 /// The Opus identification header (RFC 7845 §5.1).

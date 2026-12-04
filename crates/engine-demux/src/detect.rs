@@ -29,7 +29,8 @@ pub fn detect_format(header: &[u8]) -> Option<ContainerFormat> {
             return Some(ContainerFormat::Mp4);
         }
     }
-    None
+    // Raw MPEG audio or ADTS: a frame header (confirmed by the demuxer).
+    crate::elementary::sniff(header)
 }
 
 #[cfg(test)]

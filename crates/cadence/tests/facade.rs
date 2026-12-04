@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cadence::{AudioMode, HardwarePolicy, Player, PlayerConfig, PlayerState};
+use cadence::{AudioMode, HardwarePolicy, Player, PlayerConfig, PlayerState, Rotation};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -90,10 +90,10 @@ fn bgra_conversion_gpu_matches_cpu() {
     let mut gpu = FrameConverter::new(&p);
     let mut cpu = FrameConverter::cpu_only();
     let a = gpu
-        .convert(&frame, None, (1000, 1000))
+        .convert(&frame, None, Rotation::None, (1000, 1000))
         .unwrap_or_else(|e| panic!("{e}"));
     let b = cpu
-        .convert(&frame, None, (1000, 1000))
+        .convert(&frame, None, Rotation::None, (1000, 1000))
         .unwrap_or_else(|e| panic!("{e}"));
     // Native size: no upscaling.
     assert_eq!((a.width, a.height), (64, 48));
@@ -124,7 +124,7 @@ fn bgra_conversion_gpu_matches_cpu() {
     assert!(mean < 16.0, "mean difference {mean}");
     // Downscaled output keeps the aspect.
     let small = gpu
-        .convert(&frame, None, (32, 100))
+        .convert(&frame, None, Rotation::None, (32, 100))
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((small.width, small.height), (32, 24));
     assert_eq!(small.data.len(), 32 * 24 * 4);
@@ -225,4 +225,60 @@ fn plays_prores_to_the_end() {
     };
     assert_eq!(decoder.backend, "oxideav-prores");
     assert_eq!((decoder.frames, decoder.errors), (5, 0));
+}
+
+/// Portrait video stored as landscape frames with a display rotation
+/// (MP4 track matrix, Matroska projection roll) is converted upright, and
+/// the GPU turns it the same way as the CPU.
+#[cfg(windows)]
+#[test]
+fn rotated_video_is_converted_upright() {
+    use cadence::FrameConverter;
+    for (name, rotation) in [
+        ("h264-rot90.mp4", Rotation::Cw90),
+        ("h264-rot270.mkv", Rotation::Cw270),
+    ] {
+        let mut p = match Player::open_with(fixture(name), silent()) {
+            Ok(p) => p,
+            Err(e) => panic!("{name}: open: {e}"),
+        };
+        assert_eq!(p.video_rotation(), rotation, "{name}");
+        // The frames are not turned; what is shown is.
+        assert_eq!(p.video_size(), Some((64, 48)), "{name}");
+        assert_eq!(p.display_aspect(), Some(48.0 / 64.0), "{name}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.current_frame().is_none() {
+            assert!(Instant::now() < deadline, "{name}: no frame");
+            p.update();
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let Some(frame) = p.current_frame().cloned() else {
+            return;
+        };
+        let aspect = p.display_aspect();
+        let mut gpu = FrameConverter::new(&p);
+        let mut cpu = FrameConverter::cpu_only();
+        let convert = |c: &mut FrameConverter, max| {
+            c.convert(&frame, aspect, rotation, max)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let (a, b) = (
+            convert(&mut gpu, (1000, 1000)),
+            convert(&mut cpu, (1000, 1000)),
+        );
+        assert_eq!((a.width, a.height), (48, 64), "{name}");
+        assert_eq!((b.width, b.height), (48, 64), "{name}");
+        // Turned the wrong way, the picture would differ everywhere.
+        let total: u64 = a
+            .data
+            .iter()
+            .zip(&b.data)
+            .map(|(x, y)| u64::from(x.abs_diff(*y)))
+            .sum();
+        let mean = total as f64 / a.data.len() as f64;
+        println!("{name}: gpu {}, mean difference {mean:.2}", gpu.uses_gpu());
+        assert!(mean < 16.0, "{name}: mean difference {mean}");
+        let small = convert(&mut gpu, (100, 32));
+        assert_eq!((small.width, small.height), (24, 32), "{name}");
+    }
 }

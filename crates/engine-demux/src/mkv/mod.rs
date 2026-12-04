@@ -203,7 +203,7 @@ impl MkvDemuxer {
             .ok_or_else(|| DemuxError::invalid(FMT, "zero timestamp scale"))?;
         let duration = duration_ticks
             .filter(|d| d.is_finite() && *d > 0.0)
-            .map(|d| Duration::from_secs_f64(d * timestamp_scale as f64 / 1e9));
+            .and_then(|d| Duration::try_from_secs_f64(d * timestamp_scale as f64 / 1e9).ok());
 
         // --- Tracks
         let tracks_raw = header
@@ -342,12 +342,19 @@ impl MkvDemuxer {
             .cluster_ts
             .ok_or_else(|| DemuxError::invalid(FMT, "block before cluster timestamp"))?;
         let track = &self.tracks[stream_index];
-        let delay = engine_core::rescale(
-            i64::try_from(track.codec_delay_ns).unwrap_or(0),
-            Rational::NANOSECOND,
-            self.time_base,
-        );
-        let pts = cluster_ts + rel - delay;
+        // Muxers store `pts + CodecDelay`, each rounded to whole ticks
+        // (usually 1 ms), so the rounded delay is subtracted to undo it. The
+        // stream's first block (stored at 0) starts exactly at -CodecDelay,
+        // which is what decoders anchor their sample count on to cut the
+        // encoder priming; that block alone is stamped in nanoseconds.
+        let ticks = cluster_ts + rel;
+        let delay_ns = i64::try_from(track.codec_delay_ns).unwrap_or(0);
+        let (pts, tb) = if ticks == 0 && delay_ns > 0 {
+            (-delay_ns, Rational::NANOSECOND)
+        } else {
+            let delay = engine_core::rescale(delay_ns, Rational::NANOSECOND, self.time_base);
+            (ticks - delay, self.time_base)
+        };
         let keyframe = keyframe_hint.unwrap_or(flags & 0x80 != 0);
 
         if let ContentEncoding::Unsupported(what) = &track.encoding {
@@ -358,7 +365,7 @@ impl MkvDemuxer {
         }
         let default_dur = track
             .default_duration_ns
-            .map(|ns| engine_core::rescale(ns as i64, Rational::NANOSECOND, self.time_base));
+            .map(|ns| engine_core::rescale(ns as i64, Rational::NANOSECOND, tb));
 
         let frames = split_lacing(payload, (flags >> 1) & 0x03)?;
         let count = frames.len();
@@ -378,7 +385,9 @@ impl MkvDemuxer {
                 (_, None) => None,
             };
             let duration = match (count, block_duration) {
-                (1, Some(d)) => i64::try_from(d).ok(),
+                (1, Some(d)) => i64::try_from(d)
+                    .ok()
+                    .map(|d| engine_core::rescale(d, self.time_base, tb)),
                 _ => default_dur,
             };
             self.pending.push_back(Packet {
@@ -386,7 +395,7 @@ impl MkvDemuxer {
                 pts: frame_pts,
                 dts: None,
                 duration,
-                time_base: self.time_base,
+                time_base: tb,
                 is_keyframe: keyframe,
                 byte_pos: Some(byte_pos),
                 // The padding is at the end of the block: its last frame.
@@ -685,13 +694,15 @@ impl Demuxer for MkvDemuxer {
             let Some((stream, key_time)) = self.skip_until else {
                 return Ok(Some(p));
             };
-            let pts = p.pts.unwrap_or(i64::MIN);
+            // The cue time is in block ticks; packets may use a finer base.
+            let ticks = |t: i64| engine_core::rescale(t, p.time_base, self.time_base);
+            let pts = p.pts.map_or(i64::MIN, ticks);
             if p.stream_index == stream {
                 if p.is_keyframe && pts >= key_time {
                     self.skip_until = None;
                     return Ok(Some(p));
                 }
-            } else if pts.saturating_add(p.duration.unwrap_or(0)) > key_time {
+            } else if pts.saturating_add(p.duration.map_or(0, ticks)) > key_time {
                 return Ok(Some(p));
             }
         }

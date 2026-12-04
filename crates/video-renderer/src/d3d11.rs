@@ -13,7 +13,7 @@
 //! devices. Frames in system memory, and GPU frames of another kind, are
 //! uploaded into a texture first.
 
-use engine_video::{FrameData, PixelFormat, VideoFrame, to_semi_planar};
+use engine_video::{FrameData, PixelFormat, Rotation, VideoFrame, to_semi_planar};
 use platform_windows::{D3D11Surface, GpuContext};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -22,14 +22,18 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV,
     D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_ROTATION,
+    D3D11_VIDEO_PROCESSOR_ROTATION_90, D3D11_VIDEO_PROCESSOR_ROTATION_180,
+    D3D11_VIDEO_PROCESSOR_ROTATION_270, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
@@ -47,6 +51,15 @@ use crate::{ColorMatrix, Rect, RenderError, fit_rect};
 type Result<T> = std::result::Result<T, RenderError>;
 
 /// Names the failing call in the error, e.g. `VideoProcessorBlt: ...`.
+const fn d3d11_rotation(rotation: Rotation) -> D3D11_VIDEO_PROCESSOR_ROTATION {
+    match rotation {
+        Rotation::None => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+        Rotation::Cw90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+        Rotation::Cw180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+        Rotation::Cw270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+    }
+}
+
 fn api(call: &'static str) -> impl Fn(windows::core::Error) -> RenderError {
     move |e| RenderError::Api(format!("{call}: {e}"))
 }
@@ -60,6 +73,8 @@ struct Processor {
     key: ProcessorKey,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    /// The driver can turn the picture (`FEATURE_CAPS_ROTATION`).
+    can_rotate: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +105,7 @@ pub struct VideoRenderer {
     inputs: Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorInputView)>,
     output: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     aspect: Option<f64>,
+    rotation: Rotation,
     background: [f32; 3],
 }
 
@@ -99,6 +115,7 @@ impl std::fmt::Debug for VideoRenderer {
             .field("processor", &self.processor.as_ref().map(|p| p.key))
             .field("cached_inputs", &self.inputs.len())
             .field("aspect", &self.aspect)
+            .field("rotation", &self.rotation)
             .finish_non_exhaustive()
     }
 }
@@ -127,15 +144,24 @@ impl VideoRenderer {
             inputs: Vec::new(),
             output: None,
             aspect: None,
+            rotation: Rotation::None,
             background: [0.0; 3],
         })
     }
 
-    /// The displayed width / height ratio; `None` (the default) uses the
+    /// The displayed width / height ratio, as shown (after the
+    /// [rotation](Self::set_rotation)); `None` (the default) uses the
     /// frame's pixel size, i.e. square pixels. Set it from the stream's
     /// display size for anamorphic video.
     pub fn set_aspect_ratio(&mut self, aspect: Option<f64>) {
         self.aspect = aspect.filter(|a| a.is_finite() && *a > 0.0);
+    }
+
+    /// Turns the picture clockwise before it is fitted into the target,
+    /// e.g. for portrait video from a phone. Drawing fails if the driver's
+    /// video processor cannot rotate.
+    pub fn set_rotation(&mut self, rotation: Rotation) {
+        self.rotation = rotation;
     }
 
     /// Colour of the bars around the picture (and of the whole target when
@@ -184,9 +210,15 @@ impl VideoRenderer {
             return Err(RenderError::Api("video processor missing".into()));
         };
 
+        if self.rotation != Rotation::None && !p.can_rotate {
+            return Err(RenderError::Api(
+                "the video processor cannot rotate the picture".into(),
+            ));
+        }
+        let shown = self.rotation.apply((frame.width, frame.height));
         let aspect = self
             .aspect
-            .unwrap_or(f64::from(frame.width) / f64::from(frame.height));
+            .unwrap_or(f64::from(shown.0) / f64::from(shown.1));
         let dest = fit_rect(aspect, out_size).unwrap_or(Rect {
             left: 0,
             top: 0,
@@ -242,6 +274,12 @@ impl VideoRenderer {
             vc.VideoProcessorSetOutputColorSpace(&p.processor, &output_cs);
             vc.VideoProcessorSetStreamSourceRect(&p.processor, 0, true, Some(&src));
             vc.VideoProcessorSetStreamDestRect(&p.processor, 0, true, Some(&dest));
+            vc.VideoProcessorSetStreamRotation(
+                &p.processor,
+                0,
+                self.rotation != Rotation::None,
+                d3d11_rotation(self.rotation),
+            );
             vc.VideoProcessorSetOutputTargetRect(&p.processor, true, Some(&full));
             vc.VideoProcessorSetOutputBackgroundColor(&p.processor, false, &background);
             vc.VideoProcessorBlt(&p.processor, &output, 0, &streams)
@@ -423,10 +461,15 @@ impl VideoRenderer {
                 .map_err(api("CreateVideoProcessor"))?;
             (enumerator, processor)
         };
+        let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+        // SAFETY: `caps` is a local the call fills in.
+        let can_rotate = unsafe { enumerator.GetVideoProcessorCaps(&mut caps) }.is_ok()
+            && caps.FeatureCaps & (D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32) != 0;
         self.processor = Some(Processor {
             key,
             enumerator,
             processor,
+            can_rotate,
         });
         Ok(())
     }
@@ -699,10 +742,17 @@ impl FrameConverter {
         })
     }
 
-    /// `frame` scaled to exactly `width` x `height` (pass a size with the
-    /// display aspect ratio, e.g. from [`crate::output_size`]), as rows of
-    /// `width * 4` BGRA bytes. Waits for the GPU.
-    pub fn convert(&mut self, frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>> {
+    /// `frame` turned by `rotation` and scaled to exactly `width` x `height`
+    /// (the size as shown: pass one with the display aspect ratio, e.g.
+    /// from [`crate::output_size`]), as rows of `width * 4` BGRA bytes.
+    /// Waits for the GPU.
+    pub fn convert(
+        &mut self,
+        frame: &VideoFrame,
+        rotation: Rotation,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
         if width == 0 || height == 0 {
             return Err(RenderError::Frame("zero output size".into()));
         }
@@ -719,6 +769,7 @@ impl FrameConverter {
         // The target has the picture's aspect; let the picture fill it.
         self.renderer
             .set_aspect_ratio(Some(f64::from(width) / f64::from(height)));
+        self.renderer.set_rotation(rotation);
         self.renderer.draw(Some(frame), target.texture())?;
         target.read_bgra()
     }

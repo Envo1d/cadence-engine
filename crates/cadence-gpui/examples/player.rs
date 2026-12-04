@@ -221,7 +221,9 @@ mod app {
                 return;
             }
         };
-        let (w, h) = player.video_size().unwrap_or((960, 540));
+        let (w, h) = player
+            .video_rotation()
+            .apply(player.video_size().unwrap_or((960, 540)));
         // Fit big videos into a 1280x720 window, plus the control bar.
         let scale = (1280.0 / w as f32).min(720.0 / h as f32).min(1.0);
         let (ww, wh) = (w as f32 * scale, h as f32 * scale + 44.0);

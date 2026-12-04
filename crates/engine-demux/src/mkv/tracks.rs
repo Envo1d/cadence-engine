@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use engine_media::{
-    AudioParams, CodecId, CodecParameters, MediaParams, MediaType, PcmEncoding, VideoParams,
+    AudioParams, CodecId, CodecParameters, MediaParams, MediaType, PcmEncoding, Rotation,
+    VideoParams,
 };
 
 use super::ebml::{Elements, FMT, float, string, uint};
@@ -175,6 +176,7 @@ fn parse_video(data: &[u8]) -> Result<VideoParams> {
         height: 0,
         display_width: None,
         display_height: None,
+        rotation: Rotation::None,
     };
     for el in Elements::new(data) {
         let (id, body) = el?;
@@ -184,6 +186,7 @@ fn parse_video(data: &[u8]) -> Result<VideoParams> {
             PIXEL_HEIGHT => v.height = val()?,
             DISPLAY_WIDTH => v.display_width = Some(val()?),
             DISPLAY_HEIGHT => v.display_height = Some(val()?),
+            PROJECTION => v.rotation = parse_projection(body)?,
             _ => {}
         }
     }
@@ -193,6 +196,26 @@ fn parse_video(data: &[u8]) -> Result<VideoParams> {
         v.display_height = None;
     }
     Ok(v)
+}
+
+/// The display rotation of a flat (rectangular) projection. Matroska's roll
+/// turns counter-clockwise, as FFmpeg writes it from a display matrix.
+fn parse_projection(data: &[u8]) -> Result<Rotation> {
+    let mut kind = 0;
+    let mut roll = 0.0;
+    for el in Elements::new(data) {
+        let (id, body) = el?;
+        match id {
+            PROJECTION_TYPE => kind = uint(body)?,
+            PROJECTION_POSE_ROLL => roll = float(body)?,
+            _ => {}
+        }
+    }
+    Ok(if kind == 0 {
+        Rotation::from_degrees(-roll).unwrap_or_default()
+    } else {
+        Rotation::None
+    })
 }
 
 fn parse_audio(data: &[u8]) -> Result<AudioParams> {

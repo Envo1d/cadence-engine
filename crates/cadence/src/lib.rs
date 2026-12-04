@@ -25,7 +25,7 @@
 //! available on it.
 
 pub use engine_codec::{BackendKind, HardwarePolicy, Registry};
-pub use engine_core::{Rational, Timestamp};
+pub use engine_core::{Rational, Rotation, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
     AudioMode, DecoderInfo, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats,
@@ -209,29 +209,35 @@ impl FrameConverter {
         false
     }
 
-    /// The size [`convert`](Self::convert) produces for `frame` shown with
-    /// `aspect` (width / height; `None` = square pixels) in a box of
-    /// `max` device pixels.
+    /// The size [`convert`](Self::convert) produces for `frame` turned by
+    /// `rotation` and shown with `aspect` (width / height as shown; `None` =
+    /// square pixels) in a box of `max` device pixels. Pass the player's
+    /// [`display_aspect`](Player::display_aspect) and
+    /// [`video_rotation`](Player::video_rotation).
     pub fn output_size(
         frame: &VideoFrame,
         aspect: Option<f64>,
+        rotation: Rotation,
         max: (u32, u32),
     ) -> Option<(u32, u32)> {
-        let aspect = aspect.unwrap_or(f64::from(frame.width) / f64::from(frame.height.max(1)));
-        output_size(aspect, (frame.width, frame.height), max)
+        let native = rotation.apply((frame.width, frame.height));
+        let aspect = aspect.unwrap_or(f64::from(native.0) / f64::from(native.1.max(1)));
+        output_size(aspect, native, max)
     }
 
-    /// Converts `frame` to the largest size with the display aspect that
-    /// fits in `max` device pixels, never above the native size.
+    /// Converts `frame`, turned upright by `rotation`, to the largest size
+    /// with the display aspect that fits in `max` device pixels, never
+    /// above the native size. See [`output_size`](Self::output_size).
     pub fn convert(
         &mut self,
         frame: &VideoFrame,
         aspect: Option<f64>,
+        rotation: Rotation,
         max: (u32, u32),
     ) -> Result<BgraFrame, RenderError> {
-        let (width, height) = Self::output_size(frame, aspect, max)
+        let (width, height) = Self::output_size(frame, aspect, rotation, max)
             .ok_or_else(|| RenderError::Frame("empty frame or output size".into()))?;
-        let data = self.convert_exact(frame, width, height)?;
+        let data = self.convert_exact(frame, rotation, width, height)?;
         Ok(BgraFrame {
             width,
             height,
@@ -240,15 +246,17 @@ impl FrameConverter {
         })
     }
 
+    /// `width` x `height` is the size as shown, after the rotation.
     fn convert_exact(
         &mut self,
         frame: &VideoFrame,
+        rotation: Rotation,
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
         #[cfg(windows)]
         if let Some(gpu) = &mut self.gpu {
-            match gpu.convert(frame, width, height) {
+            match gpu.convert(frame, rotation, width, height) {
                 Ok(data) => return Ok(data),
                 // Fall back to the CPU for good; a device that failed once
                 // (e.g. removed) will keep failing.
@@ -262,6 +270,9 @@ impl FrameConverter {
         } else {
             frame
         };
-        engine_video::to_bgra(frame, width, height).map_err(RenderError::Frame)
+        // Scale in the frame's own orientation, then turn.
+        let (w, h) = rotation.apply((width, height));
+        let scaled = engine_video::to_bgra(frame, w, h).map_err(RenderError::Frame)?;
+        engine_video::rotate_bgra(scaled, w, h, rotation).map_err(RenderError::Frame)
     }
 }

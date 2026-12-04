@@ -130,6 +130,9 @@ fn render_stream(o: &mut String, s: &StreamInfo, stats: Option<&StreamStats>) {
             if let (Some(dw), Some(dh)) = (v.display_width, v.display_height) {
                 let _ = write!(line, " (display {dw}x{dh})");
             }
+            if v.rotation.degrees() != 0 {
+                let _ = write!(line, ", rotated {} degrees clockwise", v.rotation.degrees());
+            }
             if let Some(fr) = s.frame_rate {
                 let _ = write!(line, ", {:.3} fps", fr.as_f64());
             }

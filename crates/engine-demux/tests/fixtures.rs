@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use engine_core::Rational;
 use engine_demux::{Demuxer, open_file};
 use engine_media::{CodecId, ContainerFormat, MediaType, Packet, PcmEncoding, TagKey};
 
@@ -124,8 +125,14 @@ fn mkv_hevc_mp3() {
     let packets = read_all(&mut *d);
     assert_eq!(of_stream(&packets, 0).len(), 25);
     assert_eq!(of_stream(&packets, 1).len(), 40);
-    // CodecDelay (MP3 encoder delay) is subtracted: the first frame starts before 0.
-    assert_eq!(of_stream(&packets, 1)[0].pts, Some(-25));
+    // CodecDelay (MP3 encoder delay, 1105 samples): the first packet starts
+    // exactly at -25.057 ms, so it is stamped in nanoseconds.
+    let audio = of_stream(&packets, 1);
+    assert_eq!(audio[0].time_base, Rational::NANOSECOND);
+    assert_eq!(audio[0].pts, Some(-25_056_689));
+    // Later packets keep the file's millisecond ticks.
+    assert_eq!(audio[1].time_base, streams[1].time_base);
+    assert_eq!(audio[1].pts, Some(1));
 }
 
 #[test]
@@ -146,6 +153,13 @@ fn check_seek(name: &str) {
         .streams()
         .iter()
         .position(|s| s.media_type == MediaType::Video);
+    // A seek before the first frame lands on the first frame.
+    let video_start = video
+        .and_then(|v| {
+            let s = &d.streams()[v];
+            s.time_base.ticks_to_duration(s.start_time?.max(0))
+        })
+        .map_or(0.0, |t| t.as_secs_f64());
     for target_ms in [0u64, 500, 900, 300] {
         let target = Duration::from_millis(target_ms);
         if let Err(e) = d.seek(target) {
@@ -165,7 +179,7 @@ fn check_seek(name: &str) {
             );
             let target_s = target_ms as f64 / 1000.0;
             assert!(
-                t <= target_s + 1e-6,
+                t <= target_s.max(video_start) + 1e-6,
                 "{name}: landed at {t}s, after target {target_s}s"
             );
             assert!(
@@ -185,6 +199,55 @@ fn check_seek(name: &str) {
 #[test]
 fn seek_mp4() {
     check_seek("h264-aac.mp4");
+}
+
+#[test]
+fn seek_fragmented_mp4() {
+    check_seek("h264-aac-frag.mp4");
+    check_seek("h264-aac-frag-moov.mp4");
+}
+
+/// Two layouts of the same fragmented content: every sample in `moof`
+/// boxes with offsets relative to each `moof`, and the first fragment in
+/// `moov` with explicit base offsets. Both give the samples FFmpeg reports.
+#[test]
+fn fragmented_mp4_samples() {
+    let mut layouts = Vec::new();
+    for name in ["h264-aac-frag.mp4", "h264-aac-frag-moov.mp4"] {
+        let mut d = open(name);
+        assert_eq!(d.format(), ContainerFormat::Mp4, "{name}");
+        // No `mehd`: the duration comes from the tracks.
+        assert_close(d.duration(), 1080);
+        let streams = d.streams().to_vec();
+        assert_eq!(streams.len(), 2, "{name}");
+        assert_eq!(streams[0].packet_count, Some(25), "{name}");
+        assert_eq!(streams[1].packet_count, Some(48), "{name}");
+        // No edit list: the B-frame delay stays in the video timestamps.
+        assert_eq!(streams[0].start_time, Some(1024), "{name}");
+        assert_eq!(
+            streams[0].frame_rate.map(|r| (r.num(), r.den())),
+            Some((25, 1)),
+            "{name}"
+        );
+
+        let packets = read_all(&mut *d);
+        let video = of_stream(&packets, 0);
+        let keyframes: Vec<usize> = (0..video.len()).filter(|&i| video[i].is_keyframe).collect();
+        assert_eq!(keyframes, [0, 10, 20], "{name}");
+        let audio = of_stream(&packets, 1);
+        // FFmpeg stretches the first sample to 3840 ticks.
+        let pts: Vec<i64> = audio.iter().take(3).filter_map(|p| p.pts).collect();
+        assert_eq!(pts, [0, 3840, 4864], "{name}");
+        assert_eq!(audio.last().and_then(|p| p.pts), Some(50_944), "{name}");
+        // The interleaving follows each file's layout; compare per stream.
+        let mut summary: Vec<_> = packets
+            .iter()
+            .map(|p| (p.stream_index, p.pts, p.dts, p.is_keyframe, p.data.to_vec()))
+            .collect();
+        summary.sort_by_key(|p| (p.0, p.2));
+        layouts.push(summary);
+    }
+    assert!(layouts[0] == layouts[1], "the two layouts differ");
 }
 
 #[test]
@@ -477,4 +540,77 @@ fn flac_in_ogg() {
         44_100
     );
     check_audio_seek("flac.oga", 500, 250);
+}
+
+#[test]
+fn mp3_with_lame_gapless_header() {
+    let mut d = open("mp3-vbr.mp3");
+    assert_eq!(d.format(), ContainerFormat::Mp3);
+    assert_eq!(d.tags().get(&TagKey::Title), Some("Fixture MP3"));
+    let s = d.streams()[0].clone();
+    assert_eq!(s.codec.codec, CodecId::Mp3);
+    // LAME tag: 576 samples of encoder delay + 529 of decoder delay come
+    // first, and 1404 - 529 samples of padding are not part of the duration.
+    assert_eq!(s.start_time, Some(-1105));
+    assert_eq!(s.duration, Some(44_100));
+    let packets = read_all(&mut *d);
+    // The Xing frame is not audio.
+    assert_eq!(packets.len(), 40);
+    assert_eq!(packets[0].pts, Some(-1105));
+    assert!(
+        packets
+            .windows(2)
+            .all(|w| w[1].pts == w[0].pts.map(|p| p + 1152))
+    );
+}
+
+#[test]
+fn adts_aac_duration_is_estimated() {
+    let mut d = open("aac-adts.aac");
+    assert_eq!(d.format(), ContainerFormat::Adts);
+    let s = d.streams()[0].clone();
+    assert_eq!(s.codec.codec, CodecId::Aac);
+    assert_eq!(s.codec.profile.as_deref(), Some("LC"));
+    assert_eq!(s.codec.extra_data, None, "packets are whole ADTS frames");
+    assert_close(d.duration(), 1024);
+    assert_eq!(read_all(&mut *d).len(), 48);
+}
+
+/// A long stream: seeking past what has been read indexes the frames up to
+/// the target, and lands with the pre-roll the decoder needs before it.
+#[test]
+fn mp3_seek_beyond_read_frames_is_frame_exact() {
+    let Ok(one) = std::fs::read(fixture("mp3-cbr-22k.mp3")) else {
+        panic!("fixture");
+    };
+    // 20 copies: 820 frames of 576 samples at 22.05 kHz, about 21 s.
+    let bytes = one.repeat(20);
+    let mut d = match engine_demux::open(Box::new(std::io::Cursor::new(bytes))) {
+        Ok(d) => d,
+        Err(e) => panic!("{e}"),
+    };
+    assert_close(d.duration(), 21_420);
+    for target_ms in [15_000u64, 2_000, 20_000] {
+        let target = Duration::from_millis(target_ms);
+        if let Err(e) = d.seek(target) {
+            panic!("{e}");
+        }
+        let packets = read_all(&mut *d);
+        let first = packets[0].pts.unwrap_or(-1);
+        let wanted = (target_ms * 22_050 / 1000) as i64;
+        // Every frame is 576 samples from the start; the frame that holds
+        // the target is the last one starting at or before it.
+        let holding = wanted / 576 * 576;
+        assert!(
+            first <= holding && first % 576 == 0,
+            "{target_ms} ms: first frame {first}"
+        );
+        // The 32 kbit/s frames are 104 bytes: 511 bytes of reservoir are 5
+        // frames before the one before the target.
+        assert!(
+            holding - first <= 7 * 576,
+            "{target_ms} ms: pre-roll from {first}"
+        );
+        assert_eq!(packets.len() as i64, (820 * 576 - first) / 576);
+    }
 }

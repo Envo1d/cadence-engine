@@ -1,6 +1,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use engine_core::Rotation;
+
 use crate::MediaType;
 
 /// Uncompressed PCM sample layouts found in WAV, MP4 and Matroska.
@@ -169,8 +171,11 @@ pub struct VideoParams {
     /// Coded height in pixels.
     pub height: u32,
     /// Display size if it differs from the coded size (non-square pixels).
+    /// Like the coded size, it is before [`rotation`](Self::rotation).
     pub display_width: Option<u32>,
     pub display_height: Option<u32>,
+    /// Clockwise turn that shows the picture upright.
+    pub rotation: Rotation,
 }
 
 /// Type-specific parameters of a stream.

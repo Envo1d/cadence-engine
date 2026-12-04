@@ -257,14 +257,15 @@ impl VideoPlayer {
         self.report(cx);
         if let Some(frame) = self.player.current_frame() {
             let aspect = self.player.display_aspect();
-            if let Some(out) = FrameConverter::output_size(frame, aspect, max) {
+            let rotation = self.player.video_rotation();
+            if let Some(out) = FrameConverter::output_size(frame, aspect, rotation, max) {
                 let key = ImageKey {
                     pts: frame.pts_timestamp(),
                     shown: self.player.stats().frames_shown,
                     size: out,
                 };
                 if self.image.as_ref().is_none_or(|(k, _)| *k != key) {
-                    match self.converter.convert(frame, aspect, max) {
+                    match self.converter.convert(frame, aspect, rotation, max) {
                         Ok(bgra) => {
                             self.last_error = None;
                             if let Some(image) = to_render_image(bgra)

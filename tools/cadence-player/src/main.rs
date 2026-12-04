@@ -148,7 +148,9 @@ mod app {
             if self.args.start > 0.0 {
                 player.seek(Duration::from_secs_f64(self.args.start));
             }
-            let (w, h) = player.video_size().unwrap_or((640, 360));
+            let (w, h) = player
+                .video_rotation()
+                .apply(player.video_size().unwrap_or((640, 360)));
             // Fit large videos into a 1280x720 logical window.
             let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h)).min(1.0);
             let attrs = Window::default_attributes()
@@ -167,6 +169,7 @@ mod app {
             surface
                 .renderer_mut()
                 .set_aspect_ratio(player.display_aspect());
+            surface.renderer_mut().set_rotation(player.video_rotation());
             player.play().map_err(|e| e.to_string())?;
             let name = file.file_name().map_or_else(
                 || file.display().to_string(),

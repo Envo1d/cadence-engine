@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Regenerates the small media fixtures in tests/fixtures/ with FFmpeg.
-# The fixtures are committed (all together under 250 KiB), so running
+# The fixtures are committed (all together under 512 KiB), so running
 # the tests does not require FFmpeg. Re-run only to change or add fixtures,
-# then update the expectations in crates/engine-demux/tests/fixtures.rs.
+# then update the expectations in crates/cadence/tests/matrix.rs (every
+# fixture needs a row there) and crates/engine-demux/tests/fixtures.rs.
 set -euo pipefail
 cd "$(dirname "$0")/../tests/fixtures"
 FF="ffmpeg -hide_banner -loglevel error -y -fflags +bitexact"
@@ -55,4 +56,64 @@ $FF -f lavfi -i "$SRC_A" -c:a libvorbis -q:a 0 -ac 2 -metadata title="Fixture Vo
 $FF -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -c:a libopus -b:a 32k -ac 2 \
     -metadata title="Fixture Opus" -page_duration 100000 opus.opus
 $FF -f lavfi -i "$SRC_A" -ac 1 -c:a flac -page_duration 100000 -f ogg flac.oga
+# The test matrix (crates/cadence/tests/matrix.rs): multichannel audio in
+# every lossy codec and PCM layout, 10-bit video, odd sizes, anamorphic
+# pixels, delayed audio, several audio tracks, odd and variable frame rates.
+SIX="pan=5.1|FL=c0|FR=0.8*c0|FC=0.6*c0|LFE=0.4*c0|BL=0.3*c0|BR=0.2*c0"
+A48="sine=frequency=440:sample_rate=48000"
+$FF -f lavfi -i "$A48:duration=0.5" -af "$SIX" -c:a aac -b:a 192k aac-5.1.m4a
+$FF -f lavfi -i "$A48:duration=0.5" -af "$SIX" -c:a libopus -b:a 96k opus-5.1.opus
+$FF -f lavfi -i "$A48:duration=0.5" -af "$SIX" -c:a libvorbis -q:a 0 vorbis-5.1.ogg
+$FF -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.1" -af "$SIX" -c:a pcm_s24le pcm-s24-5.1.wav
+$FF -f lavfi -i "sine=frequency=440:sample_rate=22050:duration=0.1" -c:a pcm_f32le pcm-f32.wav
+$FF -f lavfi -i "sine=frequency=440:sample_rate=11025:duration=0.25" -c:a pcm_u8 pcm-u8.wav
+$FF -f lavfi -i "testsrc2=size=66x38:rate=25:duration=0.4" -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=0.4" \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -vf setsar=2/1 -c:a aac -b:a 48k -shortest h264-odd-anamorphic.mp4
+$FF -f lavfi -i "$SRC_V" -itsoffset 0.3 -f lavfi -i "$A48:duration=0.7" -c:v libx264 -preset ultrafast -g 10 \
+    -pix_fmt yuv420p -c:a aac -b:a 48k h264-aac-delay.mp4
+$FF -f lavfi -i "$SRC_V" -f lavfi -i "$A48:duration=1" -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=1" \
+    -map 0 -map 1 -map 2 -c:v libx264 -preset ultrafast -g 10 -pix_fmt yuv420p -c:a libopus -b:a 32k \
+    -disposition:a:0 0 -disposition:a:1 default -metadata:s:a:0 language=eng -metadata:s:a:1 language=jpn \
+    -shortest two-audio.mkv
+$FF -f lavfi -i "$SRC_V" -c:v libx265 -preset ultrafast -x265-params log-level=error:keyint=10 \
+    -pix_fmt yuv420p10le hevc-main10.mkv
+$FF -f lavfi -i "$SRC_V" -c:v libvpx-vp9 -profile:v 2 -g 10 -b:v 100k -pix_fmt yuv420p10le vp9-10bit.webm
+$FF -f lavfi -i "$SRC_V" -c:v libsvtav1 -svtav1-params log-level=0 -g 10 -pix_fmt yuv420p10le av1-10bit.mkv
+# No decoder handles H.264 High 10 (Media Foundation refuses it): the
+# matrix checks that the stream is skipped with a reason.
+$FF -f lavfi -i "testsrc2=size=64x48:rate=25:duration=0.4" -c:v libx264 -preset ultrafast -pix_fmt yuv420p10le h264-high10.mp4
+$FF -f lavfi -i "testsrc2=size=64x48:rate=24000/1001:duration=1" -c:v libx264 -preset ultrafast -g 12 \
+    -pix_fmt yuv420p h264-23976.mp4
+# Variable frame rate: 10 frames at 25 fps, then 15 at 12.5 fps.
+$FF -f lavfi -i "$SRC_V" -vf "setpts='if(lt(N,10),N*0.04,0.4+(N-10)*0.08)/TB'" -c:v libx264 -preset ultrafast \
+    -g 10 -pix_fmt yuv420p -fps_mode vfr vfr.mkv
+
+# Raw elementary streams (step 13b).
+# VBR MP3 from LAME: a Xing header with the frame count, TOC and the LAME
+# tag (encoder delay and padding) for gapless playback; an ID3v2 tag first.
+$FF -f lavfi -i "$SRC_A" -ac 2 -c:a libmp3lame -q:a 6 -metadata title="Fixture MP3" mp3-vbr.mp3
+# CBR MPEG-2 Layer III (576 samples per frame) without a Xing header.
+$FF -f lavfi -i "sine=frequency=440:sample_rate=22050:duration=1" -c:a libmp3lame -b:a 32k \
+    -write_xing 0 -id3v2_version 0 mp3-cbr-22k.mp3
+# MPEG-1 Layer II.
+$FF -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -c:a mp2 -b:a 64k mp2.mp2
+# AAC-LC in ADTS frames.
+$FF -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -ac 2 -c:a aac -b:a 64k aac-adts.aac
+
+# Fragmented MP4 (step 13b), as FFmpeg writes it: no edit list. All samples
+# in `moof` boxes with offsets relative to each `moof` (CMAF style), and the
+# first fragment in `moov` with explicit base offsets.
+FRAG_IN=(-f lavfi -i "$SRC_V" -f lavfi -i "$A48:duration=1" -c:v libx264 -preset ultrafast -bf 2 -g 10
+    -pix_fmt yuv420p -c:a aac -b:a 48k -shortest)
+$FF "${FRAG_IN[@]}" -movflags frag_keyframe+empty_moov+default_base_moof h264-aac-frag.mp4
+$FF "${FRAG_IN[@]}" -movflags frag_keyframe h264-aac-frag-moov.mp4
+# Display rotation (step 13b): the frames stay landscape, the container
+# says how to turn them. FFmpeg's -display_rotation is counter-clockwise and
+# must be set on a stream copy (when encoding, FFmpeg turns the pixels
+# instead). MP4 stores a track matrix, Matroska a projection roll.
+$FF -f lavfi -i "testsrc2=size=64x48:rate=25:duration=0.2" -c:v libx264 -preset ultrafast \
+    -pix_fmt yuv420p rot-src.mp4
+$FF -display_rotation:v -90 -i rot-src.mp4 -c copy h264-rot90.mp4
+$FF -display_rotation:v 90 -i rot-src.mp4 -c copy h264-rot270.mkv
+rm rot-src.mp4
 ls -l

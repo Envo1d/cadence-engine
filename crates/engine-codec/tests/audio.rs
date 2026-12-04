@@ -209,7 +209,7 @@ fn flac_in_matroska_is_bit_exact() {
 #[test]
 fn opus_in_webm_is_trimmed_like_ffmpeg() {
     let d = decode_audio("vp9-opus.webm");
-    assert_eq!(d.backend, "opus-decoder");
+    assert_eq!(d.backend, "opus-rs");
     assert!(d.frames.iter().all(|f| f.channels == 2));
     assert_eq!(d.frames[0].pts, Some(-312));
     assert_eq!(presented_mono(&d.frames).len(), 48_000);
@@ -255,5 +255,42 @@ fn ogg_vorbis_and_opus_are_trimmed_like_ffmpeg() {
         let d = decode_audio(name);
         assert_eq!(presented_mono(&d.frames).len(), rate as usize, "{name}");
         check_tone(&d, rate, Duration::from_secs(1));
+    }
+}
+
+/// The 5.1 fixtures carry one 440 Hz tone at a different level per channel
+/// (FL 1, FR 0.8, FC 0.6, LFE 0.4, BL 0.3, BR 0.2), so a channel that is
+/// lost, swapped or mapped to the wrong position shows up as a wrong level.
+/// Every decoder must deliver WAVE order (FL FR FC LFE BL BR) whatever the
+/// codec's own order is (Vorbis and Opus put FC second).
+#[test]
+fn surround_channels_arrive_in_wave_order() {
+    const LEVELS: [f64; 6] = [1.0, 0.8, 0.6, 0.4, 0.3, 0.2];
+    // The AAC and Vorbis encoders low-pass the LFE channel (about 120 Hz),
+    // which removes the tone there; FFmpeg decodes the same (-42 and -33 dB).
+    for (name, lfe_kept) in [
+        ("pcm-s24-5.1.wav", true),
+        ("aac-5.1.m4a", false),
+        ("vorbis-5.1.ogg", false),
+        ("opus-5.1.opus", true),
+    ] {
+        let d = decode_audio(name);
+        assert!(d.frames.iter().all(|f| f.channels == 6), "{name}");
+        let mut energy = [0.0f64; 6];
+        for f in &d.frames {
+            for frame in f.samples.as_chunks::<6>().0 {
+                for (e, &s) in energy.iter_mut().zip(frame) {
+                    *e += f64::from(s) * f64::from(s);
+                }
+            }
+        }
+        let rms: Vec<f64> = energy.iter().map(|e| (e / energy[0]).sqrt()).collect();
+        for (ch, (&got, &want)) in rms.iter().zip(&LEVELS).enumerate() {
+            let want = if ch == 3 && !lfe_kept { 0.0 } else { want };
+            assert!(
+                (got - want).abs() < 0.05,
+                "{name}: channel {ch} level {got:.3}, want {want}"
+            );
+        }
     }
 }

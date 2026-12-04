@@ -685,9 +685,7 @@ impl OggDemuxer {
             if let Some(g) = last {
                 let samples = g - self.shift();
                 let rate = self.streams[0].time_base.den();
-                return Ok(Some(Duration::from_secs_f64(
-                    samples.max(0) as f64 / rate as f64,
-                )));
+                return Ok(Duration::try_from_secs_f64(samples.max(0) as f64 / rate as f64).ok());
             }
             if from == self.data_start || back >= TAIL_SCAN {
                 return Ok(None);

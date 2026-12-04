@@ -16,11 +16,14 @@
 //! | Matroska / WebM | RFC 9559 | zlib/bzip2/LZO track compression and encryption not supported |
 //! | Ogg | RFC 3533, RFC 7845, Vorbis I | Vorbis, Opus and FLAC streams; chained files not supported |
 //! | FLAC | RFC 9639 | ID3v2 tags before `fLaC` are skipped |
+//! | MPEG audio (`.mp3`, `.mp2`) | ISO/IEC 11172-3, 13818-3 | Xing/Info, VBRI and LAME gapless headers; ID3v2 tags; free format not supported |
+//! | ADTS AAC (`.aac`) | ISO/IEC 13818-7 | channel configuration 0 (PCE layouts) not supported |
 //!
 //! Start with [`open_file`] (or [`open`] for any [`MediaSource`]).
 
 mod codec_config;
 mod detect;
+mod elementary;
 mod error;
 mod flac;
 mod mkv;
@@ -95,6 +98,9 @@ pub fn open(mut source: Box<dyn MediaSource>) -> Result<Box<dyn Demuxer>> {
     source.seek(SeekFrom::Start(0))?;
     match detect_format(&probe) {
         Some(ContainerFormat::Flac) => Ok(Box::new(flac::FlacDemuxer::open(source, start)?)),
+        Some(f @ (ContainerFormat::Mp3 | ContainerFormat::Adts)) => Ok(Box::new(
+            elementary::ElementaryDemuxer::open(source, f, start)?,
+        )),
         _ if start > 0 => Err(DemuxError::UnknownFormat),
         Some(ContainerFormat::Ogg) => Ok(Box::new(ogg::OggDemuxer::open(source)?)),
         Some(ContainerFormat::Wav) => Ok(Box::new(wav::WavDemuxer::open(source)?)),

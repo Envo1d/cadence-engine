@@ -25,15 +25,15 @@ Primary platform today is Windows; Linux and macOS follow.
 
 ```text
 crates/
-  engine-core       time bases, timestamps (no dependencies)
+  engine-core       time bases, timestamps, playback speed, display rotation (no dependencies)
   engine-io         local seekable sources, binary read helpers
   engine-media      data model: streams, codec parameters, packets, tags
-  engine-demux      WAV, MP4/MOV, Matroska/WebM, Ogg, FLAC demuxers
+  engine-demux      WAV, MP4/MOV (also fragmented), Matroska/WebM, Ogg, FLAC, raw MP3/MP2 and ADTS AAC demuxers
   engine-metadata   media inspection (probe_file)
   engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, time stretching, lock-free ring
   engine-sync       audio master clock, system clock, playback speed, frame selection for A/V sync
   engine-video      decoded video frames (CPU planes or GPU surfaces), pixel formats, YUV conversion
-  engine-codec      decoder traits, backend registry, PCM/MP3/AAC/Vorbis/FLAC/Opus backends, Annex B conversion
+  engine-codec      decoder traits, backend registry, PCM/MP3/AAC/Vorbis/FLAC/Opus backends (pure Rust), Annex B conversion
   engine-pipeline   demux/decode threads, bounded queues, generation-based seeking
   engine-player     high-level player: play, pause, seek, clock selection, frame to show
   platform-windows  Media Foundation H.264/HEVC/VP9/VP8/AV1 decoding (D3D11/DXVA or software), shared D3D11 device
@@ -50,7 +50,8 @@ tools/
   cadence-decode    decodes a file and reports backends, frame counts and speed
   cadence-play      plays the audio of a file (test bed for output, resampling and clock)
   cadence-player    windowed video player (Windows): Space, Left/Right, Up/Down, F, Esc
-tests/fixtures/     small FFmpeg-generated media files (see scripts/gen-fixtures.sh)
+tests/fixtures/     small FFmpeg-generated media files (see scripts/gen-fixtures.sh), played
+                    end to end by crates/cadence/tests/matrix.rs
 ```
 
 ## Try it

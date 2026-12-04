@@ -46,6 +46,19 @@
 //! applies and after it the new one. Without that, speeding up would make
 //! the clock jump back by `latency · (new - old)`.
 //!
+//! # Smoothing
+//!
+//! Each callback's timing wobbles: callbacks run a little early or late,
+//! and WASAPI reports a latency that grows over the first callbacks after a
+//! start (re-anchoring directly stepped the clock back by up to 17 ms). So a
+//! new anchor does not replace the old one abruptly: the difference between
+//! the position shown at the callback and the new line is kept as a *slew*
+//! that shrinks linearly to zero, the clock running at most 10 % faster or
+//! slower meanwhile. It never moves backwards. Differences over 50 ms are
+//! real discontinuities and apply at once. After the device ran dry or
+//! stalled (everything written has been heard), the clock instead waits at
+//! the start of the next samples until they are audible.
+//!
 //! Files without audio use a [`SystemClock`] instead. [`latest_due`] is the
 //! rule that decides which video frame belongs on screen at a given clock
 //! position.
@@ -62,6 +75,15 @@ use engine_core::{Rational, Speed, Timestamp};
 
 /// Sentinel for "not frozen".
 const NOT_FROZEN: i64 = i64::MIN;
+
+/// The clock absorbs timing differences between callbacks by running at
+/// most 1 / `SLEW_RATE_INV` (10 %) faster or slower than the audio.
+const SLEW_RATE_INV: u64 = 10;
+/// The shortest time over which a difference is absorbed.
+const SLEW_MIN: Duration = Duration::from_millis(20);
+/// Larger differences are discontinuities (a device stall, a lost
+/// callback) and are applied at once.
+const SLEW_LIMIT: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 struct Shared {
@@ -84,6 +106,10 @@ struct Shared {
     played: AtomicU64,
     at_ns: AtomicU64,
     latency_ns: AtomicU64,
+    /// Slew: media units added to the computed position at `at_ns`,
+    /// shrinking linearly to zero at `slew_end_ns` (see [`ClockWriter::advance_switching`]).
+    slew: AtomicI64,
+    slew_end_ns: AtomicU64,
     /// Position held while paused or seeking, in ns; [`NOT_FROZEN`] otherwise.
     frozen_ns: AtomicI64,
     /// `true` for a seek hold: only a `reset` (the output applying the
@@ -113,6 +139,8 @@ pub fn audio_clock(sample_rate: u32) -> Option<(ClockWriter, AudioClock)> {
         played: AtomicU64::new(0),
         at_ns: AtomicU64::new(0),
         latency_ns: AtomicU64::new(0),
+        slew: AtomicI64::new(0),
+        slew_end_ns: AtomicU64::new(0),
         frozen_ns: AtomicI64::new(NOT_FROZEN),
         until_reset: AtomicBool::new(false),
     });
@@ -161,6 +189,8 @@ impl ClockWriter {
             s.end.store(0, Ordering::Relaxed);
             s.played.store(0, Ordering::Relaxed);
             s.at_ns.store(0, Ordering::Relaxed);
+            s.slew.store(0, Ordering::Relaxed);
+            s.slew_end_ns.store(0, Ordering::Relaxed);
         });
         // The flush that a seek hold waited for has now been applied.
         self.shared.until_reset.store(false, Ordering::Relaxed);
@@ -216,28 +246,104 @@ impl ClockWriter {
             let switch_ns = audible_ns.saturating_add(first * 1_000_000_000 / rate);
             self.switch = Some((switch_ns, switch_media, before));
         }
+        let current = self.current();
         let anchor = match self.switch {
             // Until it is heard, a change stays the anchor: earlier samples,
             // at the old speed, are playing before it.
-            Some((ns, media, before)) if ns > at_ns => (ns, media, before),
+            Some((ns, media, before)) if ns > at_ns => (ns, media, before.to_bits()),
             _ => {
                 self.switch = None;
-                (audible_ns, start, speed)
+                // If everything handed over before has been heard already
+                // (the device ran dry or stalled), nothing plays until these
+                // samples are audible: the clock waits at their start (speed
+                // 0 before the anchor) instead of extrapolating back.
+                let starved = current.heard(at_ns, self.shared.sample_rate) >= current.end;
+                (audible_ns, start, if starved { 0 } else { speed.to_bits() })
             }
         };
-        let (end, played) = (self.media, self.frames);
+        let mut next = Snapshot {
+            base_ns: 0,
+            anchor_ns: anchor.0,
+            anchor: anchor.1,
+            before: anchor.2,
+            after: speed.to_bits(),
+            end: self.media,
+            played: self.frames,
+            at_ns,
+            latency_ns,
+            slew: 0,
+            slew_end_ns: 0,
+        };
+        (next.slew, next.slew_end_ns) = self.slew(&current, &next, speed);
         self.publish(|s| {
-            s.anchor_ns.store(anchor.0, Ordering::Relaxed);
-            s.anchor.store(anchor.1, Ordering::Relaxed);
-            s.before.store(anchor.2.to_bits(), Ordering::Relaxed);
-            s.after.store(speed.to_bits(), Ordering::Relaxed);
-            s.end.store(end, Ordering::Relaxed);
-            s.played.store(played, Ordering::Relaxed);
+            s.anchor_ns.store(next.anchor_ns, Ordering::Relaxed);
+            s.anchor.store(next.anchor, Ordering::Relaxed);
+            s.before.store(next.before, Ordering::Relaxed);
+            s.after.store(next.after, Ordering::Relaxed);
+            s.end.store(next.end, Ordering::Relaxed);
+            s.played.store(next.played, Ordering::Relaxed);
             s.at_ns.store(at_ns, Ordering::Relaxed);
             s.latency_ns.store(latency_ns, Ordering::Relaxed);
+            s.slew.store(next.slew, Ordering::Relaxed);
+            s.slew_end_ns.store(next.slew_end_ns, Ordering::Relaxed);
         });
         // Done after publishing, so readers switch straight to the new state.
         self.release_hold();
+    }
+
+    /// The slew that keeps the published position continuous when `next`
+    /// replaces the current state: `(media units, until)`.
+    ///
+    /// Each callback re-anchors the clock on its own timing (when it ran,
+    /// the latency the device reports), and those wobble: callbacks run a
+    /// millisecond early or late, and WASAPI reports a growing latency over
+    /// the first callbacks after a start (13 ms in practice). Re-anchoring
+    /// directly would make the position jump, backwards too. Instead the
+    /// difference at this callback is kept as an offset that shrinks to
+    /// zero, so the clock runs at most 10 % ([`SLEW_RATE_INV`]) faster or slower until
+    /// it is back on the new line, and never moves backwards. A difference
+    /// above [`SLEW_LIMIT`] is a real discontinuity and is applied at once.
+    fn slew(&self, current: &Snapshot, next: &Snapshot, speed: Speed) -> (i64, u64) {
+        let rate = self.shared.sample_rate;
+        let shown = current.heard(next.at_ns, rate);
+        // Nothing heard yet (start, seek): nothing to keep continuous.
+        if shown == 0 {
+            return (0, 0);
+        }
+        let target = next.unclamped(next.at_ns, rate);
+        let error = i128::from(shown) - target;
+        let units_per_s = i128::from(rate) * i128::from(Speed::UNITS_PER_FRAME);
+        let error_ns = error.abs() * 1_000_000_000 / units_per_s;
+        if error == 0 || error_ns > SLEW_LIMIT.as_nanos() as i128 {
+            return (0, 0);
+        }
+        // Wall time to absorb it at SLEW_RATE of the playback speed.
+        let wall_ns = error_ns * i128::from(Speed::UNITS_PER_FRAME) * i128::from(SLEW_RATE_INV)
+            / i128::from(speed.to_bits());
+        let span = u64::try_from(wall_ns)
+            .unwrap_or(u64::MAX)
+            .max(duration_ns(SLEW_MIN));
+        // |error| < SLEW_LIMIT in media units fits an i64.
+        (error as i64, next.at_ns.saturating_add(span))
+    }
+
+    /// The state as last published. The writer is the only one storing, so
+    /// no sequence check is needed.
+    fn current(&self) -> Snapshot {
+        let s = &*self.shared;
+        Snapshot {
+            base_ns: s.base_ns.load(Ordering::Relaxed),
+            anchor_ns: s.anchor_ns.load(Ordering::Relaxed),
+            anchor: s.anchor.load(Ordering::Relaxed),
+            before: s.before.load(Ordering::Relaxed),
+            after: s.after.load(Ordering::Relaxed),
+            end: s.end.load(Ordering::Relaxed),
+            played: s.played.load(Ordering::Relaxed),
+            at_ns: s.at_ns.load(Ordering::Relaxed),
+            latency_ns: s.latency_ns.load(Ordering::Relaxed),
+            slew: s.slew.load(Ordering::Relaxed),
+            slew_end_ns: s.slew_end_ns.load(Ordering::Relaxed),
+        }
     }
 
     /// A callback means the device is running again: release a pause
@@ -284,6 +390,43 @@ struct Snapshot {
     played: u64,
     at_ns: u64,
     latency_ns: u64,
+    slew: i64,
+    slew_end_ns: u64,
+}
+
+impl Snapshot {
+    /// Media units heard at `now_ns` (since the epoch), before the clamp:
+    /// interpolated from the anchor, plus what is left of the slew.
+    fn unclamped(&self, now_ns: u64, sample_rate: u32) -> i128 {
+        // Time since the anchor became audible; before it, the speed of
+        // the samples that were playing then applies.
+        let since = i128::from(now_ns) - i128::from(self.anchor_ns);
+        let speed = if since >= 0 { self.after } else { self.before };
+        let advanced = since * i128::from(sample_rate) * i128::from(speed) / 1_000_000_000;
+        i128::from(self.anchor) + advanced + self.slew_at(now_ns)
+    }
+
+    /// The slew left at `now_ns`: all of it up to the callback that set it,
+    /// then shrinking linearly to zero at `slew_end_ns`.
+    fn slew_at(&self, now_ns: u64) -> i128 {
+        if self.slew == 0 || now_ns >= self.slew_end_ns {
+            return 0;
+        }
+        let span = self.slew_end_ns.saturating_sub(self.at_ns).max(1);
+        let left = self.slew_end_ns - now_ns.max(self.at_ns);
+        i128::from(self.slew) * i128::from(left) / i128::from(span)
+    }
+
+    /// Media units heard at `now_ns`: nothing before audio has flowed, and
+    /// never more than what was handed to the device.
+    fn heard(&self, now_ns: u64, sample_rate: u32) -> u64 {
+        if self.at_ns == 0 && self.end == 0 {
+            return 0;
+        }
+        // In range after the clamp.
+        self.unclamped(now_ns, sample_rate)
+            .clamp(0, i128::from(self.end)) as u64
+    }
 }
 
 /// The reading side: cheap to clone, safe to query from any thread.
@@ -360,17 +503,8 @@ impl AudioClock {
     fn compute_ns(&self, now: Instant) -> i64 {
         let snap = self.snapshot();
         let rate = u128::from(self.shared.sample_rate);
-        let playing = if snap.at_ns == 0 && snap.end == 0 {
-            0
-        } else {
-            let now_ns = duration_ns(now.saturating_duration_since(self.shared.epoch));
-            // Time since the anchor became audible; before it, the speed
-            // of the samples that were playing then applies.
-            let since = i128::from(now_ns) - i128::from(snap.anchor_ns);
-            let speed = if since >= 0 { snap.after } else { snap.before };
-            let advanced = since * rate as i128 * i128::from(speed) / 1_000_000_000;
-            (i128::from(snap.anchor) + advanced).clamp(0, i128::from(snap.end)) as u128
-        };
+        let now_ns = duration_ns(now.saturating_duration_since(self.shared.epoch));
+        let playing = snap.heard(now_ns, self.shared.sample_rate) as u128;
         let played_ns = playing * 1_000_000_000 / (rate * u128::from(Speed::UNITS_PER_FRAME));
         let played_ns = i64::try_from(played_ns).unwrap_or(i64::MAX);
         snap.base_ns.saturating_add(played_ns)
@@ -394,6 +528,8 @@ impl AudioClock {
                 played: s.played.load(Ordering::Relaxed),
                 at_ns: s.at_ns.load(Ordering::Relaxed),
                 latency_ns: s.latency_ns.load(Ordering::Relaxed),
+                slew: s.slew.load(Ordering::Relaxed),
+                slew_end_ns: s.slew_end_ns.load(Ordering::Relaxed),
             };
             // Orders the field loads before the second sequence load.
             fence(Ordering::Acquire);
@@ -754,6 +890,89 @@ mod tests {
         assert!((ms(c.position_at(t0 + 400 * MS)) - 300.0).abs() < 0.05);
         c.play(t0 + 400 * MS);
         assert!((ms(c.position_at(t0 + 500 * MS)) - 350.0).abs() < 0.05);
+    }
+
+    /// Samples the position every 0.5 ms from `from` to `to`.
+    fn trace(c: &AudioClock, from: Instant, to: Instant) -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut t = from;
+        while t <= to {
+            out.push(ms(c.position_at(t)));
+            t += Duration::from_micros(500);
+        }
+        out
+    }
+
+    fn assert_monotonic(positions: &[f64]) {
+        for w in positions.windows(2) {
+            assert!(
+                w[1] >= w[0] - 1e-6,
+                "clock moved back: {} -> {}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn growing_start_latency_is_absorbed_without_moving_back() {
+        // WASAPI after a start: the reported latency grows from 20 to 33 ms
+        // over the first callbacks. Re-anchoring directly would step back.
+        let (mut w, c) = clock();
+        let t0 = Instant::now();
+        let latency = |i: u32| if i < 3 { 20 * MS } else { 33 * MS };
+        let mut positions = Vec::new();
+        for i in 0..40u32 {
+            let at = t0 + i * 10 * MS;
+            w.advance(480, Speed::ONE, at, latency(i));
+            positions.extend(trace(&c, at, at + 10 * MS - Duration::from_micros(1)));
+        }
+        assert_monotonic(&positions);
+        // 13 ms absorbed at 10 % takes 130 ms; by 400 ms the clock is on the
+        // new line: 400 ms - 33 ms.
+        let t = t0 + 395 * MS;
+        assert!(
+            (ms(c.position_at(t)) - 362.0).abs() < 0.05,
+            "{}",
+            ms(c.position_at(t))
+        );
+    }
+
+    #[test]
+    fn callback_jitter_is_smoothed() {
+        let (mut w, c) = clock();
+        let t0 = Instant::now();
+        let jitter: [i64; 8] = [0, 900, -700, 300, -1000, 600, 0, -400];
+        let at = |i: u32| {
+            let j = jitter[i as usize % jitter.len()];
+            let base = t0 + Duration::from_millis(5) + i * 10 * MS;
+            let shift = Duration::from_micros(j.unsigned_abs());
+            if j >= 0 { base + shift } else { base - shift }
+        };
+        let mut positions = Vec::new();
+        for i in 0..64u32 {
+            w.advance(480, Speed::ONE, at(i), 20 * MS);
+            // Read until the next callback runs.
+            positions.extend(trace(&c, at(i), at(i + 1) - Duration::from_micros(1)));
+        }
+        assert_monotonic(&positions);
+    }
+
+    #[test]
+    fn a_stalled_device_waits_for_new_samples() {
+        // The device stalls for 100 ms: everything written has been heard,
+        // and the clock waits at the end of it until the next samples are
+        // audible instead of stepping back to meet their timing.
+        let (mut w, c) = clock();
+        let t0 = Instant::now();
+        w.advance(480, Speed::ONE, t0, 20 * MS);
+        w.advance(480, Speed::ONE, t0 + 10 * MS, 20 * MS);
+        w.advance(480, Speed::ONE, t0 + 120 * MS, 20 * MS);
+        // The third callback's first sample (10 ms of media) is heard at 140 ms.
+        assert_monotonic(&trace(&c, t0 + 120 * MS, t0 + 200 * MS));
+        assert!((ms(c.position_at(t0 + 125 * MS)) - 20.0).abs() < 0.05);
+        assert!((ms(c.position_at(t0 + 140 * MS)) - 20.0).abs() < 0.05);
+        assert!((ms(c.position_at(t0 + 145 * MS)) - 25.0).abs() < 0.05);
     }
 
     #[test]

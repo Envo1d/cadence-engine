@@ -4,11 +4,12 @@
 use std::collections::VecDeque;
 
 use engine_audio::AudioFrame;
-use engine_core::{Rational, rescale};
 use engine_media::{CodecId, Packet, StreamInfo};
 use rusty_aac::{AacDecoder, Error as AacError};
 
-use crate::{AudioDecoder, BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result};
+use crate::{
+    AudioDecoder, BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result, SampleClock,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AacBackend;
@@ -39,7 +40,7 @@ impl DecoderBackend for AacBackend {
             inner,
             config,
             out: VecDeque::new(),
-            next_pts: None,
+            clock: SampleClock::default(),
         }))
     }
 }
@@ -48,8 +49,10 @@ struct AacStreamDecoder {
     inner: AacDecoder,
     config: Option<std::sync::Arc<[u8]>>,
     out: VecDeque<AudioFrame>,
-    /// Extrapolated timestamp for packets that carry none.
-    next_pts: Option<i64>,
+    /// Anchored on the first packet, then counts samples: Matroska rounds
+    /// packet timestamps to whole milliseconds, which would make frames
+    /// overlap or leave gaps of a few samples.
+    clock: SampleClock,
 }
 
 impl std::fmt::Debug for AacStreamDecoder {
@@ -74,19 +77,23 @@ impl AudioDecoder for AacStreamDecoder {
             }
         };
         let rate = decoded.sample_rate;
-        let pts = packet
-            .pts
-            .zip(Rational::per_second(u64::from(rate)))
-            .map(|(p, tb)| rescale(p, packet.time_base, tb))
-            .or(self.next_pts);
+        let mut samples = decoded.samples;
+        // Matroska marks encoder padding on the last packet.
+        if !packet.discard_padding.is_zero() {
+            let ch = usize::from(decoded.channels.max(1));
+            let padding = (packet.discard_padding.as_secs_f64() * f64::from(rate)).round() as usize;
+            let keep = (samples.len() / ch).saturating_sub(padding);
+            samples.truncate(keep * ch);
+        }
+        self.clock.observe(packet.pts, packet.time_base, rate);
         let frame = AudioFrame {
-            pts,
+            pts: None,
             sample_rate: rate,
             channels: decoded.channels,
-            samples: decoded.samples,
+            samples,
         };
-        self.next_pts = pts.map(|p| p + frame.frames() as i64);
-        self.out.push_back(frame);
+        let pts = self.clock.stamp(frame.frames());
+        self.out.push_back(AudioFrame { pts, ..frame });
         Ok(())
     }
 
@@ -109,6 +116,6 @@ impl AudioDecoder for AacStreamDecoder {
             self.inner = d;
         }
         self.out.clear();
-        self.next_pts = None;
+        self.clock.reset();
     }
 }

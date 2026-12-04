@@ -6,21 +6,32 @@ use std::path::PathBuf;
 
 use engine_demux::{DemuxError, open};
 
-const FIXTURES: [&str; 8] = [
-    "sine.flac",
-    "flac.oga",
-    "vorbis.ogg",
-    "opus.opus",
-    "sine-8k-s16.wav",
-    "h264-aac.mp4",
-    "hevc-mp3.mkv",
-    "h264-aac-live.mkv",
-];
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
+}
+
+/// Every media fixture, so a new one is covered without touching this file.
+fn fixtures() -> Vec<String> {
+    const MEDIA: [&str; 13] = [
+        "wav", "flac", "oga", "ogg", "opus", "mp4", "m4a", "mov", "mkv", "webm", "mp3", "mp2",
+        "aac",
+    ];
+    let dir = fixtures_dir();
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| {
+            n.rsplit_once('.')
+                .is_some_and(|(_, ext)| MEDIA.contains(&ext))
+        })
+        .collect();
+    names.sort();
+    assert!(names.len() >= 20, "fixtures missing: {names:?}");
+    names
+}
 
 fn load(name: &str) -> Vec<u8> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name);
+    let p = fixtures_dir().join(name);
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
@@ -38,8 +49,8 @@ fn exercise(bytes: Vec<u8>) -> Result<usize, DemuxError> {
 
 #[test]
 fn truncated_files_do_not_panic() {
-    for name in FIXTURES {
-        let full = load(name);
+    for name in fixtures() {
+        let full = load(&name);
         let step = (full.len() / 97).max(1);
         for cut in (0..full.len()).step_by(step) {
             let _ = exercise(full[..cut].to_vec());
@@ -57,8 +68,8 @@ fn corrupted_files_do_not_panic() {
         state ^= state << 17;
         state
     };
-    for name in FIXTURES {
-        let original = load(name);
+    for name in fixtures() {
+        let original = load(&name);
         for _ in 0..300 {
             let mut bytes = original.clone();
             // Corrupt a few bytes, biased towards the header region where

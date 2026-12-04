@@ -17,7 +17,7 @@ rusty_mp3.workspace = true
 rusty_aac.workspace = true
 lewton.workspace = true
 claxon.workspace = true
-opus-decoder.workspace = true
+opus-rs.workspace = true
 
 [dev-dependencies]
 engine-demux.workspace = true

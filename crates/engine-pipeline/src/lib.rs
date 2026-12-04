@@ -312,7 +312,7 @@ impl Pipeline {
         // already started.
         if let Some((stream, opened, sink)) = audio {
             let (sh, ev) = (Arc::clone(&shared), events_tx.clone());
-            let end = stream.duration_as();
+            let end = stream.end_as();
             let t = spawn(
                 "cadence-audio",
                 Box::new(move || threads::audio(&sh, end, opened.decoder, sink, &ev)),
