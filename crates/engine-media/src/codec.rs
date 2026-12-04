@@ -70,6 +70,8 @@ pub enum CodecId {
     Vp8,
     Vp9,
     Mpeg4Part2,
+    /// Apple ProRes (any 422 or 4444 profile; see `CodecParameters::profile`).
+    ProRes,
     // Audio
     Pcm(PcmEncoding),
     Aac,
@@ -94,9 +96,13 @@ pub enum CodecId {
 impl CodecId {
     pub fn media_type(&self) -> MediaType {
         match self {
-            Self::H264 | Self::Hevc | Self::Av1 | Self::Vp8 | Self::Vp9 | Self::Mpeg4Part2 => {
-                MediaType::Video
-            }
+            Self::H264
+            | Self::Hevc
+            | Self::Av1
+            | Self::Vp8
+            | Self::Vp9
+            | Self::Mpeg4Part2
+            | Self::ProRes => MediaType::Video,
             Self::Pcm(_)
             | Self::Aac
             | Self::Mp3
@@ -121,6 +127,7 @@ impl CodecId {
             Self::Vp8 => "vp8",
             Self::Vp9 => "vp9",
             Self::Mpeg4Part2 => "mpeg4",
+            Self::ProRes => "prores",
             Self::Pcm(p) => p.name(),
             Self::Aac => "aac",
             Self::Mp3 => "mp3",

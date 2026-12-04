@@ -165,13 +165,13 @@ impl SampleClock {
         time_base: engine_core::Rational,
         sample_rate: u32,
     ) {
-        if self.next.is_none() {
-            if let (Some(pts), Some(tb)) = (
+        if self.next.is_none()
+            && let (Some(pts), Some(tb)) = (
                 pts,
                 engine_core::Rational::per_second(u64::from(sample_rate)),
-            ) {
-                self.next = Some(engine_core::rescale(pts, time_base, tb));
-            }
+            )
+        {
+            self.next = Some(engine_core::rescale(pts, time_base, tb));
         }
     }
 

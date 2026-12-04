@@ -237,10 +237,10 @@ impl MkvDemuxer {
         if let Some(raw) = &header.tags {
             parse_tags(raw, &tracks, &mut tags, &mut streams)?;
         }
-        if tags.get(&TagKey::Encoder).is_none() {
-            if let Some(app) = writing_app {
-                tags.push(TagKey::Encoder, app);
-            }
+        if tags.get(&TagKey::Encoder).is_none()
+            && let Some(app) = writing_app
+        {
+            tags.push(TagKey::Encoder, app);
         }
 
         // --- Cues
@@ -606,10 +606,11 @@ fn parse_tags(
                 // mkvmerge and FFmpeg write a per-track DURATION tag
                 // ("HH:MM:SS.nnnnnnnnn"); it is the only per-track duration
                 // Matroska offers without scanning the file.
-                if name.eq_ignore_ascii_case("DURATION") && s.duration.is_none() {
-                    if let Some(d) = parse_hms(&value) {
-                        s.duration = Some(s.time_base.duration_to_ticks(d));
-                    }
+                if name.eq_ignore_ascii_case("DURATION")
+                    && s.duration.is_none()
+                    && let Some(d) = parse_hms(&value)
+                {
+                    s.duration = Some(s.time_base.duration_to_ticks(d));
                 }
                 s.tags.push(tag_key(&name), value.clone());
             }

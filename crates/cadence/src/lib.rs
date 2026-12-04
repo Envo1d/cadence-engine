@@ -79,6 +79,7 @@ impl Player {
         codec_av1::register(&mut registry);
         codec_vp9::register(&mut registry);
         codec_vp8::register(&mut registry);
+        codec_prores::register(&mut registry);
         #[cfg(windows)]
         let gpu = if config.gpu_frames && config.hardware != HardwarePolicy::Disable {
             platform_windows::GpuContext::new().ok()

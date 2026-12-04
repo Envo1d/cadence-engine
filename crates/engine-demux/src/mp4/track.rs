@@ -218,6 +218,7 @@ fn parse_stsd(stsd: &[u8]) -> Result<SampleDescription> {
         b"vp08" => Some(CodecId::Vp8),
         b"vp09" => Some(CodecId::Vp9),
         b"mp4v" => Some(CodecId::Mpeg4Part2),
+        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Some(CodecId::ProRes),
         _ => None,
     };
     if let Some(codec) = video_codec {
@@ -295,6 +296,9 @@ fn parse_visual_entry(entry: &[u8], codec_id: CodecId, tag: String) -> Result<Sa
     codec.profile = match (&codec.codec, codec.extra_data.as_deref()) {
         (CodecId::H264, Some([_, p, c, ..])) => Some(h264_profile(*p, *c).to_owned()),
         (CodecId::Hevc, Some([_, p, ..])) => Some(hevc_profile(*p & 0x1F).to_owned()),
+        (CodecId::ProRes, _) => {
+            prores_profile(codec.codec_tag.as_deref().unwrap_or("")).map(str::to_owned)
+        }
         _ => None,
     };
     codec.params = MediaParams::Video(video);
@@ -325,6 +329,19 @@ pub(crate) fn h264_profile(idc: u8, constraints: u8) -> &'static str {
         244 => "High 4:4:4",
         _ => "other",
     }
+}
+
+/// ProRes profile name from its FourCC (MP4 sample entry, Matroska CodecPrivate).
+pub(crate) fn prores_profile(fourcc: &str) -> Option<&'static str> {
+    Some(match fourcc {
+        "apco" => "422 Proxy",
+        "apcs" => "422 LT",
+        "apcn" => "422",
+        "apch" => "422 HQ",
+        "ap4h" => "4444",
+        "ap4x" => "4444 XQ",
+        _ => return None,
+    })
 }
 
 pub(crate) fn hevc_profile(idc: u8) -> &'static str {
@@ -428,14 +445,14 @@ fn parse_audio_entry(entry: &[u8], kind: &FourCc, tag: String) -> Result<SampleD
 
     // The AudioSpecificConfig is authoritative for AAC (the sample entry
     // often states the core rate of HE-AAC, or 0 channels).
-    if codec.codec == CodecId::Aac {
-        if let Some(cfg) = codec.extra_data.as_deref().and_then(parse_aac_config) {
-            audio.sample_rate = cfg.sample_rate;
-            if let Some(ch) = cfg.channels() {
-                audio.channels = ch;
-            }
-            codec.profile = Some(cfg.profile_name().to_owned());
+    if codec.codec == CodecId::Aac
+        && let Some(cfg) = codec.extra_data.as_deref().and_then(parse_aac_config)
+    {
+        audio.sample_rate = cfg.sample_rate;
+        if let Some(ch) = cfg.channels() {
+            audio.channels = ch;
         }
+        codec.profile = Some(cfg.profile_name().to_owned());
     }
 
     let pcm_frame_bytes = match &codec.codec {

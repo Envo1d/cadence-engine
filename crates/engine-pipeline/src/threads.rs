@@ -224,10 +224,10 @@ pub(crate) fn audio(
                     // says where the real audio ends.
                     let to = end.map_or(i64::MAX, |e| (e.as_secs_f64() * rate).round() as i64);
                     let samples = frame.samples_between(from, to);
-                    if !samples.is_empty() {
-                        if let Err(e) = converter.push(&frame, samples, &mut out) {
-                            report(e.to_string());
-                        }
+                    if !samples.is_empty()
+                        && let Err(e) = converter.push(&frame, samples, &mut out)
+                    {
+                        report(e.to_string());
                     }
                 }
                 Ok(None) => break,
@@ -237,10 +237,8 @@ pub(crate) fn audio(
                 }
             }
         }
-        if at_eof {
-            if let Err(e) = converter.finish(&mut out) {
-                report(e.to_string());
-            }
+        if at_eof && let Err(e) = converter.finish(&mut out) {
+            report(e.to_string());
         }
         if !write_all(shared, sink.as_mut(), &out, generation) {
             continue;

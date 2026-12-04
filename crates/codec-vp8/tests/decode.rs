@@ -52,11 +52,11 @@ fn decode(name: &str, threads: Option<usize>, seek: Option<Duration>) -> Vec<u64
     if let Some(t) = seek {
         // Decode a few packets first so the flush has state to discard.
         for _ in 0..8 {
-            if let Ok(Some(p)) = demuxer.read_packet() {
-                if p.stream_index == stream.index {
-                    let _ = dec.send_packet(&p);
-                    while let Ok(Some(_)) = dec.receive_frame() {}
-                }
+            if let Ok(Some(p)) = demuxer.read_packet()
+                && p.stream_index == stream.index
+            {
+                let _ = dec.send_packet(&p);
+                while let Ok(Some(_)) = dec.receive_frame() {}
             }
         }
         demuxer.seek(t).unwrap_or_else(|e| panic!("{e}"));

@@ -136,11 +136,11 @@ fn scan(
         if s.packet_count.is_none() {
             s.packet_count = Some(stats[i].packets);
         }
-        if s.codec.bit_rate.is_none() {
-            if let Some(d) = s.duration_as().filter(|d| !d.is_zero()) {
-                s.codec.bit_rate =
-                    Some((u128::from(stats[i].bytes) * 8 * 1_000_000_000 / d.as_nanos()) as u64);
-            }
+        if s.codec.bit_rate.is_none()
+            && let Some(d) = s.duration_as().filter(|d| !d.is_zero())
+        {
+            s.codec.bit_rate =
+                Some((u128::from(stats[i].bytes) * 8 * 1_000_000_000 / d.as_nanos()) as u64);
         }
     }
     Ok(stats)

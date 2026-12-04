@@ -39,13 +39,13 @@ fn plays_h264_to_the_end_with_gpu_frames() {
     let mut last = None;
     while p.state() != PlayerState::Ended {
         assert!(Instant::now() < deadline, "did not finish");
-        if p.update() {
-            if let Some(f) = p.current_frame() {
-                if cadence::d3d11_texture(f).is_some() {
-                    gpu_frames += 1;
-                }
-                last = f.pts_timestamp();
+        if p.update()
+            && let Some(f) = p.current_frame()
+        {
+            if cadence::d3d11_texture(f).is_some() {
+                gpu_frames += 1;
             }
+            last = f.pts_timestamp();
         }
         std::thread::sleep(Duration::from_millis(4));
     }
@@ -202,4 +202,27 @@ fn software_av1_vp9_and_vp8_use_the_rust_decoders() {
         assert_eq!(decoder.backend, backend, "{name}");
         assert_eq!((decoder.frames, decoder.errors), (25, 0), "{name}");
     }
+}
+
+/// ProRes decodes in software only; its 10-bit 4:2:2 frames reach the
+/// application as such.
+#[test]
+fn plays_prores_to_the_end() {
+    let mut p =
+        Player::open_with(fixture("prores-hq.mov"), silent()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.play().is_ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline, "did not finish");
+        p.update();
+        if let Some(f) = p.current_frame() {
+            assert_eq!(f.format, cadence::PixelFormat::Yuv422p10);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let Some(decoder) = p.video_decoder() else {
+        panic!("no video decoder");
+    };
+    assert_eq!(decoder.backend, "oxideav-prores");
+    assert_eq!((decoder.frames, decoder.errors), (5, 0));
 }

@@ -106,10 +106,10 @@ fn decode_with(
     if let Some(t) = seek {
         // Decode a few packets first so the flush has state to discard.
         for _ in 0..5 {
-            if let Ok(Some(p)) = demuxer.read_packet() {
-                if p.stream_index == stream.index {
-                    let _ = dec.send_packet(&p);
-                }
+            if let Ok(Some(p)) = demuxer.read_packet()
+                && p.stream_index == stream.index
+            {
+                let _ = dec.send_packet(&p);
             }
         }
         demuxer.seek(t).unwrap_or_else(|e| panic!("{e}"));

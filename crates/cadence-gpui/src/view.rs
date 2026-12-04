@@ -229,10 +229,10 @@ impl VideoPlayer {
                     match self.converter.convert(frame, aspect, max) {
                         Ok(bgra) => {
                             self.last_error = None;
-                            if let Some(image) = to_render_image(bgra) {
-                                if let Some((_, old)) = self.image.replace((key, image)) {
-                                    self.retired.push(old);
-                                }
+                            if let Some(image) = to_render_image(bgra)
+                                && let Some((_, old)) = self.image.replace((key, image))
+                            {
+                                self.retired.push(old);
                             }
                         }
                         Err(e) => self.last_error = Some(e.to_string()),

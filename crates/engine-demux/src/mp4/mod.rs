@@ -25,7 +25,7 @@ use self::boxes::{Boxes, FMT, find, full_box};
 use self::track::Track;
 use crate::{DemuxError, Demuxer, Result};
 
-pub(crate) use self::track::{h264_profile, hevc_profile};
+pub(crate) use self::track::{h264_profile, hevc_profile, prores_profile};
 
 /// The `moov` box is read whole. Real files keep it to a few MiB even for
 /// hours of video; this cap rejects corrupt sizes before allocating.
@@ -118,10 +118,10 @@ impl Mp4Demuxer {
         let mut tracks = Vec::new();
         for b in Boxes::new(&moov) {
             let (kind, payload) = b?;
-            if &kind == b"trak" {
-                if let Some(t) = track::parse_trak(payload, tracks.len(), movie_timescale)? {
-                    tracks.push(t);
-                }
+            if &kind == b"trak"
+                && let Some(t) = track::parse_trak(payload, tracks.len(), movie_timescale)?
+            {
+                tracks.push(t);
             }
         }
         if tracks.is_empty() {

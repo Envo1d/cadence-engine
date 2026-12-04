@@ -28,7 +28,7 @@ crates/
   engine-core       time bases, timestamps (no dependencies)
   engine-io         local seekable sources, binary read helpers
   engine-media      data model: streams, codec parameters, packets, tags
-  engine-demux      WAV, MP4, Matroska/WebM demuxers
+  engine-demux      WAV, MP4/MOV, Matroska/WebM demuxers
   engine-metadata   media inspection (probe_file)
   engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, lock-free ring
   engine-sync       audio master clock, system clock, frame selection for A/V sync
@@ -40,6 +40,7 @@ crates/
   codec-av1         software AV1 decoding through rav1d (Rust port of dav1d)
   codec-vp9         software VP9 decoding through vp9-mt (pure Rust, multi-threaded)
   codec-vp8         software VP8 decoding through vp8-decoder (pure Rust)
+  codec-prores      software Apple ProRes decoding (422 and 4444) through oxideav-prores
   audio-output      sound card output through cpal (WASAPI on Windows)
   video-renderer    D3D11 video-processor rendering to windows and textures
   cadence           facade for applications: one dependency, Player::open, BGRA frame conversion
@@ -98,7 +99,7 @@ let config = PlayerConfig {
 let player = cadence::Player::open_with(Source::file("movie.mkv"), config)?;
 ```
 
-Rust 1.87 or newer is required. On Windows, rav1d's assembly is built with the NASM
+Rust 1.95 or newer is required (oxideav-prores needs it). On Windows, rav1d's assembly is built with the NASM
 in `build-tools/` (wired up in `.cargo/config.toml`). On Linux, audio output needs the ALSA
 development package (`libasound2-dev` / `alsa-lib-devel`).
 

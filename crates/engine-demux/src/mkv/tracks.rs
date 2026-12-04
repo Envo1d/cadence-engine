@@ -9,7 +9,7 @@ use engine_media::{
 use super::ebml::{Elements, FMT, float, string, uint};
 use super::ids::*;
 use crate::codec_config::{parse_aac_config, parse_wave_format};
-use crate::mp4::{h264_profile, hevc_profile};
+use crate::mp4::{h264_profile, hevc_profile, prores_profile};
 use crate::{DemuxError, Result};
 
 /// How block payloads of a track must be transformed before use.
@@ -42,10 +42,10 @@ pub(super) fn parse_tracks(data: &[u8]) -> Result<Vec<TrackEntry>> {
     let mut out = Vec::new();
     for el in Elements::new(data) {
         let (id, body) = el?;
-        if id == TRACK_ENTRY {
-            if let Some(t) = parse_track_entry(body)? {
-                out.push(t);
-            }
+        if id == TRACK_ENTRY
+            && let Some(t) = parse_track_entry(body)?
+        {
+            out.push(t);
         }
     }
     Ok(out)
@@ -110,6 +110,10 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
             codec.profile = match (&codec.codec, private) {
                 (CodecId::H264, Some([_, p, c, ..])) => Some(h264_profile(*p, *c).to_owned()),
                 (CodecId::Hevc, Some([_, p, ..])) => Some(hevc_profile(*p & 0x1F).to_owned()),
+                (CodecId::ProRes, Some(tag)) => std::str::from_utf8(tag)
+                    .ok()
+                    .and_then(prores_profile)
+                    .map(str::to_owned),
                 _ => None,
             };
         }
@@ -126,19 +130,19 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
                 CodecId::Flac | CodecId::Alac => a.bits_per_sample,
                 _ => None,
             };
-            if codec.codec == CodecId::Aac {
-                if let Some(cfg) = private.and_then(parse_aac_config) {
-                    a.sample_rate = cfg.sample_rate;
-                    if let Some(ch) = cfg.channels() {
-                        a.channels = ch;
-                    }
-                    codec.profile = Some(cfg.profile_name().to_owned());
+            if codec.codec == CodecId::Aac
+                && let Some(cfg) = private.and_then(parse_aac_config)
+            {
+                a.sample_rate = cfg.sample_rate;
+                if let Some(ch) = cfg.channels() {
+                    a.channels = ch;
                 }
+                codec.profile = Some(cfg.profile_name().to_owned());
             }
-            if codec_id == "A_MS/ACM" {
-                if let Some(wf) = private.and_then(|p| parse_wave_format(p, FMT).ok()) {
-                    a = wf.audio;
-                }
+            if codec_id == "A_MS/ACM"
+                && let Some(wf) = private.and_then(|p| parse_wave_format(p, FMT).ok())
+            {
+                a = wf.audio;
             }
             codec.params = MediaParams::Audio(a);
         }
@@ -259,6 +263,7 @@ fn map_codec(id: &str, audio: Option<&AudioParams>, private: Option<&[u8]>) -> R
         "V_VP8" => Ok(CodecId::Vp8),
         "V_VP9" => Ok(CodecId::Vp9),
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => Ok(CodecId::Mpeg4Part2),
+        "V_PRORES" => Ok(CodecId::ProRes),
         "V_MS/VFW/FOURCC" => Ok(vfw_codec(private)),
         "A_MPEG/L3" => Ok(CodecId::Mp3),
         "A_MPEG/L2" | "A_MPEG/L1" => Ok(CodecId::Mp2),

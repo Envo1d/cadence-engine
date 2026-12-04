@@ -387,16 +387,16 @@ impl Player {
     /// milliseconds.
     pub fn seek(&mut self, target: Duration) {
         let target = self.duration().map_or(target, |d| target.min(d));
-        if self.output.is_none() {
-            if let Clock::Audio(_) = self.clock {
-                self.clock = Clock::System(SystemClock::new());
-            }
+        if self.output.is_none()
+            && let Clock::Audio(_) = self.clock
+        {
+            self.clock = Clock::System(SystemClock::new());
         }
         // Back to the audio clock if an earlier end-of-audio switched away.
-        if let (Some(o), Clock::System(_)) = (&self.output, &self.clock) {
-            if self.pipeline.audio_stream().is_some() {
-                self.clock = Clock::Audio(o.clock().clone());
-            }
+        if let (Some(o), Clock::System(_)) = (&self.output, &self.clock)
+            && self.pipeline.audio_stream().is_some()
+        {
+            self.clock = Clock::Audio(o.clock().clone());
         }
         match &mut self.clock {
             // The writer's flush holds the clock too, but only once the

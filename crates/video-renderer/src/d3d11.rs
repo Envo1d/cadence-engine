@@ -287,13 +287,13 @@ impl VideoRenderer {
 
     /// The texture and array slice holding `frame` on this device.
     fn input_texture(&mut self, frame: &VideoFrame) -> Result<(ID3D11Texture2D, u32)> {
-        if let FrameData::Gpu(surface) = &frame.data {
-            if let Some(d3d) = surface.as_any().downcast_ref::<D3D11Surface>() {
-                // SAFETY: plain call; returns an owned reference to the device.
-                let owner = unsafe { d3d.texture().GetDevice() }.ok();
-                if owner.as_ref() == Some(&self.device) {
-                    return Ok((d3d.texture().clone(), d3d.subresource()));
-                }
+        if let FrameData::Gpu(surface) = &frame.data
+            && let Some(d3d) = surface.as_any().downcast_ref::<D3D11Surface>()
+        {
+            // SAFETY: plain call; returns an owned reference to the device.
+            let owner = unsafe { d3d.texture().GetDevice() }.ok();
+            if owner.as_ref() == Some(&self.device) {
+                return Ok((d3d.texture().clone(), d3d.subresource()));
             }
         }
         // System memory, a foreign GPU surface, or another device: upload.
@@ -472,10 +472,10 @@ impl VideoRenderer {
     }
 
     fn output_view(&mut self, target: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorOutputView> {
-        if let Some((t, v)) = &self.output {
-            if t == target {
-                return Ok(v.clone());
-            }
+        if let Some((t, v)) = &self.output
+            && t == target
+        {
+            return Ok(v.clone());
         }
         let Some(p) = &self.processor else {
             return Err(RenderError::Api("video processor missing".into()));

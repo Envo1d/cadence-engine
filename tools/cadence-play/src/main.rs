@@ -224,14 +224,14 @@ fn play(args: &Args) -> Result<(), BoxError> {
                 if let Some(e) = output.poll_error() {
                     return Err(e.into());
                 }
-                if let Some((at, to)) = jump {
-                    if output.clock().position().as_secs_f64() >= at {
-                        jump = None;
-                        println!("\njump {at:.2} s -> {to:.2} s");
-                        path.seek(demuxer.as_mut(), &mut writer, to)?;
-                        eof = false;
-                        break;
-                    }
+                if let Some((at, to)) = jump
+                    && output.clock().position().as_secs_f64() >= at
+                {
+                    jump = None;
+                    println!("\njump {at:.2} s -> {to:.2} s");
+                    path.seek(demuxer.as_mut(), &mut writer, to)?;
+                    eof = false;
+                    break;
                 }
             }
         }

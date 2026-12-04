@@ -332,10 +332,10 @@ impl MfVideoDecoder {
                         (u64::from(width) << 32) | u64::from(height),
                     )?;
                 }
-                if let Some(r) = frame_rate {
-                    if let (Ok(n), Ok(d)) = (u32::try_from(r.num()), u32::try_from(r.den())) {
-                        t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(n) << 32) | u64::from(d))?;
-                    }
+                if let Some(r) = frame_rate
+                    && let (Ok(n), Ok(d)) = (u32::try_from(r.num()), u32::try_from(r.den()))
+                {
+                    t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(n) << 32) | u64::from(d))?;
                 }
                 t.SetUINT32(
                     &MF_MT_INTERLACE_MODE,
@@ -660,10 +660,10 @@ unsafe fn copy_planes(
         return Err(bad("decoded buffer smaller than the picture"));
     }
     let chroma_offset = luma_rows * pitch;
-    if let Some(l) = len {
-        if chroma_offset + c_rows * pitch > l + (pitch - c_bytes) {
-            return Err(bad("decoded buffer too short for the chroma plane"));
-        }
+    if let Some(l) = len
+        && chroma_offset + c_rows * pitch > l + (pitch - c_bytes)
+    {
+        return Err(bad("decoded buffer too short for the chroma plane"));
     }
     let copy = |offset: usize, row_bytes: usize, rows: usize| -> Plane {
         let mut data = Vec::with_capacity(row_bytes * rows);

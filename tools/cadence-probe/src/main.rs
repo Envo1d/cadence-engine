@@ -75,11 +75,11 @@ fn main() -> ExitCode {
                 continue;
             }
         }
-        if args.packets > 0 {
-            if let Err(e) = list_packets(path, args.packets) {
-                eprintln!("{}: {e}", path.display());
-                failed = true;
-            }
+        if args.packets > 0
+            && let Err(e) = list_packets(path, args.packets)
+        {
+            eprintln!("{}: {e}", path.display());
+            failed = true;
         }
     }
     if failed {

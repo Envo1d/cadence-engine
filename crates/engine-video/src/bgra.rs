@@ -93,7 +93,7 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
         // Sample at pixel centres.
         let sy = ((oy * 2 + 1) * sh / (dh * 2)).min(sh - 1);
         let cy = sy >> shy;
-        for (ox, px) in row.chunks_exact_mut(4).enumerate() {
+        for (ox, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let sx = ((ox * 2 + 1) * sw / (dw * 2)).min(sw - 1);
             let cx = sx >> shx;
             let y = sample(y_plane, sy, sx)?;

@@ -104,50 +104,66 @@ pub fn convert(encoding: PcmEncoding, bytes: &[u8], out: &mut Vec<f32>) {
         E::U8 => out.extend(bytes.iter().map(|&b| (f32::from(b) - 128.0) / 128.0)),
         E::S16Le => out.extend(
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0),
         ),
         E::S16Be => out.extend(
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32_768.0),
         ),
         E::S24Le => out.extend(
             bytes
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f32 / 8_388_608.0),
         ),
         E::S24Be => out.extend(
             bytes
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|c| (i32::from_be_bytes([c[0], c[1], c[2], 0]) >> 8) as f32 / 8_388_608.0),
         ),
         E::S32Le => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0),
         ),
         E::S32Be => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0),
         ),
         E::F32Le => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
         ),
         E::F32Be => out.extend(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])),
         ),
-        E::F64Le => out.extend(bytes.chunks_exact(8).map(|c| {
+        E::F64Le => out.extend(bytes.as_chunks::<8>().0.iter().map(|c| {
             let mut a = [0u8; 8];
             a.copy_from_slice(c);
             f64::from_le_bytes(a) as f32
         })),
-        E::F64Be => out.extend(bytes.chunks_exact(8).map(|c| {
+        E::F64Be => out.extend(bytes.as_chunks::<8>().0.iter().map(|c| {
             let mut a = [0u8; 8];
             a.copy_from_slice(c);
             f64::from_be_bytes(a) as f32

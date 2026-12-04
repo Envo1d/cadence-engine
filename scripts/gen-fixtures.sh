@@ -37,4 +37,14 @@ $FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libsvtav1 -svtav1-params log-
     -pix_fmt yuv420p -c:a flac -ac 2 -shortest av1-flac.mkv
 # AV1 in MP4, video only (also the "file without audio" case).
 $FF -f lavfi -i "$SRC_V" -c:v libsvtav1 -svtav1-params log-level=0 -g 10 -pix_fmt yuv420p av1.mp4
+# ProRes 422 HQ (10-bit) in MOV and Matroska, and 4444 with alpha, 48x32, 5 frames.
+SRC_P="testsrc2=size=48x32:rate=25:duration=0.2"
+$FF -f lavfi -i "$SRC_P" -c:v prores_ks -profile:v hq -pix_fmt yuv422p10le -vendor apl0 prores-hq.mov
+$FF -f lavfi -i "$SRC_P" -c:v prores_ks -profile:v hq -pix_fmt yuv422p10le -vendor apl0 prores-hq.mkv
+$FF -f lavfi -i "$SRC_P,format=yuva444p10le" -c:v prores_ks -profile:v 4444 -pix_fmt yuva444p10le \
+    -alpha_bits 16 -vendor apl0 prores-4444.mov
+# ProRes is not bit-exact across decoders: keep FFmpeg's first frame for a
+# tolerance comparison (crates/codec-prores/tests/decode.rs).
+ffmpeg -v error -y -i prores-hq.mov -frames:v 1 -f rawvideo -pix_fmt yuv422p10le prores-hq.frame0.yuv
+ffmpeg -v error -y -i prores-4444.mov -frames:v 1 -f rawvideo -pix_fmt yuv444p12le prores-4444.frame0.yuv
 ls -l
