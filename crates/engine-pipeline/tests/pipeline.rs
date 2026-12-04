@@ -292,3 +292,24 @@ fn repeated_seeks_settle_on_the_last_one() {
         .and_then(|s| s.flushes.last().map(|t| t.as_secs_f64()));
     assert!(last.is_some_and(|t| (t - 0.3).abs() < 1e-9), "{last:?}");
 }
+
+/// The waker fires once until re-armed, however many frames arrive.
+#[test]
+fn waker_coalesces_until_rearmed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (p, _) = open("h264-aac.mp4", true);
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    p.set_waker(Some(Arc::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    })));
+    wait(|| p.queued_frames() > 0);
+    // Setting it wakes once; frames arriving afterwards do not wake again.
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // Consumer step: re-arm, then empty the queue; the next frame wakes.
+    p.rearm_waker();
+    while p.take_next_frame().is_some() {}
+    wait(|| count.load(Ordering::SeqCst) == 2);
+    p.set_waker(None);
+}

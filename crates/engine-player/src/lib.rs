@@ -24,6 +24,16 @@
 //! # Ok::<(), engine_player::PlayerError>(())
 //! ```
 //!
+//! # Waking the host
+//!
+//! Calling `update` every display frame is simple but keeps the host busy
+//! even while paused. Instead a host can redraw on demand: register a
+//! [`Player::set_waker`] callback (decoder threads call it when a frame or
+//! event arrives while the host is idle) and, after each `update`, schedule
+//! the next one after [`Player::next_wakeup`] (until the next frame is due
+//! while playing, nothing while paused). Each new picture is also reported
+//! as [`PlayerEvent::FrameReady`].
+//!
 //! # Clocks
 //!
 //! With audio, the sound card is the master clock (`engine_sync::AudioClock`)
@@ -45,7 +55,7 @@ use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
 
 pub use engine_io::Source;
-pub use engine_pipeline::DecoderInfo;
+pub use engine_pipeline::{DecoderInfo, Waker};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -147,7 +157,19 @@ pub enum PlayerEvent {
     /// The audio device failed (e.g. unplugged). Playback continues on the
     /// system clock without sound.
     AudioLost(String),
+    /// [`update`](Player::update) picked a new frame to show; `pts` is its
+    /// presentation time. Consecutive `FrameReady` events that were not
+    /// polled in between are merged into the newest, so the queue stays
+    /// small for hosts that do not read events every frame.
+    FrameReady { pts: Option<Duration> },
 }
+
+/// Longest time [`Player::next_wakeup`] asks for while playing, so the end
+/// of the file, audio device errors and the position keep being noticed
+/// between frames (and in files without video).
+const HEARTBEAT: Duration = Duration::from_millis(100);
+/// Extra wait after the output latency before declaring the end.
+const DRAIN_MARGIN: Duration = Duration::from_millis(20);
 
 /// Counters for an on-screen display or diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -457,11 +479,57 @@ impl Player {
         self.current.as_ref()
     }
 
+    /// Sets a callback that runs (on a decoder thread) when [`update`]
+    /// has something new to do while the host is idle: the first frame
+    /// after opening or seeking, the first frame after the decoder fell
+    /// behind, an event, the end of a stream. It should only post a
+    /// message to the host's event loop (gpui: notify the view). It fires
+    /// at most once between two `update` calls.
+    ///
+    /// Together with [`next_wakeup`](Self::next_wakeup) this lets a host
+    /// redraw only when something changes instead of every display frame.
+    ///
+    /// [`update`]: Self::update
+    pub fn set_waker(&self, waker: Option<Waker>) {
+        self.pipeline.set_waker(waker);
+    }
+
+    /// How long the host may wait before the next [`update`](Self::update)
+    /// without missing anything: until the next frame is due while playing
+    /// (at most 100 ms), `None` while paused or ended (the waker covers
+    /// those). `Some(ZERO)` means call `update` now.
+    pub fn next_wakeup(&self) -> Option<Duration> {
+        if self.state != PlayerState::Playing {
+            return None;
+        }
+        let mut wait = HEARTBEAT;
+        if let Some(next) = self.pipeline.next_frame_time() {
+            let due = next.rescale(Rational::NANOSECOND).ticks;
+            let now = i64::try_from(self.position().as_nanos()).unwrap_or(i64::MAX);
+            let tol = i64::try_from(self.tolerance.as_nanos()).unwrap_or(0);
+            let ns = u64::try_from(due.saturating_sub(now).saturating_sub(tol)).unwrap_or(0);
+            wait = wait.min(Duration::from_nanos(ns));
+        }
+        // Near the end, wake when it is reached (not more often than every
+        // 5 ms while the device drains its last samples).
+        if let Some(end) = self.duration() {
+            let left = end.saturating_sub(self.position());
+            wait = wait.min(left.max(Duration::from_millis(5)));
+        }
+        if let (Some(since), Clock::Audio(c)) = (self.drained_at, &self.clock) {
+            let end = c.latency() + DRAIN_MARGIN;
+            wait = wait.min(end.saturating_sub(since.elapsed()));
+        }
+        Some(wait)
+    }
+
     /// Advances playback bookkeeping: picks the video frame for the current
     /// clock, detects the end, collects events. Call once per displayed
     /// frame. Returns `true` if [`current_frame`](Self::current_frame)
     /// changed and the screen should be redrawn.
     pub fn update(&mut self) -> bool {
+        // Before taking anything, so what arrives during this step wakes again.
+        self.pipeline.rearm_waker();
         self.collect_events();
         let mut changed = false;
         if self.want_preview {
@@ -483,6 +551,18 @@ impl Player {
                 changed = true;
             }
             self.check_end();
+        }
+        if changed {
+            let pts = self
+                .current
+                .as_ref()
+                .and_then(VideoFrame::pts_timestamp)
+                .and_then(|t| t.to_duration());
+            if let Some(PlayerEvent::FrameReady { pts: last }) = self.events.back_mut() {
+                *last = pts;
+            } else {
+                self.events.push_back(PlayerEvent::FrameReady { pts });
+            }
         }
         changed
     }
@@ -549,7 +629,7 @@ impl Player {
             if audio_done && video_done {
                 // Every sample is in the device; it becomes audible within
                 // the output latency. End once that has passed.
-                let wait = c.latency() + Duration::from_millis(20);
+                let wait = c.latency() + DRAIN_MARGIN;
                 let since = *self.drained_at.get_or_insert_with(Instant::now);
                 if since.elapsed() >= wait {
                     self.finish();

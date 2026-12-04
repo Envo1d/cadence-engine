@@ -31,8 +31,6 @@
 //! If no other backend can open the stream, the current decoder stays and
 //! errors are reported as before.
 
-use std::sync::mpsc;
-
 use engine_codec::{DecodeError, DecoderOptions, Registry, VideoDecoder};
 use engine_media::{MediaType, Packet, StreamInfo};
 use engine_video::{PixelFormat, VideoFrame};
@@ -65,7 +63,7 @@ pub(crate) struct Reopen {
 pub(crate) struct Output<'a> {
     pub(crate) meter: Meter<'a>,
     pub(crate) stats: Option<&'a DecoderStats>,
-    pub(crate) events: &'a mpsc::Sender<PipelineEvent>,
+    pub(crate) events: &'a crate::Events,
 }
 
 impl Output<'_> {
@@ -476,7 +474,11 @@ mod tests {
             panic!("no first decoder");
         };
         let mut dec = VideoDecoding::new(first.decoder, first.backend, reopen);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = crate::Events {
+            tx,
+            wake: std::sync::Arc::default(),
+        };
         let stats = DecoderStats::new(MediaType::Video, CodecId::H264, first.backend, first.kind);
         let out = Output {
             meter: Meter(Some(&stats)),

@@ -17,12 +17,18 @@
 //! # How frames reach the screen
 //!
 //! gpui draws images (`RenderImage`, BGRA in system memory) through its
-//! sprite atlas. Each display frame the element asks the player for the
+//! sprite atlas. Whenever it is drawn the element asks the player for the
 //! frame due now, sized to the element's on-screen pixel size (never above
 //! the video's native size). `cadence::FrameConverter` scales and converts
 //! it on the GPU (Windows: D3D11 video processor) and reads it back, so a
 //! 4K video in a 960x540 view only moves 960x540 pixels to the CPU. The
 //! previous image is released from the atlas when a new one replaces it.
+//!
+//! The view redraws only when needed. The player wakes it when a new frame
+//! is decoded or an event arrives, and `Player::next_wakeup` says when the
+//! next frame is due: waits of up to 20 ms keep requesting animation
+//! frames, longer ones arm a timer, and a paused or stopped player draws
+//! nothing until something changes.
 //!
 //! The crate builds on Windows and macOS; gpui 0.2.2 does not currently
 //! build on Linux, so there it contains nothing but this documentation.

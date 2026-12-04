@@ -110,6 +110,11 @@ fn frame_secs(p: &Player) -> f64 {
         .map_or(f64::NAN, |t| t.as_secs_f64())
 }
 
+/// The next event other than `FrameReady`.
+fn next_non_frame_event(p: &mut Player) -> Option<PlayerEvent> {
+    std::iter::from_fn(|| p.poll_event()).find(|e| !matches!(e, PlayerEvent::FrameReady { .. }))
+}
+
 /// Calls `update` like a 250 Hz display until `cond` holds.
 fn run_until(p: &mut Player, cond: impl Fn(&Player) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -154,7 +159,7 @@ fn plays_in_sync_with_the_clock_to_the_end() {
         std::thread::sleep(Duration::from_millis(4));
     }
     assert!(max_lag < 0.04 + 0.03, "max lag {max_lag}");
-    assert_eq!(p.poll_event(), Some(PlayerEvent::Ended));
+    assert_eq!(next_non_frame_event(&mut p), Some(PlayerEvent::Ended));
     assert!((frame_secs(&p) - 0.96).abs() < 1e-9);
     assert_eq!(p.position(), Duration::from_secs(1));
     let stats = p.stats();
@@ -300,7 +305,7 @@ fn failing_hardware_decoder_falls_back_and_plays_every_frame() {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let events: Vec<_> = std::iter::from_fn(|| p.poll_event()).collect();
+    let events: Vec<_> = std::iter::from_fn(|| next_non_frame_event(&mut p)).collect();
     assert!(
         matches!(
             events.first(),
@@ -318,4 +323,102 @@ fn failing_hardware_decoder_falls_back_and_plays_every_frame() {
     assert_eq!(shown.first().copied(), Some(0.0));
     assert!((frame_secs(&p) - 0.96).abs() < 1e-9);
     assert_eq!(p.stats().frames_dropped + p.stats().frames_shown, 25);
+}
+
+/// A paused player needs no polling: the waker reports the first frame
+/// after opening and after a seek.
+#[test]
+fn waker_delivers_previews_while_paused() {
+    let mut p = open("h264-aac.mp4");
+    let (tx, rx) = std::sync::mpsc::channel();
+    p.set_waker(Some(std::sync::Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    let wait_for = |p: &mut Player, cond: &dyn Fn(&Player) -> bool| {
+        while !cond(p) {
+            assert!(
+                rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "no wake-up while waiting in {:?}",
+                p.state()
+            );
+            p.update();
+            assert_eq!(p.next_wakeup(), None, "a paused player needs no timer");
+        }
+    };
+    wait_for(&mut p, &|p| p.current_frame().is_some());
+    assert_eq!(frame_secs(&p), 0.0);
+    p.seek(Duration::from_millis(500));
+    wait_for(&mut p, &|p| (frame_secs(p) - 0.48).abs() < 1e-9);
+}
+
+/// Driven only by `next_wakeup` and the waker, playback stays in sync and
+/// reaches the end with far fewer `update` calls than a display loop.
+#[test]
+fn next_wakeup_paces_playback() {
+    let mut p = open("h264-aac.mp4");
+    let (tx, rx) = std::sync::mpsc::channel();
+    p.set_waker(Some(std::sync::Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    assert!(p.play().is_ok());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut updates, mut max_lag) = (0, 0f64);
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline, "did not finish");
+        p.update();
+        updates += 1;
+        if p.current_frame().is_some() {
+            let lag = p.position().as_secs_f64() - frame_secs(&p);
+            assert!(lag > -0.005, "frame ahead of clock by {lag}");
+            max_lag = max_lag.max(lag);
+        }
+        match p.next_wakeup() {
+            Some(wait) => {
+                assert!(wait <= Duration::from_millis(100));
+                // A wake-up (new frame after an underrun, end) cuts it short.
+                let _ = rx.recv_timeout(wait);
+            }
+            None => assert_eq!(p.state(), PlayerState::Ended),
+        }
+    }
+    // 25 fps for 1 s: about one update per frame, not one per display refresh.
+    assert!(updates < 120, "{updates} updates");
+    assert!(max_lag < 0.04 + 0.03, "max lag {max_lag}");
+    assert!(p.stats().frames_shown >= 20);
+}
+
+/// Every new picture is reported; unread `FrameReady` events merge, so a
+/// host that never polls events keeps a short queue.
+#[test]
+fn frame_ready_events_merge() {
+    let mut p = open("h264-aac.mp4");
+    assert!(p.play().is_ok());
+    run_until(&mut p, |p| p.state() == PlayerState::Ended);
+    let events: Vec<_> = std::iter::from_fn(|| p.poll_event()).collect();
+    let frames = events
+        .iter()
+        .filter(|e| matches!(e, PlayerEvent::FrameReady { .. }))
+        .count();
+    assert!(frames >= 1 && events.len() <= 3, "{events:?}");
+    assert!(events.contains(&PlayerEvent::Ended));
+    // Polled every update instead, each picture comes with its timestamp.
+    let mut p = open("h264-aac.mp4");
+    assert!(p.play().is_ok());
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline);
+        let changed = p.update();
+        let ready: Vec<_> = std::iter::from_fn(|| p.poll_event())
+            .filter_map(|e| match e {
+                PlayerEvent::FrameReady { pts } => Some(pts),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ready.len(), usize::from(changed));
+        seen.extend(ready);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert_eq!(seen.first(), Some(&Some(Duration::ZERO)));
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
 }

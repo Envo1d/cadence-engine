@@ -252,6 +252,7 @@ mod app {
             while let Some(event) = self.player.poll_event() {
                 match event {
                     PlayerEvent::Ended => println!("end of file"),
+                    PlayerEvent::FrameReady { .. } => {}
                     PlayerEvent::Warning(w) => eprintln!("warning: {w}"),
                     PlayerEvent::AudioLost(e) => eprintln!("audio lost: {e}"),
                     PlayerEvent::DecoderChanged {

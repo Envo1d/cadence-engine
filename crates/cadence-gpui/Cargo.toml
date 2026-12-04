@@ -16,6 +16,7 @@ cadence.workspace = true
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 gpui.workspace = true
 image.workspace = true
+async-channel.workspace = true
 
 [lints]
 workspace = true

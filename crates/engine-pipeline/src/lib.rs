@@ -34,9 +34,8 @@ mod threads;
 
 pub use stats::DecoderInfo;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -110,9 +109,64 @@ pub enum PipelineEvent {
     ReadError(String),
 }
 
+/// A callback the pipeline threads run when the consumer has something new
+/// to pick up: the first frame after open, a seek or an underrun; an
+/// event; the end of a stream. It runs on a pipeline thread, so it should
+/// only signal (post to an event loop, unpark a thread) and return.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Coalesces wake-ups: after one call the waker stays quiet until the
+/// consumer re-arms it ([`Pipeline::rearm_waker`]), so a burst of frames or
+/// events costs the consumer one wake-up.
+#[derive(Default)]
+pub(crate) struct Wake {
+    pending: AtomicBool,
+    waker: RwLock<Option<Waker>>,
+}
+
+impl Wake {
+    pub(crate) fn wake(&self) {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let waker = self
+            .waker
+            .read()
+            .map_or_else(|e| e.into_inner().clone(), |w| w.clone());
+        if let Some(w) = waker {
+            w();
+        }
+    }
+}
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wake")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+/// The event channel of the pipeline threads; every event also wakes the
+/// consumer.
+#[derive(Clone, Debug)]
+pub(crate) struct Events {
+    pub(crate) tx: mpsc::Sender<PipelineEvent>,
+    pub(crate) wake: Arc<Wake>,
+}
+
+impl Events {
+    pub(crate) fn send(&self, event: PipelineEvent) -> Result<(), mpsc::SendError<PipelineEvent>> {
+        let r = self.tx.send(event);
+        self.wake.wake();
+        r
+    }
+}
+
 /// State shared by all pipeline threads.
 #[derive(Debug)]
 pub(crate) struct Shared {
+    pub(crate) wake: Arc<Wake>,
     pub(crate) stop: AtomicBool,
     pub(crate) generation: AtomicU64,
     pub(crate) audio_q: Option<PacketQueue>,
@@ -170,7 +224,12 @@ impl Pipeline {
             let first = of_type.clone().next().cloned();
             of_type.find(|s| s.is_default).cloned().or(first)
         };
-        let (events_tx, events) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let wake = Arc::new(Wake::default());
+        let events_tx = Events {
+            tx,
+            wake: Arc::clone(&wake),
+        };
 
         let mut audio = None;
         if let (Some(sink), Some(stream)) = (config.audio, pick(MediaType::Audio)) {
@@ -223,6 +282,7 @@ impl Pipeline {
                 .map(|(s, o)| stats_for(MediaType::Video, s, o.backend, o.kind)),
             audio_done: AtomicU64::new(u64::MAX),
             video_done: AtomicU64::new(u64::MAX),
+            wake,
         });
         let (commands, command_rx) = mpsc::channel();
         let mut pipeline = Self {
@@ -305,6 +365,27 @@ impl Pipeline {
 
     pub fn duration(&self) -> Option<Duration> {
         self.duration
+    }
+
+    /// Sets the callback run when there is something new for the consumer
+    /// (see [`Waker`]), replacing any earlier one. It fires at most once
+    /// until [`rearm_waker`](Self::rearm_waker) is called; this call re-arms
+    /// it and wakes once at once, so frames or events that arrived earlier
+    /// are picked up.
+    pub fn set_waker(&self, waker: Option<Waker>) {
+        match self.shared.wake.waker.write() {
+            Ok(mut w) => *w = waker,
+            Err(e) => *e.into_inner() = waker,
+        }
+        self.rearm_waker();
+        self.shared.wake.wake();
+    }
+
+    /// Lets the waker fire again. Call it at the start of each update step,
+    /// before taking frames and events, so nothing that arrives during the
+    /// step is missed.
+    pub fn rearm_waker(&self) {
+        self.shared.wake.pending.store(false, Ordering::Release);
     }
 
     /// The current seek generation (increases with every [`seek`](Self::seek)).

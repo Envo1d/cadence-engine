@@ -73,6 +73,7 @@ raw-window-handle = "0.6.2"
 winit = "0.30.13"
 gpui = "0.2.2"
 image = { version = "0.25", default-features = false }
+async-channel = "2"
 
 [workspace.lints.rust]
 # Platform crates that wrap OS APIs opt back in with `#[allow(unsafe_code)]`

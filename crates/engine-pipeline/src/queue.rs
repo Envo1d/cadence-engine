@@ -153,8 +153,16 @@ impl FrameQueue {
                 return false;
             }
             if q.len() < self.capacity {
+                let was_empty = q.is_empty();
                 q.push_back((generation, frame));
                 self.changed.notify_all();
+                drop(q);
+                // The consumer may be idle waiting for a picture (after open
+                // or a seek, or after an underrun); a full queue it drains on
+                // its own schedule.
+                if was_empty {
+                    shared.wake.wake();
+                }
                 return true;
             }
             q = self

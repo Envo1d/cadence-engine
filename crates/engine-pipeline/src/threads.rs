@@ -14,7 +14,7 @@ use engine_video::VideoFrame;
 use crate::fallback::{Output, VideoDecoding};
 use crate::queue::Item;
 use crate::stats::DecoderStats;
-use crate::{Command, PipelineEvent, Shared};
+use crate::{Command, Events, PipelineEvent, Shared};
 
 /// How long the audio thread sleeps while the sink is full. A tenth of the
 /// sink's typical 200 ms buffer: frequent enough to keep it topped up,
@@ -80,7 +80,7 @@ pub(crate) fn demux(
     mut demuxer: Box<dyn Demuxer>,
     routes: Routes,
     commands: &mpsc::Receiver<Command>,
-    events: &mpsc::Sender<PipelineEvent>,
+    events: &Events,
 ) {
     let mut generation = 0u64;
     let mut at_eof = false;
@@ -159,7 +159,7 @@ pub(crate) fn audio(
     end: Option<Duration>,
     mut decoder: Box<dyn AudioDecoder>,
     mut sink: Box<dyn AudioSink>,
-    events: &mpsc::Sender<PipelineEvent>,
+    events: &Events,
 ) {
     let Some(queue) = shared.audio_q.as_ref() else {
         return;
@@ -246,6 +246,7 @@ pub(crate) fn audio(
         if at_eof {
             sink.finish();
             shared.audio_done.store(generation, Ordering::Release);
+            shared.wake.wake();
         }
     }
 }
@@ -267,11 +268,7 @@ fn write_all(shared: &Shared, sink: &mut dyn AudioSink, mut data: &[f32], genera
 }
 
 /// Decodes video into the frame queue, implementing exact seeking.
-pub(crate) fn video(
-    shared: &Shared,
-    mut decoding: VideoDecoding,
-    events: &mpsc::Sender<PipelineEvent>,
-) {
+pub(crate) fn video(shared: &Shared, mut decoding: VideoDecoding, events: &Events) {
     let Some(queue) = shared.video_q.as_ref() else {
         return;
     };
@@ -311,6 +308,7 @@ pub(crate) fn video(
                     shared.frames.push(generation, f, shared);
                 }
                 shared.video_done.store(generation, Ordering::Release);
+                shared.wake.wake();
             }
         }
     }

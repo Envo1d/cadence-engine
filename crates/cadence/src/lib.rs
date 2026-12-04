@@ -29,7 +29,7 @@ pub use engine_core::{Rational, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
     AudioMode, DecoderInfo, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats,
-    Source,
+    Source, Waker,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,

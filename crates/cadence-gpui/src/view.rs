@@ -1,11 +1,15 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cadence::{FrameConverter, Player, PlayerEvent, PlayerState, Timestamp};
 use gpui::{
     App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
-    Render, RenderImage, Styled, Window, black, canvas, div, fill, point, px, size,
+    Render, RenderImage, Styled, Task, Window, black, canvas, div, fill, point, px, size,
 };
+
+/// A frame due sooner than this is waited for with animation frames (in
+/// step with the display); later ones with a timer.
+const ANIMATION_FRAME_WINDOW: Duration = Duration::from_millis(20);
 
 /// Events a [`VideoPlayer`] emits; subscribe with `cx.subscribe(&player, ...)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +33,9 @@ pub enum VideoPlayerEvent {
     /// The position crossed into a new second (for time labels), or a seek
     /// happened.
     PositionChanged(Duration),
+    /// A new video frame is on screen (at most one per drawn frame); `pts`
+    /// is its presentation time.
+    FrameReady(Option<Duration>),
 }
 
 /// Which frame an image was made from, and at what size.
@@ -41,10 +48,13 @@ struct ImageKey {
 
 /// A gpui entity that plays a media file.
 ///
-/// It is driven by the [`video_view`] element: every frame the element is
+/// It is driven by the [`video_view`] element: each time the element is
 /// painted it calls the player's `update`, converts the frame that is due
-/// and draws it. Control methods (`play`, `seek`, ...) notify the entity so
-/// views that observe it re-render.
+/// and draws it. It redraws only when needed: while playing, when the next
+/// frame is due (`Player::next_wakeup`); otherwise when the decoder threads
+/// wake it (a frame after a seek, an event, the end). A paused player costs
+/// nothing. Control methods (`play`, `seek`, ...) notify the entity so views
+/// that observe it re-render.
 pub struct VideoPlayer {
     player: Player,
     converter: FrameConverter,
@@ -52,9 +62,10 @@ pub struct VideoPlayer {
     /// Images replaced since the last paint; the element removes them from
     /// the window's sprite atlas (which needs the window).
     retired: Vec<Arc<RenderImage>>,
-    /// Keep redrawing until then even when paused (a seek preview arrives
-    /// a few frames after the seek).
-    awake_until: Instant,
+    /// Redraws when the next frame is due (dropping it cancels the timer).
+    timer: Option<Task<()>>,
+    /// Turns wake-ups from the decoder threads into redraws.
+    _wake: Task<()>,
     last_state: PlayerState,
     last_second: u64,
     last_error: Option<String>,
@@ -75,15 +86,30 @@ impl EventEmitter<VideoPlayerEvent> for VideoPlayer {}
 impl VideoPlayer {
     /// Wraps an opened player (see `cadence::Player::open`). It starts
     /// paused, showing the first frame.
-    pub fn new(player: Player, _cx: &mut Context<Self>) -> Self {
+    pub fn new(player: Player, cx: &mut Context<Self>) -> Self {
         let converter = FrameConverter::new(&player);
         let last_state = player.state();
+        // The waker runs on a decoder thread: it only signals a task on
+        // gpui's foreground executor, which notifies the entity. A full
+        // channel means a redraw is already on its way.
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        player.set_waker(Some(Arc::new(move || {
+            let _ = tx.try_send(());
+        })));
+        let wake = cx.spawn(async move |this, cx| {
+            while rx.recv().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             player,
             converter,
             image: None,
             retired: Vec::new(),
-            awake_until: Instant::now() + Duration::from_secs(1),
+            timer: None,
+            _wake: wake,
             last_state,
             last_second: u64::MAX,
             last_error: None,
@@ -164,10 +190,8 @@ impl VideoPlayer {
         cx.notify();
     }
 
-    /// After any control call: redraw for a moment even when paused, and
-    /// report state and position.
+    /// After any control call: report state and position and redraw.
     fn changed(&mut self, cx: &mut Context<Self>) {
-        self.awake_until = Instant::now() + Duration::from_millis(500);
         self.last_second = u64::MAX;
         self.report(cx);
         cx.notify();
@@ -180,6 +204,7 @@ impl VideoPlayer {
                 PlayerEvent::Ended => VideoPlayerEvent::Ended,
                 PlayerEvent::Warning(w) => VideoPlayerEvent::Warning(w),
                 PlayerEvent::AudioLost(e) => VideoPlayerEvent::AudioLost(e),
+                PlayerEvent::FrameReady { pts } => VideoPlayerEvent::FrameReady(pts),
                 PlayerEvent::DecoderChanged {
                     media,
                     from,
@@ -240,7 +265,21 @@ impl VideoPlayer {
                 }
             }
         }
-        let keep_drawing = self.player.is_playing() || Instant::now() < self.awake_until;
+        // Schedule the next redraw: animation frames when a frame is due
+        // within a display refresh or two, a timer when it is further off,
+        // nothing while paused (the waker covers that).
+        self.timer = None;
+        let keep_drawing = match self.player.next_wakeup() {
+            Some(wait) if wait <= ANIMATION_FRAME_WINDOW => true,
+            Some(wait) => {
+                self.timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }));
+                false
+            }
+            None => false,
+        };
         (self.image.as_ref().map(|(_, i)| i.clone()), keep_drawing)
     }
 
