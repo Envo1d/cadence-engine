@@ -183,3 +183,23 @@ fn vorbis_in_webm() {
     assert_eq!(d.frames[0].pts, Some(0));
     check_tone(&d, 44_100, Duration::from_millis(1000));
 }
+
+/// FLAC is lossless: the decoded 16-bit samples must equal FFmpeg's exactly
+/// (FNV-1a of `ffmpeg -i av1-flac.mkv -map 0:a -f s16le -`).
+#[test]
+fn flac_in_matroska_is_bit_exact() {
+    let d = decode_audio("av1-flac.mkv");
+    assert_eq!(d.backend, "claxon");
+    assert_eq!(d.frames[0].pts, Some(0));
+    check_tone(&d, 44_100, Duration::from_millis(1000));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut count = 0;
+    for s in d.frames.iter().flat_map(|f| &f.samples) {
+        let v = (s * 32768.0) as i16;
+        for b in v.to_le_bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            count += 1;
+        }
+    }
+    assert_eq!((count, hash), (176_400, 0x788e_8cc9_498b_a915));
+}

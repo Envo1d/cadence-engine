@@ -33,7 +33,7 @@ crates/
   engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, lock-free ring
   engine-sync       audio master clock, system clock, frame selection for A/V sync
   engine-video      decoded video frames (CPU planes or GPU surfaces), pixel formats, YUV conversion
-  engine-codec      decoder traits, backend registry, PCM/MP3/AAC/Vorbis backends, Annex B conversion
+  engine-codec      decoder traits, backend registry, PCM/MP3/AAC/Vorbis/FLAC backends, Annex B conversion
   engine-pipeline   demux/decode threads, bounded queues, generation-based seeking
   engine-player     high-level player: play, pause, seek, clock selection, frame to show
   platform-windows  Media Foundation H.264/HEVC/VP9/VP8/AV1 decoding (D3D11/DXVA or software), shared D3D11 device

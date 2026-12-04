@@ -40,6 +40,7 @@ mod error;
 mod registry;
 
 pub mod aac;
+pub mod flac;
 pub mod mp3;
 pub mod pcm;
 pub mod vorbis;
