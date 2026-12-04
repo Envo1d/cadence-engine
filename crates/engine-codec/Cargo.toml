@@ -1,6 +1,6 @@
 [package]
 name = "engine-codec"
-description = "Decoder abstraction and backend registry for cadence-engine, plus pure-Rust audio backends (PCM, MP3, AAC)."
+description = "Decoder abstraction and backend registry for cadence-engine, plus pure-Rust audio backends (PCM, MP3, AAC, Vorbis)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ engine-video.workspace = true
 thiserror.workspace = true
 rusty_mp3.workspace = true
 rusty_aac.workspace = true
+lewton.workspace = true
 
 [dev-dependencies]
 engine-demux.workspace = true

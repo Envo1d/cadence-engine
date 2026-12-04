@@ -173,3 +173,13 @@ fn flush_restarts_timestamps_after_seek() {
     // The video keyframe for 0.5 s has DTS 0.32 s (B-frame delay); audio resumes just before it.
     assert!((0.25..=0.5).contains(&t), "first frame after seek at {t}s");
 }
+
+#[test]
+fn vorbis_in_webm() {
+    let d = decode_audio("vp8-vorbis.webm");
+    assert_eq!(d.backend, "lewton");
+    assert!(d.frames.iter().all(|f| f.channels == 2));
+    // The first packet (at -3 ms) only primes the window; audio starts at 0.
+    assert_eq!(d.frames[0].pts, Some(0));
+    check_tone(&d, 44_100, Duration::from_millis(1000));
+}

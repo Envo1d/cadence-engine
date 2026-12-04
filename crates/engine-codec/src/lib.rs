@@ -42,6 +42,7 @@ mod registry;
 pub mod aac;
 pub mod mp3;
 pub mod pcm;
+pub mod vorbis;
 
 use std::num::NonZeroUsize;
 
