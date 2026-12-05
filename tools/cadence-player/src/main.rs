@@ -5,8 +5,9 @@
 //! ```
 //!
 //! Keys: Space play/pause, Left/Right seek -/+5 s, Up/Down volume,
-//! `[` and `]` speed -/+0.25x, F fullscreen, Esc quit. The title bar shows
-//! the position.
+//! `[` and `]` speed -/+0.25x, S next subtitle track (then none), F
+//! fullscreen, Esc quit. The title bar shows the position. This host has no
+//! text renderer, so subtitles are printed to the console as they change.
 //!
 //! It is a thin host for `cadence::Player`: every redraw it calls
 //! `update`, then draws `current_frame` with the D3D11 renderer and
@@ -241,6 +242,19 @@ mod app {
                 Key::Named(NamedKey::ArrowDown) => p.set_volume((volume - 0.1).max(0.0)),
                 Key::Character(c) if c.as_str() == "[" => p.set_speed(speed - 0.25),
                 Key::Character(c) if c.as_str() == "]" => p.set_speed(speed + 0.25),
+                Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                    let shown = p.cycle_subtitle_track();
+                    let track =
+                        shown.and_then(|id| p.subtitle_tracks().iter().find(|t| t.id == id));
+                    match track {
+                        Some(t) => println!(
+                            "subtitles: {} {}",
+                            t.codec.name(),
+                            t.language.as_deref().or(t.title.as_deref()).unwrap_or("")
+                        ),
+                        None => println!("subtitles: off"),
+                    }
+                }
                 Key::Named(NamedKey::Escape) => event_loop.exit(),
                 Key::Character(c) if c.eq_ignore_ascii_case("f") => {
                     let full = self.window.fullscreen().is_some();
@@ -259,6 +273,11 @@ mod app {
                 match event {
                     PlayerEvent::Ended => println!("end of file"),
                     PlayerEvent::FrameReady { .. } => {}
+                    PlayerEvent::SubtitlesChanged => {
+                        for cue in self.player.subtitles() {
+                            println!("> {}", cue.text.to_plain().replace('\n', " / "));
+                        }
+                    }
                     PlayerEvent::Warning(w) => eprintln!("warning: {w}"),
                     PlayerEvent::AudioLost(e) => eprintln!("audio lost: {e}"),
                     PlayerEvent::DecoderChanged {

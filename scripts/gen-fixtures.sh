@@ -99,6 +99,15 @@ $FF -f lavfi -i "testsrc2=size=64x48:rate=24000/1001:duration=1" -c:v libx264 -p
 $FF -f lavfi -i "$SRC_V" -vf "setpts='if(lt(N,10),N*0.04,0.4+(N-10)*0.08)/TB'" -c:v libx264 -preset ultrafast \
     -g 10 -pix_fmt yuv420p -fps_mode vfr vfr.mkv
 
+# Subtitles (step 15). subs.srt, subs.ass and subs.vtt are written by hand
+# (they are also the sidecar-file fixtures) and muxed into containers.
+$FF -f lavfi -i "$SRC_V" -i subs.srt -i subs.ass -map 0 -map 1 -map 2 -c:v libx264 -preset ultrafast \
+    -g 10 -pix_fmt yuv420p -c:s:0 srt -c:s:1 ass -metadata:s:s:0 language=eng -metadata:s:s:1 language=rus \
+    -metadata:s:s:1 title=Signs -disposition:s:0 default -disposition:s:1 forced h264-subs.mkv
+$FF -f lavfi -i "$SRC_V" -i subs.srt -map 0 -map 1 -c:v libx264 -preset ultrafast -g 10 -pix_fmt yuv420p \
+    -c:s mov_text -metadata:s:s:0 language=eng h264-movtext.mp4
+$FF -f lavfi -i "$SRC_V" -i subs.vtt -map 0 -map 1 -c:v libvpx-vp9 -g 10 -b:v 50k -c:s webvtt vp9-webvtt.webm
+
 # Raw elementary streams (step 13b).
 # VBR MP3 from LAME: a Xing header with the frame count, TOC and the LAME
 # tag (encoder delay and padding) for gapless playback; an ID3v2 tag first.

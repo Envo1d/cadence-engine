@@ -16,6 +16,7 @@ engine-video.workspace = true
 engine-audio.workspace = true
 engine-sync.workspace = true
 engine-pipeline.workspace = true
+engine-subtitle.workspace = true
 audio-output.workspace = true
 thiserror.workspace = true
 

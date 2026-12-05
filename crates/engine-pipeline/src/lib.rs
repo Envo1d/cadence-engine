@@ -30,12 +30,16 @@
 mod fallback;
 mod queue;
 mod stats;
+mod subtitles;
 mod threads;
 
+pub use engine_subtitle::{Cue, TrackId};
 pub use stats::DecoderInfo;
+pub use subtitles::{SubtitleSource, SubtitleTrack};
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -44,6 +48,7 @@ use engine_codec::{BackendKind, DecoderOptions, Registry};
 use engine_core::{Rational, Speed, Timestamp};
 use engine_io::Source;
 use engine_media::{MediaType, StreamInfo};
+use engine_subtitle::{CueStore, SidecarFile, SubtitleError};
 use engine_video::VideoFrame;
 
 use queue::{FrameQueue, PacketQueue};
@@ -180,6 +185,8 @@ pub(crate) struct Shared {
     pub(crate) audio_done: AtomicU64,
     /// Generation whose last video frame has been queued (`u64::MAX`: none).
     pub(crate) video_done: AtomicU64,
+    /// Cues of every subtitle track (see the `subtitles` module).
+    pub(crate) subtitles: Mutex<CueStore>,
 }
 
 impl Shared {
@@ -200,6 +207,7 @@ pub struct Pipeline {
     threads: Vec<JoinHandle<()>>,
     audio: Option<StreamInfo>,
     video: Option<StreamInfo>,
+    subtitles: Vec<SubtitleTrack>,
     duration: Option<Duration>,
 }
 
@@ -232,6 +240,10 @@ impl Pipeline {
             tx,
             wake: Arc::clone(&wake),
         };
+
+        let mut cues = CueStore::new();
+        let (subtitle_tracks, subtitle_decoders) =
+            subtitles::open_streams(&streams, &mut cues, &events_tx);
 
         let mut audio = None;
         if let (Some(sink), Some(stream)) = (config.audio, pick(MediaType::Audio)) {
@@ -285,6 +297,7 @@ impl Pipeline {
                 .map(|(s, o)| stats_for(MediaType::Video, s, o.backend, o.kind)),
             audio_done: AtomicU64::new(u64::MAX),
             video_done: AtomicU64::new(u64::MAX),
+            subtitles: Mutex::new(cues),
             wake,
         });
         let (commands, command_rx) = mpsc::channel();
@@ -295,12 +308,14 @@ impl Pipeline {
             threads: Vec::new(),
             audio: audio.as_ref().map(|(s, _, _)| s.clone()),
             video: video.as_ref().map(|(s, _)| s.clone()),
+            subtitles: subtitle_tracks,
             duration,
         };
 
         let routes = threads::Routes {
             audio: audio.as_ref().map(|(s, _, _)| s.index),
             video: video.as_ref().map(|(s, _)| s.index),
+            subtitles: subtitle_decoders,
         };
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new()
@@ -353,6 +368,43 @@ impl Pipeline {
     /// The video stream being decoded, if any.
     pub fn video_stream(&self) -> Option<&StreamInfo> {
         self.video.as_ref()
+    }
+
+    /// The subtitle tracks: the file's supported subtitle streams, then the
+    /// files added with [`add_subtitle_file`](Self::add_subtitle_file).
+    pub fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        &self.subtitles
+    }
+
+    /// Reads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`) into a new
+    /// track. `sidecar` carries what the file's name says (language,
+    /// forced), when it was found next to the video.
+    pub fn add_subtitle_file(
+        &mut self,
+        path: &Path,
+        sidecar: Option<&SidecarFile>,
+    ) -> Result<&SubtitleTrack, SubtitleError> {
+        let track = subtitles::add_file(path, sidecar, &self.shared.subtitles)?;
+        self.subtitles.push(track);
+        // Just pushed.
+        self.subtitles
+            .last()
+            .ok_or_else(|| SubtitleError::Invalid("track list empty".into()))
+    }
+
+    /// The cues of `track` shown at `t`, in drawing order. Cues of
+    /// streams arrive as the file is read, a little ahead of playback.
+    pub fn subtitles_at(&self, track: TrackId, t: Duration) -> Vec<Cue> {
+        subtitles::lock(&self.shared.subtitles)
+            .active(track, t)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// When the cues of `track` change next after `t`, as far as known.
+    pub fn next_subtitle_change(&self, track: TrackId, t: Duration) -> Option<Duration> {
+        subtitles::lock(&self.shared.subtitles).next_change(track, t)
     }
 
     /// Which backend decodes the audio stream, with counters.

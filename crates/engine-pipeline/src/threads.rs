@@ -14,6 +14,7 @@ use engine_video::VideoFrame;
 use crate::fallback::{Output, VideoDecoding};
 use crate::queue::Item;
 use crate::stats::DecoderStats;
+use crate::subtitles::StreamDecoders;
 use crate::{Command, Events, PipelineEvent, Shared};
 
 /// How long the audio thread sleeps while the sink is full. A tenth of the
@@ -24,6 +25,7 @@ const SINK_POLL: Duration = Duration::from_millis(10);
 pub(crate) struct Routes {
     pub(crate) audio: Option<usize>,
     pub(crate) video: Option<usize>,
+    pub(crate) subtitles: StreamDecoders,
 }
 
 fn current(shared: &Shared) -> u64 {
@@ -78,7 +80,7 @@ fn ns(d: Duration) -> Timestamp {
 pub(crate) fn demux(
     shared: &Shared,
     mut demuxer: Box<dyn Demuxer>,
-    routes: Routes,
+    mut routes: Routes,
     commands: &mpsc::Receiver<Command>,
     events: &Events,
 ) {
@@ -145,6 +147,8 @@ pub(crate) fn demux(
         } else if Some(packet.stream_index) == routes.video {
             shared.video_q.as_ref()
         } else {
+            // Subtitles are decoded here, into the shared store.
+            routes.subtitles.decode(&packet, &shared.subtitles, events);
             None
         };
         if let Some(q) = queue {

@@ -1872,6 +1872,7 @@ dependencies = [
  "engine-demux",
  "engine-io",
  "engine-media",
+ "engine-subtitle",
  "engine-sync",
  "engine-video",
  "thiserror 2.0.21",
@@ -1888,8 +1889,19 @@ dependencies = [
  "engine-io",
  "engine-media",
  "engine-pipeline",
+ "engine-subtitle",
  "engine-sync",
  "engine-video",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "engine-subtitle"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+ "engine-demux",
+ "engine-media",
  "thiserror 2.0.21",
 ]
 

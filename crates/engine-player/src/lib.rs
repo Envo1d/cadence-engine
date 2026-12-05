@@ -60,11 +60,13 @@ use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Rotation, Speed, Timestamp};
 use engine_media::{MediaType, StreamInfo};
 use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
+use engine_subtitle::SubtitleError;
 use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
 
 pub use engine_io::Source;
-pub use engine_pipeline::{DecoderInfo, Waker};
+pub use engine_pipeline::{Cue, DecoderInfo, SubtitleSource, SubtitleTrack, TrackId, Waker};
+pub use engine_subtitle::{HAlign, Placement, Rgba, Span, SpanStyle, Text, VAlign};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -72,6 +74,8 @@ pub enum PlayerError {
     Pipeline(#[from] PipelineError),
     #[error(transparent)]
     Output(#[from] OutputError),
+    #[error(transparent)]
+    Subtitle(#[from] SubtitleError),
 }
 
 /// Which audio device to play on.
@@ -111,6 +115,9 @@ pub struct PlayerConfig {
     /// How early a frame may be shown; half the display's refresh interval
     /// is ideal (the default, 4 ms, suits 120 Hz and is fine at 60 Hz).
     pub frame_tolerance: Duration,
+    /// Load subtitle files next to the video (`movie.srt`, `movie.en.ass`,
+    /// `movie.rus.forced.vtt` for `movie.mkv`) as extra tracks.
+    pub subtitle_files: bool,
 }
 
 impl Default for PlayerConfig {
@@ -124,6 +131,7 @@ impl Default for PlayerConfig {
             frame_queue: 4,
             packet_queue: 128,
             frame_tolerance: Duration::from_millis(4),
+            subtitle_files: true,
         }
     }
 }
@@ -171,6 +179,9 @@ pub enum PlayerEvent {
     /// polled in between are merged into the newest, so the queue stays
     /// small for hosts that do not read events every frame.
     FrameReady { pts: Option<Duration> },
+    /// The cues to show changed ([`Player::subtitles`]): a cue started or
+    /// ended, or another track was selected.
+    SubtitlesChanged,
 }
 
 /// Longest time [`Player::next_wakeup`] asks for while playing, so the end
@@ -212,6 +223,10 @@ pub struct Player {
     speed: Speed,
     /// When the audio output was first seen drained at the end.
     drained_at: Option<Instant>,
+    /// The subtitle track shown, if any.
+    subtitle: Option<TrackId>,
+    /// Its cues at the last `update`.
+    cues: Vec<Cue>,
 }
 
 impl std::fmt::Debug for Player {
@@ -271,7 +286,7 @@ impl Player {
                 ))),
             }
         }
-        let pipeline = Pipeline::open(
+        let mut pipeline = Pipeline::open(
             &source,
             PipelineConfig {
                 registry,
@@ -286,6 +301,19 @@ impl Player {
             // No audio to play: the device would only play silence.
             output = None;
         }
+        if config.subtitle_files
+            && let Some(path) = source.path()
+        {
+            for file in engine_subtitle::find_sidecar_files(path) {
+                if let Err(e) = pipeline.add_subtitle_file(&file.path, Some(&file)) {
+                    events.push_back(PlayerEvent::Warning(format!(
+                        "subtitle file {} skipped: {e}",
+                        file.path.display()
+                    )));
+                }
+            }
+        }
+        let subtitle = auto_subtitle(pipeline.subtitle_tracks());
         let clock = match &output {
             Some(o) => Clock::Audio(o.clock().clone()),
             None => Clock::System(SystemClock::new()),
@@ -303,6 +331,8 @@ impl Player {
             volume: 1.0,
             speed: Speed::ONE,
             drained_at: None,
+            subtitle,
+            cues: Vec::new(),
         })
     }
 
@@ -542,6 +572,59 @@ impl Player {
         self.current.as_ref()
     }
 
+    /// The subtitle tracks: the file's supported subtitle streams, then
+    /// subtitle files (found next to the video, or added).
+    pub fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        self.pipeline.subtitle_tracks()
+    }
+
+    /// The subtitle track shown, if any. After opening: a subtitle file
+    /// next to the video if there is one, else a forced track, else a
+    /// track the file marks as default, else none.
+    pub fn subtitle_track(&self) -> Option<TrackId> {
+        self.subtitle
+    }
+
+    /// Shows the cues of `track`, or no subtitles with `None`. Returns
+    /// `false` (and changes nothing) for an unknown track. Takes effect at
+    /// the next [`update`](Self::update).
+    pub fn select_subtitle_track(&mut self, track: Option<TrackId>) -> bool {
+        if track.is_some_and(|t| !self.subtitle_tracks().iter().any(|s| s.id == t)) {
+            return false;
+        }
+        self.subtitle = track;
+        true
+    }
+
+    /// Shows the next subtitle track, then none, then the first again (for
+    /// a "subtitles" key). Returns the track now shown.
+    pub fn cycle_subtitle_track(&mut self) -> Option<TrackId> {
+        let tracks = self.subtitle_tracks();
+        let next = match self.subtitle {
+            None => tracks.first(),
+            Some(current) => tracks.iter().skip_while(|t| t.id != current).nth(1),
+        };
+        self.subtitle = next.map(|t| t.id);
+        self.subtitle
+    }
+
+    /// Loads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`) as a new track
+    /// and shows it.
+    pub fn add_subtitle_file(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<TrackId, PlayerError> {
+        let id = self.pipeline.add_subtitle_file(path.as_ref(), None)?.id;
+        self.subtitle = Some(id);
+        Ok(id)
+    }
+
+    /// The cues to draw over the current frame, lowest layer first. Updated
+    /// by [`update`](Self::update).
+    pub fn subtitles(&self) -> &[Cue] {
+        &self.cues
+    }
+
     /// Sets a callback that runs (on a decoder thread) when [`update`]
     /// has something new to do while the host is idle: the first frame
     /// after opening or seeking, the first frame after the decoder fell
@@ -573,6 +656,12 @@ impl Player {
             let ns = u64::try_from(due.saturating_sub(now).saturating_sub(tol)).unwrap_or(0);
             wait = wait.min(self.real_time(Duration::from_nanos(ns)));
         }
+        if let Some(track) = self.subtitle
+            && let Some(change) = self.pipeline.next_subtitle_change(track, self.position())
+        {
+            let left = change.saturating_sub(self.position());
+            wait = wait.min(self.real_time(left));
+        }
         // Near the end, wake when it is reached (not more often than every
         // 5 ms while the device drains its last samples).
         if let Some(end) = self.duration() {
@@ -588,8 +677,9 @@ impl Player {
 
     /// Advances playback bookkeeping: picks the video frame for the current
     /// clock, detects the end, collects events. Call once per displayed
-    /// frame. Returns `true` if [`current_frame`](Self::current_frame)
-    /// changed and the screen should be redrawn.
+    /// frame. Returns `true` if [`current_frame`](Self::current_frame) or
+    /// [`subtitles`](Self::subtitles) changed and the screen should be
+    /// redrawn.
     pub fn update(&mut self) -> bool {
         // Before taking anything, so what arrives during this step wakes again.
         self.pipeline.rearm_waker();
@@ -615,6 +705,14 @@ impl Player {
             }
             self.check_end();
         }
+        let cues = self
+            .subtitle
+            .map_or_else(Vec::new, |t| self.pipeline.subtitles_at(t, self.position()));
+        let subtitles_changed = cues != self.cues;
+        if subtitles_changed {
+            self.cues = cues;
+            self.events.push_back(PlayerEvent::SubtitlesChanged);
+        }
         if changed {
             let pts = self
                 .current
@@ -627,7 +725,7 @@ impl Player {
                 self.events.push_back(PlayerEvent::FrameReady { pts });
             }
         }
-        changed
+        changed || subtitles_changed
     }
 
     /// The next event, if any. Poll after `update`.
@@ -706,4 +804,16 @@ impl Player {
         self.state = PlayerState::Ended;
         self.events.push_back(PlayerEvent::Ended);
     }
+}
+
+/// The track shown after opening: a subtitle file next to the video (the
+/// user put it there to see it), else a forced stream, else a stream the
+/// file marks as default.
+fn auto_subtitle(tracks: &[SubtitleTrack]) -> Option<TrackId> {
+    let file = tracks
+        .iter()
+        .find(|t| matches!(t.source, SubtitleSource::File(_)) && !t.is_forced);
+    file.or_else(|| tracks.iter().find(|t| t.is_forced))
+        .or_else(|| tracks.iter().find(|t| t.is_default))
+        .map(|t| t.id)
 }

@@ -96,6 +96,9 @@ pub struct StreamInfo {
     pub title: Option<String>,
     /// Container marks this stream as the default choice for its type.
     pub is_default: bool,
+    /// Container marks this stream as forced: shown even when the user has
+    /// not asked for subtitles (e.g. translations of foreign dialogue).
+    pub is_forced: bool,
     pub tags: Tags,
 }
 
@@ -115,6 +118,7 @@ impl StreamInfo {
             language: None,
             title: None,
             is_default: false,
+            is_forced: false,
             tags: Tags::default(),
         }
     }

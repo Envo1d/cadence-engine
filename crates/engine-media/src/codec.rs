@@ -90,6 +90,8 @@ pub enum CodecId {
     SubRip,
     Ass,
     WebVtt,
+    /// 3GPP timed text in MP4 (`tx3g`, FFmpeg's `mov_text`).
+    MovText,
     /// A codec the container named but the engine does not recognise. Holds
     /// the container's own identifier: an MP4 FourCC or a Matroska codec ID.
     Unknown(String),
@@ -115,7 +117,7 @@ impl CodecId {
             | Self::Ac3
             | Self::Eac3
             | Self::Alac => MediaType::Audio,
-            Self::SubRip | Self::Ass | Self::WebVtt => MediaType::Subtitle,
+            Self::SubRip | Self::Ass | Self::WebVtt | Self::MovText => MediaType::Subtitle,
             Self::Unknown(_) => MediaType::Data,
         }
     }
@@ -143,6 +145,7 @@ impl CodecId {
             Self::SubRip => "subrip",
             Self::Ass => "ass",
             Self::WebVtt => "webvtt",
+            Self::MovText => "mov_text",
             Self::Unknown(s) => s,
         }
     }

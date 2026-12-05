@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoDecoder};
 use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_player::{AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState, Source};
+use engine_player::{
+    AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState, Source, SubtitleSource,
+};
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
 fn fixture(name: &str) -> PathBuf {
@@ -488,4 +490,122 @@ fn changing_speed_while_playing_keeps_the_position() {
     assert!(p.pause().is_ok());
     assert!(p.play().is_ok());
     assert_eq!(p.speed(), 0.5);
+}
+
+/// The plain text of the cues shown.
+fn shown(p: &Player) -> Vec<String> {
+    p.subtitles().iter().map(|c| c.text.to_plain()).collect()
+}
+
+#[test]
+fn subtitle_tracks_are_listed_and_the_forced_one_is_shown() {
+    let mut p = open("h264-subs.mkv");
+    let tracks = p.subtitle_tracks().to_vec();
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    assert_eq!(tracks[0].codec, CodecId::SubRip);
+    assert!(tracks[0].is_default && !tracks[0].is_forced);
+    assert_eq!(tracks[1].codec, CodecId::Ass);
+    assert_eq!(tracks[1].title.as_deref(), Some("Signs"));
+    assert!(tracks[1].is_forced);
+    assert!(matches!(
+        tracks[0].source,
+        SubtitleSource::Stream { index: 1 }
+    ));
+    // A forced track wins over a default one.
+    assert_eq!(p.subtitle_track(), Some(tracks[1].id));
+
+    p.seek(Duration::from_millis(600));
+    run_until(&mut p, |p| !p.subtitles().is_empty());
+    assert_eq!(shown(&p), ["SIGN"]);
+    assert_eq!(
+        next_non_frame_event(&mut p),
+        Some(PlayerEvent::SubtitlesChanged)
+    );
+
+    // Switching is immediate: the other track's cues are already read.
+    assert!(p.select_subtitle_track(Some(tracks[0].id)));
+    p.update();
+    assert_eq!(shown(&p), ["Second line\nПривет"]);
+    assert!(p.select_subtitle_track(None));
+    p.update();
+    assert!(shown(&p).is_empty());
+    assert!(!p.select_subtitle_track(Some(engine_player::TrackId(99))));
+
+    assert_eq!(p.cycle_subtitle_track(), Some(tracks[0].id));
+    assert_eq!(p.cycle_subtitle_track(), Some(tracks[1].id));
+    assert_eq!(p.cycle_subtitle_track(), None);
+}
+
+#[test]
+fn cues_follow_the_clock() {
+    let mut p = open("h264-subs.mkv");
+    let srt = p.subtitle_tracks()[0].id;
+    p.select_subtitle_track(Some(srt));
+    assert!(p.play().is_ok());
+    // Every distinct set of cues shown while playing, in order.
+    let mut seen: Vec<Vec<String>> = vec![Vec::new()];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline);
+        p.update();
+        let now = shown(&p);
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let expected: Vec<Vec<String>> = [
+        &[][..],
+        &["Hello there"],
+        &[],
+        &["Second line\nПривет"],
+        &[],
+    ]
+    .iter()
+    .map(|c| c.iter().map(|s| s.to_string()).collect())
+    .collect();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn subtitle_files_next_to_the_video_are_loaded_and_preferred() {
+    let dir = std::env::temp_dir().join(format!("cadence-sidecar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let video = dir.join("movie.mp4");
+    std::fs::copy(fixture("h264-aac.mp4"), &video).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::copy(fixture("subs.srt"), dir.join("movie.en.srt")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::copy(fixture("subs.vtt"), dir.join("unrelated.vtt")).unwrap_or_else(|e| panic!("{e}"));
+
+    let mut p = Player::open_with_registry(&video, silent(), fake_registry())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tracks = p.subtitle_tracks().to_vec();
+    assert_eq!(tracks.len(), 1, "{tracks:?}");
+    assert_eq!(tracks[0].language.as_deref(), Some("en"));
+    assert_eq!(
+        tracks[0].source,
+        SubtitleSource::File(dir.join("movie.en.srt"))
+    );
+    assert_eq!(p.subtitle_track(), Some(tracks[0].id));
+    p.seek(Duration::from_millis(300));
+    p.update();
+    assert_eq!(shown(&p), ["Hello there"]);
+
+    // An added file becomes a new track and is shown.
+    let added = p
+        .add_subtitle_file(dir.join("unrelated.vtt"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(p.subtitle_track(), Some(added));
+    assert!(p.add_subtitle_file(dir.join("missing.srt")).is_err());
+    assert_eq!(p.subtitle_tracks().len(), 2);
+
+    let off = PlayerConfig {
+        subtitle_files: false,
+        ..silent()
+    };
+    let p =
+        Player::open_with_registry(&video, off, fake_registry()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.subtitle_tracks().is_empty());
+    assert_eq!(p.subtitle_track(), None);
+    drop(p);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,6 +15,7 @@ engine-demux.workspace = true
 engine-codec.workspace = true
 engine-audio.workspace = true
 engine-video.workspace = true
+engine-subtitle.workspace = true
 engine-sync.workspace = true
 thiserror.workspace = true
 

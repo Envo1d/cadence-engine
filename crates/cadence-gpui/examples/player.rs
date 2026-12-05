@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Space play/pause, Left/Right seek -/+5 s, Up/Down volume, `[` and `]` speed
-//! -/+0.25x, Esc quit.
+//! -/+0.25x, S next subtitle track (then none), Esc quit.
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
@@ -38,6 +38,7 @@ mod app {
             VolumeDown,
             SpeedDown,
             SpeedUp,
+            CycleSubtitles,
             Quit
         ]
     );
@@ -117,6 +118,24 @@ mod app {
             .on_click(on_click)
     }
 
+    /// "subs: eng" (language or title of the track shown), "subs: off", or
+    /// nothing for a file without subtitles.
+    fn subtitle_label(v: &VideoPlayer) -> String {
+        if v.subtitle_tracks().is_empty() {
+            return String::new();
+        }
+        let shown = v
+            .subtitle_track()
+            .and_then(|id| v.subtitle_tracks().iter().find(|t| t.id == id));
+        match shown {
+            Some(t) => format!(
+                "subs: {}",
+                t.language.as_deref().or(t.title.as_deref()).unwrap_or("on")
+            ),
+            None => "subs: off".to_string(),
+        }
+    }
+
     impl Render for PlayerWindow {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let v = self.video.read(cx);
@@ -126,6 +145,7 @@ mod app {
                 v.duration().map_or_else(|| "?".to_string(), clock)
             );
             let volume = format!("vol {:.0}%  {}x", v.volume() * 100.0, v.speed());
+            let subtitles = subtitle_label(v);
             let play_label = if v.is_playing() { "Pause" } else { "Play" };
 
             div()
@@ -163,6 +183,11 @@ mod app {
                     this.with_video(cx, |v, cx| {
                         let speed = v.speed();
                         v.set_speed(speed + 0.25, cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &CycleSubtitles, _, cx| {
+                    this.with_video(cx, |v, cx| {
+                        v.cycle_subtitle_track(cx);
                     });
                 }))
                 .on_action(|_: &Quit, _, cx| cx.quit())
@@ -204,6 +229,7 @@ mod app {
                         ))
                         .child(time)
                         .child(volume)
+                        .child(subtitles)
                         .child(self.status.clone()),
                 )
         }
@@ -237,6 +263,7 @@ mod app {
                 KeyBinding::new("down", VolumeDown, None),
                 KeyBinding::new("[", SpeedDown, None),
                 KeyBinding::new("]", SpeedUp, None),
+                KeyBinding::new("s", CycleSubtitles, None),
                 KeyBinding::new("escape", Quit, None),
             ]);
             cx.on_window_closed(|cx| {

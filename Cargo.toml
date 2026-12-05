@@ -8,6 +8,7 @@ members = [
     "crates/engine-metadata",
     "crates/engine-audio",
     "crates/engine-video",
+    "crates/engine-subtitle",
     "crates/engine-codec",
     "crates/codec-vp9",
     "crates/codec-vp8",
@@ -42,6 +43,7 @@ engine-demux = { path = "crates/engine-demux" }
 engine-metadata = { path = "crates/engine-metadata" }
 engine-audio = { path = "crates/engine-audio" }
 engine-video = { path = "crates/engine-video" }
+engine-subtitle = { path = "crates/engine-subtitle" }
 engine-codec = { path = "crates/engine-codec" }
 codec-vp9 = { path = "crates/codec-vp9" }
 codec-vp8 = { path = "crates/codec-vp8" }

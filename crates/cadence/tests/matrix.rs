@@ -342,6 +342,25 @@ fn matrix() -> Vec<Expect> {
             }),
             audio: None,
         },
+        // Subtitle tracks next to the video (their cues: engine-subtitle).
+        Expect {
+            file: "h264-subs.mkv",
+            container: F::Matroska,
+            video: Some(video_25(0, C::H264)),
+            audio: None,
+        },
+        Expect {
+            file: "h264-movtext.mp4",
+            container: F::Mp4,
+            video: Some(video_25(0, C::H264)),
+            audio: None,
+        },
+        Expect {
+            file: "vp9-webvtt.webm",
+            container: F::WebM,
+            video: Some(video_25(0, C::Vp9)),
+            audio: None,
+        },
         Expect {
             file: "vfr.mkv",
             container: F::Matroska,
@@ -615,6 +634,8 @@ fn matrix_covers_every_fixture() {
     let mut missing: Vec<String> = entries
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| !n.ends_with(".yuv") && !n.ends_with(".rs"))
+        // Subtitle files: engine-subtitle's tests cover them.
+        .filter(|n| ![".srt", ".ass", ".vtt"].iter().any(|e| n.ends_with(e)))
         .filter(|n| !known.contains(&n.as_str()))
         .collect();
     missing.sort();

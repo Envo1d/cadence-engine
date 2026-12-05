@@ -40,6 +40,7 @@ pub(super) struct TrackEntry {
     pub(super) language: Option<String>,
     pub(super) name: Option<String>,
     pub(super) is_default: bool,
+    pub(super) is_forced: bool,
     pub(super) encoding: ContentEncoding,
 }
 
@@ -70,6 +71,7 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
     let mut bcp47 = None;
     let mut name = None;
     let mut is_default = true;
+    let mut is_forced = false;
     let mut video = None;
     let mut audio = None;
     let mut encoding = ContentEncoding::None;
@@ -89,6 +91,7 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
             LANGUAGE_BCP47 => bcp47 = Some(string(body)).filter(|l| l != "und"),
             NAME => name = Some(string(body)).filter(|n| !n.is_empty()),
             FLAG_DEFAULT => is_default = uint(body)? != 0,
+            FLAG_FORCED => is_forced = uint(body)? != 0,
             VIDEO => video = Some(parse_video(body)?),
             AUDIO => audio = Some(parse_audio(body)?),
             CONTENT_ENCODINGS => encoding = parse_encodings(body)?,
@@ -167,6 +170,7 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
         language: bcp47.or(language),
         name,
         is_default,
+        is_forced,
         encoding,
     }))
 }
@@ -403,7 +407,9 @@ fn map_codec(id: &str, audio: Option<&AudioParams>, private: Option<&[u8]>) -> R
             .map_or_else(|| CodecId::Unknown(id.to_owned()), |wf| wf.codec)),
         "S_TEXT/UTF8" => Ok(CodecId::SubRip),
         "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Ok(CodecId::Ass),
-        "S_TEXT/WEBVTT" => Ok(CodecId::WebVtt),
+        "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" | "D_WEBVTT/DESCRIPTIONS" => {
+            Ok(CodecId::WebVtt)
+        }
         other if other.starts_with("A_AAC") => Ok(CodecId::Aac),
         other => Ok(CodecId::Unknown(other.to_owned())),
     }

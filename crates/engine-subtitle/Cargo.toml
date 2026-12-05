@@ -1,0 +1,19 @@
+[package]
+name = "engine-subtitle"
+description = "Subtitles for cadence-engine: timed text cues from SubRip, ASS/SSA, WebVTT and MP4 timed text, in files and in tracks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-media.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+engine-demux.workspace = true
+
+[lints]
+workspace = true

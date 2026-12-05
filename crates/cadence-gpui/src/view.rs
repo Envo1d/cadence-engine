@@ -1,7 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cadence::{FrameConverter, Player, PlayerEvent, PlayerState, Timestamp};
+use std::path::Path;
+
+use cadence::{
+    Cue, FrameConverter, Player, PlayerEvent, PlayerState, SubtitleTrack, Timestamp, TrackId,
+};
 use gpui::{
     App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
     Render, RenderImage, Styled, Task, Window, black, canvas, div, fill, point, px, size,
@@ -36,6 +40,9 @@ pub enum VideoPlayerEvent {
     /// A new video frame is on screen (at most one per drawn frame); `pts`
     /// is its presentation time.
     FrameReady(Option<Duration>),
+    /// The subtitles on screen changed (a cue started or ended, or another
+    /// track was selected).
+    SubtitlesChanged,
 }
 
 /// Which frame an image was made from, and at what size.
@@ -203,6 +210,45 @@ impl VideoPlayer {
         self.changed(cx);
     }
 
+    /// The subtitle tracks (see `cadence::Player::subtitle_tracks`).
+    pub fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        self.player.subtitle_tracks()
+    }
+
+    /// The subtitle track shown, if any.
+    pub fn subtitle_track(&self) -> Option<TrackId> {
+        self.player.subtitle_track()
+    }
+
+    /// Shows `track`'s subtitles, or none; `false` for an unknown track.
+    pub fn select_subtitle_track(
+        &mut self,
+        track: Option<TrackId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let known = self.player.select_subtitle_track(track);
+        self.changed(cx);
+        known
+    }
+
+    /// Shows the next subtitle track, then none, then the first again.
+    pub fn cycle_subtitle_track(&mut self, cx: &mut Context<Self>) -> Option<TrackId> {
+        let track = self.player.cycle_subtitle_track();
+        self.changed(cx);
+        track
+    }
+
+    /// Loads a subtitle file as a new track and shows it.
+    pub fn add_subtitle_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        cx: &mut Context<Self>,
+    ) -> Result<TrackId, cadence::PlayerError> {
+        let track = self.player.add_subtitle_file(path)?;
+        self.changed(cx);
+        Ok(track)
+    }
+
     /// After any control call: report state and position and redraw.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.last_second = u64::MAX;
@@ -218,6 +264,7 @@ impl VideoPlayer {
                 PlayerEvent::Warning(w) => VideoPlayerEvent::Warning(w),
                 PlayerEvent::AudioLost(e) => VideoPlayerEvent::AudioLost(e),
                 PlayerEvent::FrameReady { pts } => VideoPlayerEvent::FrameReady(pts),
+                PlayerEvent::SubtitlesChanged => VideoPlayerEvent::SubtitlesChanged,
                 PlayerEvent::DecoderChanged {
                     media,
                     from,
@@ -252,7 +299,7 @@ impl VideoPlayer {
         &mut self,
         max: (u32, u32),
         cx: &mut Context<Self>,
-    ) -> (Option<Arc<RenderImage>>, bool) {
+    ) -> (Option<Arc<RenderImage>>, Vec<Cue>, bool) {
         self.player.update();
         self.report(cx);
         if let Some(frame) = self.player.current_frame() {
@@ -294,7 +341,11 @@ impl VideoPlayer {
             }
             None => false,
         };
-        (self.image.as_ref().map(|(_, i)| i.clone()), keep_drawing)
+        (
+            self.image.as_ref().map(|(_, i)| i.clone()),
+            self.player.subtitles().to_vec(),
+            keep_drawing,
+        )
     }
 
     fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
@@ -345,11 +396,11 @@ pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
             let device = |v: Pixels| (f32::from(v) * scale).round().max(0.0) as u32;
             let max = (device(bounds.size.width), device(bounds.size.height));
             player.update(cx, |p, cx| {
-                let (image, keep_drawing) = p.tick(max, cx);
-                (image, keep_drawing, p.take_retired())
+                let (image, cues, keep_drawing) = p.tick(max, cx);
+                (image, cues, keep_drawing, p.take_retired())
             })
         },
-        move |bounds, (image, keep_drawing, retired), window, _cx| {
+        move |bounds, (image, cues, keep_drawing, retired), window, cx| {
             for old in retired {
                 // Frees the old frame's space in the sprite atlas.
                 let _ = window.drop_image(old);
@@ -360,6 +411,7 @@ pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
                 // video was stretched when it was converted).
                 let rect = fit_in(bounds, aspect_of(&image).unwrap_or(1.0));
                 let _ = window.paint_image(rect, Corners::default(), image, 0, false);
+                crate::subtitles::paint(rect, &cues, window, cx);
             }
             if keep_drawing {
                 window.request_animation_frame();

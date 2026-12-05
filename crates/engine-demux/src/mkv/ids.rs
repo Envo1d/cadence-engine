@@ -22,6 +22,7 @@ pub(super) const TRACK_NUMBER: u32 = 0xD7;
 pub(super) const TRACK_UID: u32 = 0x73C5;
 pub(super) const TRACK_TYPE: u32 = 0x83;
 pub(super) const FLAG_DEFAULT: u32 = 0x88;
+pub(super) const FLAG_FORCED: u32 = 0x55AA;
 pub(super) const DEFAULT_DURATION: u32 = 0x23_E383;
 pub(super) const CODEC_DELAY: u32 = 0x56AA;
 pub(super) const SEEK_PRE_ROLL: u32 = 0x56BB;

@@ -388,7 +388,12 @@ fn parse_stsd(stsd: &[u8]) -> Result<SampleDescription> {
     if is_audio {
         return parse_audio_entry(entry, &kind, tag);
     }
-    let mut codec = CodecParameters::new(CodecId::Unknown(tag.clone()));
+    let codec_id = match &kind {
+        b"tx3g" => CodecId::MovText,
+        b"wvtt" => CodecId::WebVtt,
+        _ => CodecId::Unknown(tag.clone()),
+    };
+    let mut codec = CodecParameters::new(codec_id);
     codec.codec_tag = Some(tag);
     Ok(SampleDescription {
         codec,

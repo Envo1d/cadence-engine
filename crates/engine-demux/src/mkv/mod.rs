@@ -224,6 +224,7 @@ impl MkvDemuxer {
             s.language = t.language.clone();
             s.title = t.name.clone();
             s.is_default = t.is_default;
+            s.is_forced = t.is_forced;
             if t.media_type == MediaType::Video {
                 s.frame_rate = t
                     .default_duration_ns

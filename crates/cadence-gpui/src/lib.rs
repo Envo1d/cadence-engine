@@ -36,6 +36,8 @@
 pub use cadence;
 
 #[cfg(any(windows, target_os = "macos"))]
+mod subtitles;
+#[cfg(any(windows, target_os = "macos"))]
 mod view;
 
 #[cfg(any(windows, target_os = "macos"))]
