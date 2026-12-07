@@ -1,7 +1,7 @@
 //! Measures how long opening a file takes, the way a player opens one.
 //!
 //! ```text
-//! cargo run --release -p cadence --example open_latency -- [--runs N] [--anonymous] FILE...
+//! cargo run --release -p cadence --example open_latency -- [--runs N] [--anonymous] [--prewarm] FILE...
 //! ```
 //!
 //! For each file it opens a `cadence::Player` `N` times in a row (default
@@ -14,28 +14,40 @@
 //! The first open of the process pays one-time costs (driver load, Media
 //! Foundation start-up, the shared GPU device); the median is what every
 //! later open costs. `--anonymous` prints "file 1", "file 2", ... instead
-//! of file names.
+//! of file names. `--prewarm` calls `cadence::prewarm` first and reports
+//! its time, so the first open shows what is left after it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cadence::{Player, PlayerConfig};
+use cadence::{Player, PlayerConfig, prewarm};
 
 fn main() {
     let mut runs = 10usize;
     let mut anonymous = false;
+    let mut warm = false;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--runs" => runs = args.next().and_then(|n| n.parse().ok()).unwrap_or(runs),
             "--anonymous" => anonymous = true,
+            "--prewarm" => warm = true,
             _ => files.push(PathBuf::from(a)),
         }
     }
     if files.is_empty() {
-        eprintln!("usage: open_latency [--runs N] [--anonymous] FILE...");
+        eprintln!("usage: open_latency [--runs N] [--anonymous] [--prewarm] FILE...");
         std::process::exit(2);
+    }
+    if warm {
+        let start = Instant::now();
+        let result = prewarm(&PlayerConfig::default());
+        println!(
+            "prewarm: {} ms (ok={})",
+            ms(Some(start.elapsed())),
+            result.is_ok()
+        );
     }
     for (index, file) in files.iter().enumerate() {
         let name = match file.file_name() {

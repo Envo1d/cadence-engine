@@ -43,6 +43,17 @@ pub use windows;
 
 use engine_codec::Registry;
 
+/// Starts Media Foundation for the process, so the first open does not pay
+/// for it. Safe to call more than once.
+///
+/// Joins the COM multithreaded apartment on the calling thread (as every
+/// decoder thread does), so do not call it on a thread that must become
+/// single-threaded later, such as a UI thread before `OleInitialize`.
+#[cfg(windows)]
+pub fn prewarm() -> windows::core::Result<()> {
+    mf::prewarm()
+}
+
 /// Adds this platform's decoder backends to `registry`, hardware first,
 /// with frames delivered in system memory. Does nothing on other
 /// operating systems.

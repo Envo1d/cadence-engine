@@ -50,6 +50,50 @@ pub mod windows {
     };
 }
 
+/// Pays the one-time costs of the first open ahead of it: Media Foundation,
+/// the shared GPU device (when `config` allows hardware decoding) and the
+/// audio device stream that `config` selects, left idle for the first
+/// player with the same audio settings.
+///
+/// It blocks for tens of milliseconds, so call it on a background thread,
+/// for example at application start. The platform part runs on a thread of
+/// its own, in parallel with the audio device, and leaves the caller's COM
+/// apartment alone. Nothing breaks if it is skipped or fails: opening a
+/// file does the same work itself. An error means only that the audio
+/// device could not be opened. The idle stream is kept until
+/// [`release_audio_device`] or until a player with other audio settings
+/// opens.
+pub fn prewarm(config: &PlayerConfig) -> Result<(), PlayerError> {
+    std::thread::scope(|scope| {
+        #[cfg(windows)]
+        let platform = std::thread::Builder::new()
+            .name("cadence-prewarm".into())
+            .spawn_scoped(scope, || prewarm_platform(config));
+        #[cfg(not(windows))]
+        let _ = scope;
+        let audio = engine_player::prewarm_audio(config);
+        #[cfg(windows)]
+        match platform {
+            // A panic there only means that part is not warm.
+            Ok(thread) => drop(thread.join()),
+            // No thread to spare: do it here, after the audio device.
+            Err(_) => prewarm_platform(config),
+        }
+        audio
+    })
+}
+
+/// Media Foundation, and the GPU device hardware decoders use (with or
+/// without GPU frames). Failures are ignored: they show up again, with
+/// their context, when a file opens.
+#[cfg(windows)]
+fn prewarm_platform(config: &PlayerConfig) {
+    let _ = platform_windows::prewarm();
+    if config.hardware != HardwarePolicy::Disable {
+        let _ = platform_windows::GpuContext::shared();
+    }
+}
+
 /// A media player with platform decoders and GPU frames set up.
 #[derive(Debug)]
 pub struct Player {

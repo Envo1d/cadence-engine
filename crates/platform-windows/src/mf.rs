@@ -159,6 +159,13 @@ fn start_media_foundation() -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Joins COM on this thread and starts Media Foundation ahead of the first
+/// decoder.
+pub(crate) fn prewarm() -> windows::core::Result<()> {
+    ensure_com();
+    start_media_foundation()
+}
+
 /// Which D3D11 device a decoder uses.
 enum Device {
     /// Software decoding.

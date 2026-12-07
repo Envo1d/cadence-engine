@@ -87,6 +87,21 @@ pub use engine_io::Source;
 pub use engine_pipeline::{Cue, DecoderInfo, SubtitleSource, SubtitleTrack, TrackId, Waker};
 pub use engine_subtitle::{HAlign, Placement, Rgba, Span, SpanStyle, SubtitleImage, Text, VAlign};
 
+/// Opens the audio device a player with `config` would use and leaves its
+/// stream idle (see [`AudioOutput::open_reusable`]), so the first file with
+/// sound takes it instead of building one. Does nothing with
+/// [`AudioMode::Disabled`]; [`release_audio_device`] closes the stream.
+pub fn prewarm_audio(config: &PlayerConfig) -> Result<(), PlayerError> {
+    let Some(device) = config.output_config() else {
+        return Ok(());
+    };
+    let (output, writer) = AudioOutput::open_reusable(&device)?;
+    // The writer first: the stream is only kept once its writer is gone.
+    drop(writer);
+    drop(output);
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
     #[error(transparent)]
@@ -162,6 +177,21 @@ impl PlayerConfig {
             hardware: self.hardware,
             threads: self.decoder_threads,
         }
+    }
+
+    /// The audio output this configuration selects; `None` with
+    /// [`AudioMode::Disabled`]. Players and [`prewarm_audio`] must agree on
+    /// it exactly, or the idle stream is not reused.
+    fn output_config(&self) -> Option<OutputConfig> {
+        let device = match &self.audio {
+            AudioMode::Default => None,
+            AudioMode::Device(name) => Some(name.clone()),
+            AudioMode::Disabled => return None,
+        };
+        Some(OutputConfig {
+            device,
+            buffer: self.audio_buffer,
+        })
     }
 }
 
@@ -312,16 +342,9 @@ impl Player {
     ) -> Result<Self, PlayerError> {
         let source = probe.source().clone();
         let mut events = VecDeque::new();
-        let device = match &config.audio {
-            AudioMode::Default => Some(None),
-            AudioMode::Device(name) => Some(Some(name.clone())),
-            AudioMode::Disabled => None,
-        }
-        .filter(|_| probe.audio_stream().is_some())
-        .map(|device| OutputConfig {
-            device,
-            buffer: config.audio_buffer,
-        });
+        let device = config
+            .output_config()
+            .filter(|_| probe.audio_stream().is_some());
         let (prepared, opened) = std::thread::scope(|scope| {
             let audio = device.as_ref().map(|device| {
                 std::thread::Builder::new()
