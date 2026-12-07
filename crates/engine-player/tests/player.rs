@@ -3,13 +3,16 @@
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoDecoder};
 use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_player::{
-    AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState, Source, SubtitleSource,
+    AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState, START_TIMEOUT, Source,
+    SubtitleSource,
 };
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
@@ -650,4 +653,224 @@ fn subtitle_files_next_to_the_video_are_loaded_and_preferred() {
     assert_eq!(p.subtitle_track(), None);
     drop(p);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Wraps the fake decoder; while the gate is closed, `send_packet` blocks
+/// like a decoder still working through a long GOP after a seek.
+#[derive(Debug)]
+struct GatedBackend(Arc<AtomicBool>);
+
+#[derive(Debug)]
+struct GatedDecoder {
+    open: Arc<AtomicBool>,
+    inner: Box<dyn VideoDecoder>,
+}
+
+impl DecoderBackend for GatedBackend {
+    fn name(&self) -> &'static str {
+        "gated-video"
+    }
+    fn kind(&self) -> BackendKind {
+        BackendKind::Software
+    }
+    fn supports(&self, codec: &CodecId) -> bool {
+        *codec == CodecId::H264
+    }
+    fn open_video(
+        &self,
+        stream: &StreamInfo,
+        options: &DecoderOptions,
+    ) -> engine_codec::Result<Box<dyn VideoDecoder>> {
+        Ok(Box::new(GatedDecoder {
+            open: Arc::clone(&self.0),
+            inner: FakeBackend.open_video(stream, options)?,
+        }))
+    }
+}
+
+impl VideoDecoder for GatedDecoder {
+    fn send_packet(&mut self, packet: &Packet) -> engine_codec::Result<()> {
+        // Bounded, so a failing test cannot hang the pipeline's shutdown.
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !self.open.load(Ordering::Acquire) && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.inner.send_packet(packet)
+    }
+    fn receive_frame(&mut self) -> engine_codec::Result<Option<VideoFrame>> {
+        self.inner.receive_frame()
+    }
+    fn send_eof(&mut self) -> engine_codec::Result<()> {
+        self.inner.send_eof()
+    }
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+}
+
+/// A player whose video decoder stalls while the returned gate is closed.
+fn open_gated(config: PlayerConfig) -> (Player, Arc<AtomicBool>) {
+    let gate = Arc::new(AtomicBool::new(true));
+    let mut registry = Registry::with_builtin();
+    registry.register(GatedBackend(Arc::clone(&gate)));
+    let p = Player::open_with_registry(fixture("h264-aac.mp4"), config, registry)
+        .unwrap_or_else(|e| panic!("{e}"));
+    (p, gate)
+}
+
+/// Plays until the clock runs, then seeks to 500 ms with the video
+/// decoder stalled.
+fn seek_with_stalled_video(p: &mut Player, gate: &AtomicBool) {
+    assert!(p.play().is_ok());
+    run_until(p, |p| p.position() >= Duration::from_millis(100));
+    gate.store(false, Ordering::Release);
+    p.seek(Duration::from_millis(500));
+}
+
+/// Calls `update` like a 250 Hz display for `time`, checking that the
+/// clock stays at `at` throughout.
+fn assert_waits(p: &mut Player, at: Duration, time: Duration) {
+    let end = Instant::now() + time;
+    while Instant::now() < end {
+        p.update();
+        assert_eq!(p.position(), at);
+        assert_eq!(p.state(), PlayerState::Playing);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[test]
+fn seek_while_playing_starts_the_clock_with_the_picture() {
+    let (mut p, gate) = open_gated(silent());
+    seek_with_stalled_video(&mut p, &gate);
+    let target = Duration::from_millis(500);
+    // The decoder is stuck: the clock does not run ahead of the picture.
+    assert_waits(&mut p, target, Duration::from_millis(200));
+    assert!(
+        p.next_wakeup()
+            .is_some_and(|w| w <= Duration::from_millis(100))
+    );
+    gate.store(true, Ordering::Release);
+    run_until(&mut p, |p| (frame_secs(p) - 0.48).abs() < 1e-9);
+    // Started together with the picture, not 200 ms earlier.
+    assert!(
+        p.position() < target + Duration::from_millis(50),
+        "{:?}",
+        p.position()
+    );
+    run_until(&mut p, |p| {
+        p.position() >= target + Duration::from_millis(100)
+    });
+    let lag = p.position().as_secs_f64() - frame_secs(&p);
+    assert!((0.0..0.04 + 0.03).contains(&lag), "lag {lag}");
+}
+
+#[test]
+fn the_clock_starts_without_the_picture_after_the_timeout() {
+    let (mut p, gate) = open_gated(silent());
+    seek_with_stalled_video(&mut p, &gate);
+    let start = Instant::now();
+    let target = Duration::from_millis(500);
+    assert_waits(&mut p, target, START_TIMEOUT - Duration::from_millis(150));
+    run_until(&mut p, |p| p.position() > target);
+    let waited = start.elapsed();
+    assert!(
+        waited >= START_TIMEOUT && waited < START_TIMEOUT + Duration::from_millis(100),
+        "{waited:?}"
+    );
+    gate.store(true, Ordering::Release);
+}
+
+#[test]
+fn pausing_while_waiting_keeps_the_player_paused() {
+    let (mut p, gate) = open_gated(silent());
+    seek_with_stalled_video(&mut p, &gate);
+    assert!(p.pause().is_ok());
+    let target = Duration::from_millis(500);
+    // Past the timeout: a paused player never starts on its own.
+    let end = Instant::now() + START_TIMEOUT + Duration::from_millis(100);
+    while Instant::now() < end {
+        p.update();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert_eq!(p.state(), PlayerState::Paused);
+    assert_eq!(p.position(), target);
+    assert_eq!(p.next_wakeup(), None);
+    // The picture arrives while paused; `play` then starts at once.
+    gate.store(true, Ordering::Release);
+    run_until(&mut p, |p| (frame_secs(p) - 0.48).abs() < 1e-9);
+    assert!(p.play().is_ok());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(p.position() > target);
+}
+
+/// `play` right after a seek while paused waits for the picture too.
+#[test]
+fn play_before_the_picture_waits_for_it() {
+    let (mut p, gate) = open_gated(silent());
+    run_until(&mut p, |p| p.current_frame().is_some());
+    gate.store(false, Ordering::Release);
+    p.seek(Duration::from_millis(500));
+    assert!(p.play().is_ok());
+    assert_waits(
+        &mut p,
+        Duration::from_millis(500),
+        Duration::from_millis(150),
+    );
+    gate.store(true, Ordering::Release);
+    run_until(&mut p, |p| p.position() > Duration::from_millis(500));
+    assert!((frame_secs(&p) - 0.48).abs() < 1e-9 || frame_secs(&p) > 0.48);
+}
+
+/// With a real audio device, if there is one: the device stays paused (the
+/// clock held at the target) until the picture is shown.
+#[test]
+fn seek_holds_the_audio_device_until_the_picture() {
+    let (mut p, gate) = open_gated(PlayerConfig::default());
+    if !p.has_audio_output() {
+        eprintln!("no audio device, skipped");
+        return;
+    }
+    seek_with_stalled_video(&mut p, &gate);
+    let target = Duration::from_millis(500);
+    assert_waits(&mut p, target, Duration::from_millis(200));
+    gate.store(true, Ordering::Release);
+    run_until(&mut p, |p| (frame_secs(p) - 0.48).abs() < 1e-9);
+    let shown = Instant::now();
+    run_until(&mut p, |p| p.position() > target);
+    // The device starts within its latency, plus a callback or two.
+    assert!(
+        shown.elapsed() < Duration::from_millis(150),
+        "{:?}",
+        shown.elapsed()
+    );
+    assert!(
+        p.position() < target + Duration::from_millis(150),
+        "{:?}",
+        p.position()
+    );
+}
+
+/// Files without video never wait.
+#[test]
+fn audio_only_seek_starts_at_once() {
+    let Ok(mut p) = Player::open(fixture("flac.oga"), PlayerConfig::default()) else {
+        eprintln!("no audio device, skipped");
+        return;
+    };
+    if !p.has_audio_output() {
+        eprintln!("no audio device, skipped");
+        return;
+    }
+    assert!(p.play().is_ok());
+    run_until(&mut p, |p| p.position() > Duration::ZERO);
+    let target = Duration::from_millis(500);
+    p.seek(target);
+    let start = Instant::now();
+    run_until(&mut p, |p| p.position() > target);
+    assert!(
+        start.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        start.elapsed()
+    );
 }

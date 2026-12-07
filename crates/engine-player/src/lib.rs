@@ -50,6 +50,19 @@
 //! [`AudioMode::Disabled`]) a [`SystemClock`] takes over. If the audio ends
 //! before the video, the player switches to a system clock at that point so
 //! the remaining video keeps moving.
+//!
+//! # Starting together
+//!
+//! After a seek the video decoder has to work up from the keyframe before
+//! the target, which for 4K or long GOPs takes longer than the audio needs.
+//! Had the clock started at once, the picture would appear late and jump
+//! ahead to catch up. So when playback starts or resumes at a new position
+//! (a seek while playing, `play` before the picture is there) and the file
+//! has video, the clock waits: the audio device stays paused (or the system
+//! clock stopped) until [`update`](Player::update) shows the frame at the
+//! position, then both start together. The wait ends after at most
+//! [`START_TIMEOUT`] even without a picture, so a stuck video decoder never
+//! silences the sound. Files without video start at once.
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -196,6 +209,9 @@ pub enum PlayerEvent {
 const HEARTBEAT: Duration = Duration::from_millis(100);
 /// Extra wait after the output latency before declaring the end.
 const DRAIN_MARGIN: Duration = Duration::from_millis(20);
+/// Longest time the clock waits for the picture before playback starts
+/// without it (see "Starting together" in the module docs).
+pub const START_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Counters for an on-screen display or diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -229,6 +245,9 @@ pub struct Player {
     speed: Speed,
     /// When the audio output was first seen drained at the end.
     drained_at: Option<Instant>,
+    /// Playing, but the clock waits for the picture at the position (see
+    /// "Starting together"); since when.
+    waiting_since: Option<Instant>,
     /// The subtitle track shown, if any.
     subtitle: Option<TrackId>,
     /// Its cues at the last `update`.
@@ -375,6 +394,7 @@ impl Player {
             volume: 1.0,
             speed: Speed::ONE,
             drained_at: None,
+            waiting_since: None,
             subtitle,
             cues: Vec::new(),
         })
@@ -467,14 +487,11 @@ impl Player {
             PlayerState::Ended => self.seek(Duration::ZERO),
             PlayerState::Paused => {}
         }
-        let now = Instant::now();
-        match &mut self.clock {
-            Clock::Audio(_) => {
-                if let Some(o) = &mut self.output {
-                    o.play()?;
-                }
-            }
-            Clock::System(c) => c.play(now),
+        if self.awaits_picture() {
+            // `update` starts the clock once the picture is shown.
+            self.waiting_since = Some(Instant::now());
+        } else {
+            self.start_clock()?;
         }
         self.state = PlayerState::Playing;
         Ok(())
@@ -484,17 +501,67 @@ impl Player {
         if self.state != PlayerState::Playing {
             return Ok(());
         }
-        let now = Instant::now();
+        // While waiting for the picture the clock is already stopped, and a
+        // seek hold must not be replaced by a pause freeze.
+        if self.waiting_since.take().is_none() {
+            self.stop_clock()?;
+        }
+        self.state = PlayerState::Paused;
+        Ok(())
+    }
+
+    /// `true` while the frame for the position has not been shown yet in a
+    /// file with video: a clock started now would run ahead of it.
+    fn awaits_picture(&self) -> bool {
+        self.want_preview && self.pipeline.video_stream().is_some()
+    }
+
+    fn start_clock(&mut self) -> Result<(), OutputError> {
+        match &mut self.clock {
+            Clock::Audio(_) => {
+                if let Some(o) = &mut self.output {
+                    o.play()?;
+                }
+            }
+            Clock::System(c) => c.play(Instant::now()),
+        }
+        Ok(())
+    }
+
+    fn stop_clock(&mut self) -> Result<(), OutputError> {
         match &mut self.clock {
             Clock::Audio(_) => {
                 if let Some(o) = &mut self.output {
                     o.pause()?;
                 }
             }
-            Clock::System(c) => c.pause(now),
+            Clock::System(c) => c.pause(Instant::now()),
         }
-        self.state = PlayerState::Paused;
         Ok(())
+    }
+
+    /// Starts the clock once the picture the player waits for is on
+    /// screen, or after [`START_TIMEOUT`] without it.
+    fn end_wait(&mut self) {
+        let Some(since) = self.waiting_since else {
+            return;
+        };
+        if self.awaits_picture() && since.elapsed() < START_TIMEOUT {
+            return;
+        }
+        self.waiting_since = None;
+        if let Err(e) = self.start_clock() {
+            self.lose_audio(e.to_string());
+        }
+    }
+
+    /// The audio device failed: continue on the system clock from where
+    /// the sound stopped.
+    fn lose_audio(&mut self, reason: String) {
+        let running = self.state == PlayerState::Playing && self.waiting_since.is_none();
+        self.clock = Clock::System(self.system_clock(ts(self.position()), running));
+        self.output = None;
+        self.events.push_back(PlayerEvent::AudioLost(reason));
     }
 
     pub fn toggle_pause(&mut self) -> Result<(), PlayerError> {
@@ -508,7 +575,8 @@ impl Player {
     /// Jumps to `target` (clamped to the file's duration). The position
     /// updates immediately; the picture and sound follow as soon as the
     /// decoders reach the target, which for a local file is a few
-    /// milliseconds.
+    /// milliseconds. While playing a file with video, the sound waits for
+    /// the picture (see "Starting together" in the module docs).
     pub fn seek(&mut self, target: Duration) {
         let target = self.duration().map_or(target, |d| target.min(d));
         if self.output.is_none()
@@ -521,6 +589,17 @@ impl Player {
             && self.pipeline.audio_stream().is_some()
         {
             self.clock = Clock::Audio(o.clock().clone());
+        }
+        if self.waiting_since.is_some() {
+            // Seeking again while waiting: the wait starts over.
+            self.waiting_since = Some(Instant::now());
+        } else if self.state == PlayerState::Playing && self.pipeline.video_stream().is_some() {
+            // Stop before the hold below: pausing the device freezes the
+            // clock at the old position, which the hold then replaces.
+            match self.stop_clock() {
+                Ok(()) => self.waiting_since = Some(Instant::now()),
+                Err(e) => self.lose_audio(e.to_string()),
+            }
         }
         match &mut self.clock {
             // The writer's flush holds the clock too, but only once the
@@ -728,6 +807,9 @@ impl Player {
             let end = c.latency() + DRAIN_MARGIN;
             wait = wait.min(end.saturating_sub(since.elapsed()));
         }
+        if let Some(since) = self.waiting_since {
+            wait = wait.min(START_TIMEOUT.saturating_sub(since.elapsed()));
+        }
         Some(wait)
     }
 
@@ -751,6 +833,7 @@ impl Player {
                 self.want_preview = false;
             }
         }
+        self.end_wait();
         if self.state == PlayerState::Playing && !self.want_preview {
             let clock = ts(self.position());
             if let Some((frame, dropped)) = self.pipeline.take_due_frame(clock, self.tolerance) {
@@ -818,11 +901,7 @@ impl Player {
         }
         let lost = self.output.as_ref().and_then(AudioOutput::poll_error);
         if let Some(e) = lost {
-            // Continue on the system clock from where the sound stopped.
-            let running = self.state == PlayerState::Playing;
-            self.clock = Clock::System(self.system_clock(ts(self.position()), running));
-            self.output = None;
-            self.events.push_back(PlayerEvent::AudioLost(e.to_string()));
+            self.lose_audio(e.to_string());
         }
     }
 
