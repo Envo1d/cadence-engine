@@ -1,0 +1,21 @@
+# VobSub index file, v7 (do not modify this line!)
+size: 64x48
+org: 0, 0
+scale: 100%, 100%
+alpha: 100%
+smooth: OFF
+fadein/out: 0, 0
+align: OFF at LEFT TOP
+time offset: 0
+forced subs: OFF
+palette: 000000, ffffff, ff0000, 00ff00, 0000ff, ffff00, 00ffff, ff00ff, 808080, 404040, c0c0c0, 800000, 008000, 000080, 808000, 008080
+custom colors: OFF, tridx: 0000, colors: 000000, 000000, 000000, 000000
+langidx: 0
+
+id: en, index: 0
+timestamp: 00:00:01:000, filepos: 000000000
+timestamp: 00:00:02:500, filepos: 000001000
+timestamp: 00:00:03:000, filepos: 000002000
+
+id: de, index: 1
+timestamp: 00:00:01:500, filepos: 000000800

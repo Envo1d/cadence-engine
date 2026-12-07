@@ -384,20 +384,26 @@ impl Pipeline {
         &self.subtitles
     }
 
-    /// Reads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`) into a new
-    /// track. `sidecar` carries what the file's name says (language,
-    /// forced), when it was found next to the video.
+    /// Reads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`, PGS `.sup`,
+    /// VobSub `.idx` with its `.sub`) into new tracks: one per file, but a
+    /// VobSub index can hold several languages. `sidecar` carries what the
+    /// file's name says (language, forced), when it was found next to the
+    /// video. Returns the tracks added.
     pub fn add_subtitle_file(
         &mut self,
         path: &Path,
         sidecar: Option<&SidecarFile>,
-    ) -> Result<&SubtitleTrack, SubtitleError> {
-        let track = subtitles::add_file(path, sidecar, &self.shared.subtitles)?;
-        self.subtitles.push(track);
-        // Just pushed.
-        self.subtitles
-            .last()
-            .ok_or_else(|| SubtitleError::Invalid("track list empty".into()))
+    ) -> Result<&[SubtitleTrack], SubtitleError> {
+        let tracks = subtitles::add_file(path, sidecar, &self.shared.subtitles)?;
+        if tracks.is_empty() {
+            return Err(SubtitleError::Invalid(format!(
+                "{}: no subtitle track",
+                path.display()
+            )));
+        }
+        let first = self.subtitles.len();
+        self.subtitles.extend(tracks);
+        Ok(&self.subtitles[first..])
     }
 
     /// The cues of `track` shown at `t`, in drawing order. Cues of

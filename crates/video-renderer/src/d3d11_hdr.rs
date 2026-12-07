@@ -1,13 +1,19 @@
-//! The HDR-to-SDR pass of the D3D11 renderer.
+//! The HDR pass of the D3D11 renderer.
 //!
-//! The video processor converts an HDR picture (PQ or HLG, BT.2020) to
-//! linear scRGB (`R16G16B16A16_FLOAT`, BT.709 primaries, 1.0 = 80 cd/m²)
-//! at its final size, which every driver that supports HDR output can do:
-//! it is how Windows composes HDR video on an HDR desktop. This pass then
-//! tone maps it into the SDR BGRA target with a pixel shader running the
-//! same BT.2390 curve as the CPU path (`engine_video::tonemap`), so the
-//! result is the same on every GPU instead of depending on what a driver's
-//! video processor does with HDR input.
+//! The video processor converts an HDR picture to RGB at its final size:
+//! PQ to PQ BT.2020 RGB where the driver allows it, so only the YCbCr
+//! matrix is the driver's and the shader decodes the light exactly; HLG,
+//! and PQ elsewhere, to linear scRGB (`R16G16B16A16_FLOAT`, BT.709
+//! primaries, 1.0 = 80 cd/m²), where drivers may clip highlights (one
+//! tested clips at about 500 cd/m²). This pass then tone maps it into the
+//! SDR BGRA target with a pixel shader running the same BT.2390 curve as
+//! the CPU path (`engine_video::tonemap`).
+//!
+//! On an HDR display the target is scRGB itself (a `R16G16B16A16_FLOAT`
+//! swap chain) and the pass writes light instead of SDR values: HDR
+//! pictures with only the highlights the display cannot show rolled off
+//! towards its peak, SDR pictures at the brightness Windows gives SDR
+//! content on that display.
 
 use engine_video::tonemap::{Eetf, HLSL_TONE_MAP};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -18,7 +24,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
+};
 use windows::core::{PCSTR, s};
 
 use crate::RenderError;
@@ -26,8 +37,7 @@ use crate::RenderError;
 type Result<T> = std::result::Result<T, RenderError>;
 
 /// Format of the intermediate picture.
-pub(crate) const INTERMEDIATE_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
-    DXGI_FORMAT_R16G16B16A16_FLOAT;
+pub(crate) const INTERMEDIATE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 const VERTEX_SHADER: &str = r"
 float4 main(uint id : SV_VertexID) : SV_Position {
@@ -41,26 +51,99 @@ const PIXEL_SHADER_MAIN: &str = r"
 Texture2D<float4> scene : register(t0);
 
 cbuffer Params : register(b0) {
+    // The curve (Eetf::to_array, SDR white last).
     float4 eetf_params;
     // Where the picture is (left, top, right, bottom), in pixels.
     float4 picture;
-    // Colour of the bars around it, as given (SDR).
+    // Colour of the bars around it, as given (SDR), then the scRGB value
+    // of SDR white, or 0 for an SDR target.
     float4 background;
+    // x: how the scene encodes light (0 linear, 1 gamma 2.2, 2 PQ
+    // BT.2020); y: cd/m² of 1.0 for the first two.
+    float4 options;
 };
 
 float4 main(float4 pos : SV_Position) : SV_Target {
+    bool scrgb = background.w > 0.0;
     if (any(pos.xy < picture.xy) || any(pos.xy >= picture.zw)) {
-        return float4(background.rgb, 1.0);
+        float3 bars = scrgb ? pow(background.rgb, 2.2) * background.w : background.rgb;
+        return float4(bars, 1.0);
     }
-    float3 nits = scene.Load(int3(pos.xy, 0)).rgb * 80.0;
+    float3 light = scene.Load(int3(pos.xy, 0)).rgb;
+    float3 nits;
+    if (options.x > 1.5) {
+        nits = bt2020_to_bt709(float3(pq_to_nits(light.r), pq_to_nits(light.g), pq_to_nits(light.b)));
+    } else if (options.x > 0.5) {
+        nits = pow(max(light, 0.0), 2.2) * options.y;
+    } else {
+        nits = light * options.y;
+    }
+    if (scrgb) {
+        return float4(compress_highlights(nits, eetf_params) / 80.0, 1.0);
+    }
     return float4(tone_map(nits, eetf_params), 1.0);
 }
 ";
+
+/// cd/m² of scRGB 1.0.
+pub(crate) const SCRGB_NITS: f32 = 80.0;
+
+/// How the video processor encodes light in the intermediate picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scene {
+    /// scRGB. The video processor maps HDR to it, and some drivers clip
+    /// or tone map on the way (one tested clips PQ at about 500 cd/m²).
+    Linear,
+    /// Gamma-encoded SDR: the video processor's own SDR-to-scRGB
+    /// conversion puts SDR white wherever the driver likes; decoding it
+    /// here puts it where Windows does.
+    Gamma,
+    /// PQ BT.2020 RGB: only the YCbCr matrix is the driver's, the light is
+    /// decoded here exactly.
+    Pq,
+}
+
+impl Scene {
+    /// The colour space the video processor writes.
+    pub(crate) fn space(self) -> DXGI_COLOR_SPACE_TYPE {
+        match self {
+            Self::Linear => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            Self::Gamma => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            Self::Pq => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        }
+    }
+
+    /// The format of the intermediate picture.
+    pub(crate) fn format(self) -> DXGI_FORMAT {
+        match self {
+            Self::Linear => INTERMEDIATE_FORMAT,
+            // Every video processor writes 8-bit RGB; not all write
+            // gamma-encoded float.
+            Self::Gamma => DXGI_FORMAT_B8G8R8A8_UNORM,
+            Self::Pq => DXGI_FORMAT_R10G10B10A2_UNORM,
+        }
+    }
+}
+
+/// What the pass does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassOutput {
+    /// The tone curve: to SDR white for an SDR target, to the display's
+    /// peak for an HDR one (the identity for SDR pictures).
+    pub(crate) curve: Eetf,
+    pub(crate) scene: Scene,
+    /// cd/m² of 1.0 in a linear or gamma-encoded scene.
+    pub(crate) scene_nits: f32,
+    /// For an scRGB target: cd/m² of SDR white on the display (for the
+    /// bars). `None` for an SDR target.
+    pub(crate) sdr_white: Option<f32>,
+}
 
 struct Intermediate {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
     size: (u32, u32),
+    format: DXGI_FORMAT,
 }
 
 pub(crate) struct HdrPass {
@@ -69,7 +152,7 @@ pub(crate) struct HdrPass {
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     constants: ID3D11Buffer,
-    uploaded: Option<[f32; 12]>,
+    uploaded: Option<[f32; 16]>,
     intermediate: Option<Intermediate>,
     target: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
 }
@@ -126,7 +209,7 @@ impl HdrPass {
         let ps = compile(&format!("{HLSL_TONE_MAP}{PIXEL_SHADER_MAIN}"), s!("ps_4_0"))?;
         let (mut vertex, mut pixel, mut constants) = (None, None, None);
         let desc = D3D11_BUFFER_DESC {
-            ByteWidth: 48,
+            ByteWidth: 64,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
@@ -157,10 +240,16 @@ impl HdrPass {
         })
     }
 
-    /// The scRGB texture the video processor renders into, `size` large.
-    pub(crate) fn intermediate(&mut self, size: (u32, u32)) -> Result<ID3D11Texture2D> {
+    /// The texture the video processor renders into, `size` large, in
+    /// `format` (see [`Scene::format`]).
+    pub(crate) fn intermediate(
+        &mut self,
+        size: (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D11Texture2D> {
         if let Some(i) = &self.intermediate
             && i.size == size
+            && i.format == format
         {
             return Ok(i.texture.clone());
         }
@@ -170,7 +259,7 @@ impl HdrPass {
             Height: size.1,
             MipLevels: 1,
             ArraySize: 1,
-            Format: INTERMEDIATE_FORMAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -200,16 +289,17 @@ impl HdrPass {
             texture: texture.clone(),
             view,
             size,
+            format,
         });
         Ok(texture)
     }
 
-    /// Tone maps the intermediate picture into `target` (same size, an
-    /// SDR render target), filling the area outside `picture` (left, top,
-    /// right, bottom) with `background`. Leaves no views bound.
+    /// Maps the intermediate picture into `target` (same size), filling
+    /// the area outside `picture` (left, top, right, bottom) with
+    /// `background`. Leaves no views bound.
     pub(crate) fn run(
         &mut self,
-        eetf: Eetf,
+        output: PassOutput,
         picture: [f32; 4],
         background: [f32; 3],
         target: &ID3D11Texture2D,
@@ -220,10 +310,17 @@ impl HdrPass {
         let (size, source) = (i.size, i.view.clone());
         let rtv = self.target_view(target)?;
         let [b0, b1, b2] = background;
-        let mut constants = [0.0; 12];
-        constants[..4].copy_from_slice(&eetf.to_array());
+        let mut constants = [0.0; 16];
+        let white = output.sdr_white.map_or(0.0, |w| w / SCRGB_NITS);
+        let scene = match output.scene {
+            Scene::Linear => 0.0,
+            Scene::Gamma => 1.0,
+            Scene::Pq => 2.0,
+        };
+        constants[..4].copy_from_slice(&output.curve.to_array());
         constants[4..8].copy_from_slice(&picture);
-        constants[8..11].copy_from_slice(&[b0, b1, b2]);
+        constants[8..12].copy_from_slice(&[b0, b1, b2, white]);
+        constants[12..14].copy_from_slice(&[scene, output.scene_nits]);
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -234,7 +331,7 @@ impl HdrPass {
         };
         let c = &self.context;
         // SAFETY: every object belongs to this device; `constants` is a
-        // 48-byte local matching the buffer; the views are unbound again
+        // 64-byte local matching the buffer; the views are unbound again
         // before returning so the host's later use of them is not blocked.
         unsafe {
             if self.uploaded != Some(constants) {

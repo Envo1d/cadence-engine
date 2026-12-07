@@ -1,20 +1,23 @@
 //! Subtitles for `cadence-engine`.
 //!
-//! Everything here is text: a subtitle becomes [`Cue`]s, each a piece of
-//! styled [`Text`] shown from `start` to `end` with a placement on the
-//! picture. Drawing them is the host's business (a UI framework draws text
-//! far better than a video engine could); the cue says what to draw, where
-//! and how it is emphasised.
+//! A subtitle becomes [`Cue`]s, each shown from `start` to `end` with a
+//! placement on the picture: a piece of styled [`Text`], or for bitmap
+//! formats a [`SubtitleImage`]. Drawing them is the host's business (a UI
+//! framework draws text far better than a video engine could); the cue says
+//! what to draw, where and how it is emphasised.
 //!
 //! Sources:
 //!
 //! * **Tracks in a container**, one packet at a time ([`Decoder`]):
 //!   Matroska `S_TEXT/UTF8` (SubRip), `S_TEXT/ASS` and `S_TEXT/SSA`,
-//!   `S_TEXT/WEBVTT`; MP4 `tx3g` (3GPP timed text, "mov_text") and `wvtt`.
-//! * **Files** next to the video ([`parse_file`]): `.srt`, `.ass`/`.ssa`,
-//!   `.vtt`. UTF-8 and UTF-16 (with a byte-order mark) are read exactly;
-//!   other files are taken to be in a legacy code page (CP1251, CP1252,
-//!   Shift_JIS, ...), detected from their content.
+//!   `S_TEXT/WEBVTT`; MP4 `tx3g` (3GPP timed text, "mov_text") and `wvtt`;
+//!   the bitmap formats Matroska `S_HDMV/PGS` (Blu-ray) and `S_VOBSUB` (DVD).
+//! * **Files** next to the video ([`parse_file`], [`load_file_tracks`]):
+//!   `.srt`, `.ass`/`.ssa`, `.vtt`, and the bitmap `.sup` (PGS) and
+//!   `.idx` + `.sub` (VobSub; one track per language of the `.idx`). Text
+//!   files in UTF-8 and UTF-16 (with a byte-order mark) are read exactly;
+//!   other text files are taken to be in a legacy code page (CP1251,
+//!   CP1252, Shift_JIS, ...), detected from their content.
 //!
 //! [`CueStore`] keeps the cues of several tracks and answers "what is on
 //! screen at time t".
@@ -27,15 +30,16 @@
 //! underline, strike-out and colour per span, the alignment, an explicit
 //! `\pos`, the style's font size relative to the picture, and the layer.
 //! Drawings are dropped.
-//!
-//! Bitmap subtitles (PGS, VobSub) are not supported yet.
 
 mod ass;
+mod bitmap;
 mod markup;
 mod mp4;
+mod pgs;
 mod sidecar;
 mod srt;
 mod store;
+mod vobsub;
 mod vtt;
 
 use std::sync::Arc;
@@ -44,6 +48,7 @@ use std::time::Duration;
 use engine_core::{Rational, Timestamp};
 use engine_media::{CodecId, Packet, StreamInfo};
 
+pub use bitmap::SubtitleImage;
 pub use sidecar::{SidecarFile, describe as describe_sidecar, find_sidecar_files};
 pub use store::{CueStore, TrackId};
 
@@ -211,12 +216,18 @@ impl Placement {
     }
 }
 
-/// One subtitle: text shown from `start` (inclusive) to `end` (exclusive).
+/// One subtitle: text or a picture shown from `start` (inclusive) to `end`
+/// (exclusive).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
     pub start: Duration,
     pub end: Duration,
+    /// Empty for bitmap subtitles.
     pub text: Text,
+    /// The picture of a bitmap subtitle (PGS, VobSub). Its placement is
+    /// [`SubtitleImage::rect`]; `placement` then holds the same top-left
+    /// corner for hosts that only look there.
+    pub image: Option<Arc<SubtitleImage>>,
     pub placement: Placement,
     /// Font size as a fraction of the picture height, when the format says
     /// (ASS styles). `None`: the host's default size.
@@ -232,6 +243,7 @@ impl Cue {
             start,
             end,
             text,
+            image: None,
             placement: Placement::default(),
             size: None,
             layer: 0,
@@ -242,6 +254,11 @@ impl Cue {
     pub fn is_active(&self, t: Duration) -> bool {
         self.start <= t && t < self.end
     }
+
+    /// Nothing to draw: no text and no picture.
+    pub fn is_empty(&self) -> bool {
+        self.image.is_none() && self.text.is_empty()
+    }
 }
 
 /// Cues longer than this are cut when a track does not give a duration.
@@ -249,10 +266,15 @@ const DEFAULT_CUE_LENGTH: Duration = Duration::from_secs(5);
 
 /// The subtitle formats of files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FileFormat {
     SubRip,
     Ass,
     WebVtt,
+    /// PGS display sets with `PG` headers (`.sup`).
+    Pgs,
+    /// A VobSub index (`.idx`); the pictures are in the `.sub` beside it.
+    VobSub,
 }
 
 impl FileFormat {
@@ -262,6 +284,8 @@ impl FileFormat {
             "srt" => Some(Self::SubRip),
             "ass" | "ssa" => Some(Self::Ass),
             "vtt" | "webvtt" => Some(Self::WebVtt),
+            "sup" => Some(Self::Pgs),
+            "idx" => Some(Self::VobSub),
             _ => None,
         }
     }
@@ -272,6 +296,8 @@ impl FileFormat {
             Self::SubRip => CodecId::SubRip,
             Self::Ass => CodecId::Ass,
             Self::WebVtt => CodecId::WebVtt,
+            Self::Pgs => CodecId::Pgs,
+            Self::VobSub => CodecId::VobSub,
         }
     }
 
@@ -342,42 +368,125 @@ pub fn decode_file_text(bytes: &[u8]) -> String {
 /// Parses a whole subtitle file. `format` comes from the extension when
 /// known; otherwise it is guessed from the content. The text encoding is
 /// detected ([`decode_file_text`]). Cues come out sorted by start time.
+///
+/// VobSub needs its `.sub` file as well: use [`load_file_tracks`].
 pub fn parse_file(bytes: &[u8], format: Option<FileFormat>) -> Result<Vec<Cue>> {
+    if format == Some(FileFormat::Pgs) || bytes.starts_with(b"PG") {
+        return parse_sup(bytes);
+    }
+    if format == Some(FileFormat::VobSub) {
+        return Err(SubtitleError::Unsupported(
+            "a VobSub index needs its .sub file; load it from disk".into(),
+        ));
+    }
     let text = decode_file_text(bytes);
     let format = format
         .or_else(|| FileFormat::sniff(&text))
         .ok_or_else(|| SubtitleError::Unsupported("unknown subtitle file format".into()))?;
     let mut cues = match format {
-        FileFormat::SubRip => srt::parse(&text),
         FileFormat::Ass => ass::parse_file(&text)?,
         FileFormat::WebVtt => vtt::parse(&text)?,
+        _ => srt::parse(&text),
     };
-    cues.retain(|c| c.end > c.start && !c.text.is_empty());
+    cues.retain(|c| c.end > c.start && !c.is_empty());
+    cues.sort_by_key(|c| c.start);
+    Ok(cues)
+}
+
+/// The cues of a `.sup` file: every display set ends where the next one
+/// starts.
+fn parse_sup(bytes: &[u8]) -> Result<Vec<Cue>> {
+    let mut pgs = pgs::Pgs::default();
+    let mut cues: Vec<Cue> = Vec::new();
+    for (t, set) in pgs::sup_display_sets(bytes)? {
+        let new = pgs.display_set(&set, t)?;
+        vobsub::close_open(&mut cues, t);
+        cues.extend(new);
+    }
+    vobsub::close_open(&mut cues, Duration::MAX);
+    cues.retain(|c| c.end > c.start);
     cues.sort_by_key(|c| c.start);
     Ok(cues)
 }
 
 /// Reads and parses a subtitle file, choosing the format by extension.
+/// For a VobSub index with several languages, the first one.
 pub fn load_file(path: &std::path::Path) -> Result<Vec<Cue>> {
+    Ok(load_file_tracks(path)?
+        .into_iter()
+        .next()
+        .map(|t| t.cues)
+        .unwrap_or_default())
+}
+
+/// One track of a subtitle file.
+#[derive(Clone, Debug)]
+pub struct FileTrack {
+    /// The language the file states for the track (VobSub `id:`).
+    pub language: Option<String>,
+    pub cues: Vec<Cue>,
+}
+
+/// Reads a subtitle file and returns its tracks: one, except for a VobSub
+/// index (`.idx`), which has one per language and reads its pictures from
+/// the `.sub` file of the same name.
+pub fn load_file_tracks(path: &std::path::Path) -> Result<Vec<FileTrack>> {
     let format = path
         .extension()
         .and_then(|e| e.to_str())
         .and_then(FileFormat::from_extension);
-    parse_file(&std::fs::read(path)?, format)
+    let bytes = std::fs::read(path)?;
+    if format != Some(FileFormat::VobSub) {
+        return Ok(vec![FileTrack {
+            language: None,
+            cues: parse_file(&bytes, format)?,
+        }]);
+    }
+    let sub = ["sub", "SUB"]
+        .iter()
+        .map(|e| path.with_extension(e))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            SubtitleError::Invalid(format!("{}: no .sub file beside it", path.display()))
+        })?;
+    let sub = std::fs::read(sub)?;
+    Ok(vobsub::parse_files(&decode_file_text(&bytes), &sub)
+        .into_iter()
+        .map(|(language, mut cues)| {
+            cues.retain(|c| c.end > c.start);
+            cues.sort_by_key(|c| c.start);
+            FileTrack { language, cues }
+        })
+        .collect())
 }
 
 /// Whether a track of this codec can be decoded.
 pub fn is_supported(codec: &CodecId) -> bool {
     matches!(
         codec,
-        CodecId::SubRip | CodecId::Ass | CodecId::WebVtt | CodecId::MovText
+        CodecId::SubRip
+            | CodecId::Ass
+            | CodecId::WebVtt
+            | CodecId::MovText
+            | CodecId::Pgs
+            | CodecId::VobSub
     )
 }
 
 /// Turns the packets of one subtitle track into cues.
+///
+/// Bitmap subtitles often say when they start but not when they end: the
+/// next subtitle replaces them. The decoder holds such a cue until the next
+/// packet of the track (or [`finish`](Self::finish)) gives its end, and
+/// [`reset`](Self::reset) drops it when the demuxer jumps. A player shows
+/// it meanwhile from [`open_cues`](Self::open_cues): a [`CueStore`] takes
+/// such a cue (ending at `Duration::MAX`) as a placeholder that the ended
+/// cue replaces.
 #[derive(Debug)]
 pub struct Decoder {
     kind: Kind,
+    /// Cues still waiting for their end.
+    open: Vec<Cue>,
 }
 
 #[derive(Debug)]
@@ -389,6 +498,8 @@ enum Kind {
     /// MP4 `wvtt`: ISO BMFF boxes.
     WebVttBoxes,
     MovText,
+    Pgs(pgs::Pgs),
+    VobSub(vobsub::Header),
 }
 
 impl Decoder {
@@ -409,11 +520,57 @@ impl Decoder {
             CodecId::WebVtt if codec.codec_tag.as_deref() == Some("wvtt") => Kind::WebVttBoxes,
             CodecId::WebVtt => Kind::WebVttText,
             CodecId::MovText => Kind::MovText,
+            CodecId::Pgs => Kind::Pgs(pgs::Pgs::default()),
+            CodecId::VobSub => Kind::VobSub(vobsub::Header::parse(
+                &codec
+                    .extra_data
+                    .as_deref()
+                    .map(decode_text)
+                    .unwrap_or_default(),
+            )),
             other => {
                 return Err(SubtitleError::Unsupported(other.name().to_owned()));
             }
         };
-        Ok(Self { kind })
+        Ok(Self {
+            kind,
+            open: Vec::new(),
+        })
+    }
+
+    /// Forgets cues waiting for their end; call it when the demuxer seeks,
+    /// as the next packet no longer follows the last one.
+    pub fn reset(&mut self) {
+        self.open.clear();
+        if let Kind::Pgs(p) = &mut self.kind {
+            p.reset();
+        }
+    }
+
+    /// The cues shown until a later packet ends them, with `end` at
+    /// `Duration::MAX`.
+    pub fn open_cues(&self) -> &[Cue] {
+        &self.open
+    }
+
+    /// The cues still waiting for their end, with the default length; call
+    /// it at the end of the stream.
+    pub fn finish(&mut self) -> Vec<Cue> {
+        let mut open = std::mem::take(&mut self.open);
+        vobsub::close_open(&mut open, Duration::MAX);
+        open
+    }
+
+    /// Ends the open cues where a packet starting at `start` replaces them.
+    fn close_open(&mut self, start: Duration) -> Vec<Cue> {
+        let mut open = std::mem::take(&mut self.open);
+        // A packet from before the open cues: the demuxer went back.
+        if open.iter().any(|c| c.start > start) {
+            return Vec::new();
+        }
+        vobsub::close_open(&mut open, start);
+        open.retain(|c| c.end > c.start);
+        open
     }
 
     /// The cues of one packet (none for an empty one, which in MP4 timed
@@ -422,12 +579,34 @@ impl Decoder {
         let Some(start) = packet.pts_timestamp().map(to_duration) else {
             return Ok(Vec::new());
         };
-        let end = packet
+        let duration = packet
             .duration
             .filter(|&d| d > 0)
-            .map_or(start + DEFAULT_CUE_LENGTH, |d| {
-                start + to_duration(Timestamp::new(d, packet.time_base))
-            });
+            .map(|d| to_duration(Timestamp::new(d, packet.time_base)));
+        let end = start + duration.unwrap_or(DEFAULT_CUE_LENGTH);
+        let bitmaps = match &mut self.kind {
+            Kind::Pgs(p) => match p.push(&packet.data, start)? {
+                Some(cues) => Some(Ok(cues)),
+                // Part of a display set: nothing changes yet.
+                None => return Ok(Vec::new()),
+            },
+            Kind::VobSub(h) => Some(h.decode(&packet.data, start)),
+            _ => None,
+        };
+        if let Some(new) = bitmaps {
+            let mut out = self.close_open(start);
+            for mut cue in new? {
+                if cue.end != Duration::MAX {
+                    out.push(cue);
+                } else if let Some(d) = duration {
+                    cue.end = cue.start + d;
+                    out.push(cue);
+                } else {
+                    self.open.push(cue);
+                }
+            }
+            return Ok(out);
+        }
         let cues = match &self.kind {
             Kind::SubRip => {
                 let text = decode_text(&packet.data);
@@ -446,6 +625,8 @@ impl Decoder {
             }
             Kind::WebVttBoxes => mp4::wvtt(&packet.data, start, end)?,
             Kind::MovText => mp4::tx3g(&packet.data, start, end)?.into_iter().collect(),
+            // Handled above.
+            Kind::Pgs(_) | Kind::VobSub(_) => Vec::new(),
         };
         Ok(cues
             .into_iter()

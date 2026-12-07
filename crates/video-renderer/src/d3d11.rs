@@ -1,9 +1,11 @@
 //! Direct3D 11 backend.
 //!
 //! * [`VideoRenderer`] draws a frame into any BGRA render-target texture
-//!   with the GPU video processor: YCbCr to RGB, scaling, letterboxing.
+//!   with the GPU video processor: YCbCr to RGB, scaling, letterboxing;
+//!   or into an scRGB (`R16G16B16A16_FLOAT`) texture for an HDR display
+//!   ([`VideoRenderer::set_hdr_output`]).
 //! * [`WindowSurface`] owns a swap chain for a window and presents
-//!   frames to it.
+//!   frames to it, as HDR on a display with Windows HDR on.
 //! * [`OffscreenTarget`] is a BGRA texture that can be read back, for tests,
 //!   thumbnails, or for handing to a UI framework that composites textures.
 //!
@@ -12,13 +14,21 @@
 //! is a texture on that device, and textures cannot cross devices. Frames in system memory, and GPU frames of another kind, are
 //! uploaded into a texture first.
 
-use engine_video::tonemap::ToneMapper;
+use std::time::{Duration, Instant};
+
+use engine_video::tonemap::{DEFAULT_HDR_PEAK_NITS, Eetf, SDR_WHITE_NITS, ToneMapper};
 use engine_video::{
     ColorInfo, ColorRange, FrameData, MatrixCoefficients, PixelFormat, Rotation, TransferFunction,
     VideoFrame, to_semi_planar,
 };
 use platform_windows::{D3D11Surface, GpuContext};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_DECODER, D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
@@ -40,22 +50,24 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
-    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
-    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020, DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020, DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::core::Interface;
 
-use crate::d3d11_hdr::{HdrPass, INTERMEDIATE_FORMAT};
+use crate::d3d11_hdr::{HdrPass, INTERMEDIATE_FORMAT, PassOutput, SCRGB_NITS, Scene};
 use crate::{ColorMatrix, Rect, RenderError, fit_rect};
 
 type Result<T> = std::result::Result<T, RenderError>;
@@ -87,7 +99,7 @@ struct Processor {
     can_rotate: bool,
     /// Whether the driver converts this input format and colour space to
     /// scRGB, for the HDR pass; checked on first use.
-    hdr_support: Option<(DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE, bool)>,
+    hdr_support: Vec<((DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE, Scene), bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,6 +128,9 @@ pub struct VideoRenderer {
     hdr: Option<HdrPass>,
     /// Creating the HDR pass failed; HDR goes through the driver.
     hdr_failed: bool,
+    /// The display an scRGB target is shown on (see
+    /// [`set_hdr_output`](Self::set_hdr_output)).
+    hdr_output: Option<HdrOutput>,
     processor: Option<Processor>,
     upload: Option<Upload>,
     /// GPU-to-GPU copy target for decoder slices the video processor
@@ -161,6 +176,7 @@ impl VideoRenderer {
             video_context1,
             hdr: None,
             hdr_failed: false,
+            hdr_output: None,
             processor: None,
             upload: None,
             scratch: None,
@@ -186,6 +202,17 @@ impl VideoRenderer {
     /// video processor cannot rotate.
     pub fn set_rotation(&mut self, rotation: Rotation) {
         self.rotation = rotation;
+    }
+
+    /// Describes the HDR display that `R16G16B16A16_FLOAT` targets are
+    /// shown on, to draw them as scRGB light (BT.709 primaries, linear,
+    /// 1.0 = 80 cd/m², as Windows composes HDR): HDR pictures keep their
+    /// light, with highlights beyond the display's peak rolled off, and SDR
+    /// pictures get the display's SDR white level. With `None` (the
+    /// default) every target gets SDR, HDR pictures tone mapped.
+    /// [`WindowSurface`] sets this itself.
+    pub fn set_hdr_output(&mut self, output: Option<HdrOutput>) {
+        self.hdr_output = output;
     }
 
     /// Colour of the bars around the picture (and of the whole target when
@@ -231,12 +258,21 @@ impl VideoRenderer {
         };
         let color = frame.color.resolve(frame.width, frame.height);
         let stream_space = stream_color_space(&color);
-        // HDR pictures are tone mapped by our own pass when the driver can
-        // convert them to scRGB; otherwise the driver maps them to SDR.
-        let tone = ToneMapper::new(&color)
-            .filter(|_| self.hdr_ready(texture_format(&texture), stream_space));
-        let vp_target = match (&tone, &mut self.hdr) {
-            (Some(_), Some(hdr)) => hdr.intermediate(out_size)?,
+        // The video processor converts to scRGB and our pass finishes:
+        // tone mapping HDR pictures for an SDR target, fitting any picture
+        // to an HDR display for an scRGB one. Without the pass (the driver
+        // cannot convert this input to scRGB), the driver maps HDR to SDR,
+        // or writes scRGB into an HDR target itself.
+        let scrgb_out = self
+            .hdr_output
+            .filter(|_| texture_format(target) == INTERMEDIATE_FORMAT);
+        let tone = ToneMapper::new(&color);
+        let input_format = texture_format(&texture);
+        let pass = pass_outputs(tone.as_ref(), color.transfer, scrgb_out)
+            .into_iter()
+            .find(|o| self.hdr_ready(input_format, stream_space, o.scene));
+        let vp_target = match (&pass, &mut self.hdr) {
+            (Some(o), Some(hdr)) => hdr.intermediate(out_size, o.scene.format())?,
             _ => target.clone(),
         };
         let output = self.output_view(&vp_target)?;
@@ -289,12 +325,12 @@ impl VideoRenderer {
             _bitfield: matrix | (nominal << 4),
         };
         let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-        let output_space = if tone.is_some() {
-            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-        } else {
-            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        let output_space = match &pass {
+            Some(o) => o.scene.space(),
+            None if scrgb_out.is_some() => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            None => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
         };
-        let background = self.background_color(tone.is_some());
+        let background = self.background_color(pass.is_some());
 
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -339,27 +375,35 @@ impl VideoRenderer {
         // dropped exactly once, here.
         unsafe { std::mem::ManuallyDrop::drop(&mut stream.pInputSurface) };
         result?;
-        match (tone, &mut self.hdr) {
-            (Some(t), Some(hdr)) => {
+        match (pass, &mut self.hdr) {
+            (Some(output), Some(hdr)) => {
                 let picture = [dest.left, dest.top, dest.right, dest.bottom].map(|v| v as f32);
-                hdr.run(t.eetf(), picture, self.background, target)
+                hdr.run(output, picture, self.background, target)
             }
             _ => Ok(()),
         }
     }
 
-    /// Whether HDR pictures of this input format and colour space can go
-    /// through the tone-mapping pass; creates it on first use.
-    fn hdr_ready(&mut self, format: DXGI_FORMAT, space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    /// Whether pictures of this input format and colour space can go
+    /// through the pass (the video processor converts them into the
+    /// intermediate picture in `output` space); creates it on first use.
+    fn hdr_ready(
+        &mut self,
+        format: DXGI_FORMAT,
+        space: DXGI_COLOR_SPACE_TYPE,
+        scene: Scene,
+    ) -> bool {
+        let key = (format, space, scene);
         if self.hdr_failed || self.video_context1.is_none() {
             return false;
         }
         let Some(p) = &mut self.processor else {
             return false;
         };
-        let supported = match p.hdr_support {
-            Some((f, s, ok)) if f == format && s == space => ok,
-            _ => {
+        let known = p.hdr_support.iter().find(|(k, _)| *k == key);
+        let supported = match known {
+            Some(&(_, ok)) => ok,
+            None => {
                 let ok = p
                     .enumerator
                     .cast::<ID3D11VideoProcessorEnumerator1>()
@@ -370,14 +414,14 @@ impl VideoRenderer {
                             e.CheckVideoProcessorFormatConversion(
                                 format,
                                 space,
-                                INTERMEDIATE_FORMAT,
-                                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                                scene.format(),
+                                scene.space(),
                             )
                         }
                         .ok()
                     })
                     .is_some_and(|b| b.as_bool());
-                p.hdr_support = Some((format, space, ok));
+                p.hdr_support.push((key, ok));
                 ok
             }
         };
@@ -401,7 +445,14 @@ impl VideoRenderer {
                 .map_err(api("CreateRenderTargetView"))?;
         }
         let rtv = rtv.ok_or_else(|| RenderError::Api("no render target view".into()))?;
-        let [r, g, b] = self.background;
+        let mut colour = self.background;
+        if let Some(o) = self
+            .hdr_output
+            .filter(|_| texture_format(target) == INTERMEDIATE_FORMAT)
+        {
+            colour = colour.map(|c| c.powf(2.2) * o.sdr_white_nits / SCRGB_NITS);
+        }
+        let [r, g, b] = colour;
         // SAFETY: plain call with a live view and a local colour array.
         unsafe { self.context.ClearRenderTargetView(&rtv, &[r, g, b, 1.0]) };
         Ok(())
@@ -571,7 +622,7 @@ impl VideoRenderer {
             enumerator,
             processor,
             can_rotate,
-            hdr_support: None,
+            hdr_support: Vec::new(),
         });
         Ok(())
     }
@@ -653,6 +704,58 @@ impl VideoRenderer {
     }
 }
 
+/// An HDR display, as [`VideoRenderer::set_hdr_output`] needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrOutput {
+    /// The brightest light the display shows, cd/m² (its `MaxLuminance`).
+    pub peak_nits: f32,
+    /// The light Windows shows SDR white at on this display, cd/m² (the
+    /// "SDR content brightness" setting).
+    pub sdr_white_nits: f32,
+}
+
+/// The ways the pass can handle a picture, best first: `tone` is its
+/// tone mapper (HDR pictures), `scrgb` the HDR display of an scRGB target.
+/// Empty when no pass is needed (an SDR picture for an SDR target).
+fn pass_outputs(
+    tone: Option<&ToneMapper>,
+    transfer: TransferFunction,
+    scrgb: Option<HdrOutput>,
+) -> Vec<PassOutput> {
+    let sdr_white = scrgb.map(|o| o.sdr_white_nits);
+    match tone {
+        Some(t) => {
+            let curve = scrgb.map_or(t.eetf(), |o| t.eetf_for(o.peak_nits));
+            let pass = |scene| PassOutput {
+                curve,
+                scene,
+                scene_nits: SCRGB_NITS,
+                sdr_white,
+            };
+            // PQ is decoded in the shader when the driver can hand it over
+            // undecoded; HLG has no RGB colour space in DXGI.
+            if transfer == TransferFunction::Pq {
+                vec![pass(Scene::Pq), pass(Scene::Linear)]
+            } else {
+                vec![pass(Scene::Linear)]
+            }
+        }
+        None => scrgb
+            .map(|o| PassOutput {
+                curve: Eetf {
+                    source_peak_pq: 1.0,
+                    max_lum: 1.0,
+                    knee_start: 1.0,
+                },
+                scene: Scene::Gamma,
+                scene_nits: o.sdr_white_nits,
+                sdr_white,
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
 fn create_input_texture(
     device: &ID3D11Device,
     format: DXGI_FORMAT,
@@ -713,10 +816,23 @@ fn win_rect(r: Rect) -> RECT {
 }
 
 /// A window's swap chain plus a renderer that draws into it.
+///
+/// On a display with Windows HDR on, the swap chain is scRGB
+/// (`R16G16B16A16_FLOAT`, linear BT.709) and HDR video is shown as HDR,
+/// limited only by the display's peak; SDR video keeps the brightness
+/// Windows gives SDR content. It follows the window: the display is
+/// checked every second while rendering, so moving the window to another
+/// display or switching HDR in Windows settings switches the swap chain.
 pub struct WindowSurface {
     renderer: VideoRenderer,
     swapchain: IDXGISwapChain1,
     size: (u32, u32),
+    /// HDR output allowed ([`set_hdr`](Self::set_hdr)).
+    hdr_allowed: bool,
+    /// The HDR display the swap chain is scRGB for, if any.
+    hdr: Option<HdrOutput>,
+    /// When the display was last looked at.
+    checked: Option<Instant>,
 }
 
 impl std::fmt::Debug for WindowSurface {
@@ -778,6 +894,9 @@ impl WindowSurface {
             renderer,
             swapchain,
             size: (desc.Width, desc.Height),
+            hdr_allowed: true,
+            hdr: None,
+            checked: None,
         })
     }
 
@@ -787,6 +906,22 @@ impl WindowSurface {
 
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Allows HDR output on HDR displays (the default) or keeps the swap
+    /// chain SDR, with HDR video tone mapped. Takes effect at the next
+    /// [`render`](Self::render).
+    pub fn set_hdr(&mut self, allowed: bool) {
+        if allowed != self.hdr_allowed {
+            self.hdr_allowed = allowed;
+            self.checked = None;
+        }
+    }
+
+    /// The HDR display the swap chain currently outputs scRGB for; `None`
+    /// while it is SDR.
+    pub fn hdr_output(&self) -> Option<HdrOutput> {
+        self.hdr
     }
 
     /// Resizes the back buffers (call on window resize). A zero size, as
@@ -814,6 +949,7 @@ impl WindowSurface {
     /// Draws `frame` (or the background with `None`) and presents it,
     /// waiting for vertical sync when `vsync` is set.
     pub fn render(&mut self, frame: Option<&VideoFrame>, vsync: bool) -> Result<()> {
+        self.follow_display()?;
         // SAFETY: GetBuffer returns an owned reference to the back buffer.
         let back: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
         self.renderer.draw(frame, &back)?;
@@ -826,6 +962,167 @@ impl WindowSurface {
         }
         Ok(())
     }
+}
+
+impl WindowSurface {
+    /// Switches the swap chain between SDR and scRGB when the display
+    /// under the window changes; at most once a second.
+    fn follow_display(&mut self) -> Result<()> {
+        if self
+            .checked
+            .is_some_and(|t| t.elapsed() < DISPLAY_CHECK_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.checked = Some(Instant::now());
+        let wanted = if self.hdr_allowed {
+            match self.display_hdr() {
+                Some(display) => display,
+                // The window is on no display (minimised, off screen).
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+        if wanted.is_some() != self.hdr.is_some() {
+            let (format, space) = if wanted.is_some() {
+                (INTERMEDIATE_FORMAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+            } else {
+                (
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                )
+            };
+            self.renderer.release_output();
+            // SAFETY: no outstanding back-buffer references (released
+            // above); the colour space call takes a plain value.
+            unsafe {
+                self.swapchain.ResizeBuffers(
+                    0,
+                    self.size.0,
+                    self.size.1,
+                    format,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )?;
+                let chain: IDXGISwapChain3 = self.swapchain.cast()?;
+                let support = chain.CheckColorSpaceSupport(space).unwrap_or(0);
+                if support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32 != 0 {
+                    chain.SetColorSpace1(space)?;
+                } else if wanted.is_some() {
+                    // Cannot present scRGB after all: back to SDR.
+                    self.swapchain.ResizeBuffers(
+                        0,
+                        self.size.0,
+                        self.size.1,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )?;
+                    self.hdr_allowed = false;
+                    self.hdr = None;
+                    self.renderer.set_hdr_output(None);
+                    return Ok(());
+                }
+            }
+        }
+        self.hdr = wanted;
+        self.renderer.set_hdr_output(wanted);
+        Ok(())
+    }
+
+    /// The display the window is on: `Some(None)` for an SDR display (or
+    /// one whose description is unavailable), `None` when the window is on
+    /// no display.
+    fn display_hdr(&self) -> Option<Option<HdrOutput>> {
+        // SAFETY: plain COM calls returning owned values.
+        let output = unsafe { self.swapchain.GetContainingOutput() }.ok()?;
+        let Ok(output) = output.cast::<IDXGIOutput6>() else {
+            return Some(None);
+        };
+        // SAFETY: as above.
+        let Ok(desc) = (unsafe { output.GetDesc1() }) else {
+            return Some(None);
+        };
+        if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+            return Some(None);
+        }
+        let white = sdr_white_level(&desc.DeviceName).unwrap_or(SDR_WHITE_NITS);
+        let peak = if desc.MaxLuminance > 0.0 {
+            desc.MaxLuminance
+        } else {
+            DEFAULT_HDR_PEAK_NITS
+        };
+        Some(Some(HdrOutput {
+            peak_nits: peak.max(white),
+            sdr_white_nits: white,
+        }))
+    }
+}
+
+/// How often a [`WindowSurface`] looks at the display under the window.
+const DISPLAY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The SDR white level Windows uses on the display whose GDI name is
+/// `device` (`\.DISPLAY1`), cd/m².
+fn sdr_white_level(device: &[u16; 32]) -> Option<f32> {
+    let (mut paths, mut modes) = (0u32, 0u32);
+    // SAFETY: the counts are locals the call writes.
+    unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }
+        .ok()
+        .ok()?;
+    let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+    let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+    // SAFETY: the arrays hold as many elements as the counts say; the call
+    // writes at most that many and updates the counts.
+    unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths,
+            path_info.as_mut_ptr(),
+            &mut modes,
+            mode_info.as_mut_ptr(),
+            None,
+        )
+    }
+    .ok()
+    .ok()?;
+    path_info.truncate(paths as usize);
+    let name_len = device.iter().position(|&c| c == 0).unwrap_or(device.len());
+    for path in &path_info {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            viewGdiDeviceName: [0; 32],
+        };
+        // SAFETY: the header starts a live struct of the size it states.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+            continue;
+        }
+        let name = &source.viewGdiDeviceName;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        if name[..len] != device[..name_len] {
+            continue;
+        }
+        let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            SDRWhiteLevel: 0,
+        };
+        // SAFETY: as above.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut white.header) } != 0 {
+            return None;
+        }
+        // In thousandths of 80 cd/m².
+        return Some(white.SDRWhiteLevel as f32 / 1000.0 * SCRGB_NITS).filter(|&w| w > 0.0);
+    }
+    None
 }
 
 /// Converts frames to BGRA pixels in system memory with the GPU: the video
@@ -880,7 +1177,8 @@ impl FrameConverter {
     }
 }
 
-/// A BGRA render-target texture that can be read back to system memory.
+/// A render-target texture that can be read back to system memory: BGRA
+/// ([`new`](Self::new)) or scRGB ([`new_scrgb`](Self::new_scrgb)).
 pub struct OffscreenTarget {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
@@ -898,13 +1196,24 @@ impl std::fmt::Debug for OffscreenTarget {
 
 impl OffscreenTarget {
     pub fn new(gpu: &GpuContext, width: u32, height: u32) -> Result<Self> {
+        Self::with_format(gpu, width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    /// An scRGB (`R16G16B16A16_FLOAT`) target, drawn as for an HDR display
+    /// once the renderer has [`set_hdr_output`](VideoRenderer::set_hdr_output);
+    /// read it with [`read_scrgb`](Self::read_scrgb).
+    pub fn new_scrgb(gpu: &GpuContext, width: u32, height: u32) -> Result<Self> {
+        Self::with_format(gpu, width, height, INTERMEDIATE_FORMAT)
+    }
+
+    fn with_format(gpu: &GpuContext, width: u32, height: u32, format: DXGI_FORMAT) -> Result<Self> {
         let device = gpu.device();
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width.max(1),
             Height: height.max(1),
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -945,15 +1254,42 @@ impl OffscreenTarget {
         self.size
     }
 
-    /// Copies the texture to system memory: `height` rows of `width * 4`
-    /// bytes, B, G, R, A order. Waits for the GPU.
+    /// Copies a BGRA texture to system memory: `height` rows of
+    /// `width * 4` bytes, B, G, R, A order. Waits for the GPU.
     pub fn read_bgra(&self) -> Result<Vec<u8>> {
+        if texture_format(&self.texture) != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(RenderError::Api("not a BGRA target".into()));
+        }
+        self.read_bytes(4)
+    }
+
+    /// Copies an scRGB texture to system memory: R, G, B, A per pixel,
+    /// row by row (1.0 = 80 cd/m²). Waits for the GPU.
+    pub fn read_scrgb(&self) -> Result<Vec<[f32; 4]>> {
+        if texture_format(&self.texture) != INTERMEDIATE_FORMAT {
+            return Err(RenderError::Api("not an scRGB target".into()));
+        }
+        Ok(self
+            .read_bytes(8)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|p| {
+                let h = |i: usize| f16_to_f32(u16::from_le_bytes([p[i], p[i + 1]]));
+                [h(0), h(2), h(4), h(6)]
+            })
+            .collect())
+    }
+
+    /// The texture's rows, `pixel` bytes per pixel.
+    fn read_bytes(&self, pixel: usize) -> Result<Vec<u8>> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        let mut out = Vec::with_capacity(w * h * 4);
+        let mut out = Vec::with_capacity(w * h * pixel);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the staging texture is CPU-readable and mapped for the
         // duration of the copy; Map guarantees `RowPitch * height` readable
-        // bytes at `pData`, and each row read is `w * 4 <= RowPitch` bytes.
+        // bytes at `pData`, and each row read is `w * pixel <= RowPitch`
+        // bytes.
         unsafe {
             self.context.CopyResource(&self.staging, &self.texture);
             self.context
@@ -961,12 +1297,25 @@ impl OffscreenTarget {
             let base = mapped.pData.cast::<u8>().cast_const();
             for row in 0..h {
                 let src =
-                    std::slice::from_raw_parts(base.add(row * mapped.RowPitch as usize), w * 4);
+                    std::slice::from_raw_parts(base.add(row * mapped.RowPitch as usize), w * pixel);
                 out.extend_from_slice(src);
             }
             self.context.Unmap(&self.staging, 0);
         }
         Ok(out)
+    }
+}
+
+/// An IEEE half-precision value as `f32`.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff);
+    sign * match exponent {
+        0 => mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
     }
 }
 

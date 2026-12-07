@@ -30,7 +30,7 @@ pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
     AudioMode, Cue, DecoderInfo, HAlign, Picture, PictureKind, Placement, PlayerConfig,
     PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, Source, Span, SpanStyle,
-    SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker,
+    SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
@@ -44,7 +44,8 @@ pub mod windows {
     pub use platform_windows::windows as api;
     pub use platform_windows::{D3D11Surface, GpuContext};
     pub use video_renderer::d3d11::{
-        FrameConverter as GpuFrameConverter, OffscreenTarget, VideoRenderer, WindowSurface,
+        FrameConverter as GpuFrameConverter, HdrOutput, OffscreenTarget, VideoRenderer,
+        WindowSurface,
     };
 }
 
@@ -94,6 +95,10 @@ impl Player {
         }
         #[cfg(not(windows))]
         platform_windows::register(&mut registry);
+        // After the platform: Media Foundation keeps the H.264 it decodes
+        // (mature, and hardware where available); oxideav-h264 takes what
+        // it refuses (High 10, 4:2:2, 4:4:4), and everything elsewhere.
+        codec_h264::register(&mut registry);
 
         Ok(Self {
             inner: engine_player::Player::open_with_registry(source, config, registry)?,
@@ -148,7 +153,9 @@ pub fn d3d11_texture(
 pub struct BgraFrame {
     pub width: u32,
     pub height: u32,
-    /// `height` rows of `width * 4` bytes: B, G, R, A (alpha 255).
+    /// `height` rows of `width * 4` bytes: B, G, R, A. Alpha is 255 unless
+    /// the video carries straight (not premultiplied) alpha, such as
+    /// ProRes 4444.
     pub data: Vec<u8>,
     /// Presentation time of the source frame.
     pub pts: Option<Timestamp>,
@@ -258,7 +265,13 @@ impl FrameConverter {
         #[cfg(windows)]
         if let Some(gpu) = &mut self.gpu {
             match gpu.convert(frame, rotation, width, height) {
-                Ok(data) => return Ok(data),
+                // The video processor drops alpha; it comes from the
+                // frame's alpha plane, sampled like the CPU path does.
+                Ok(mut data) => {
+                    engine_video::fill_alpha(frame, rotation, &mut data, width, height)
+                        .map_err(RenderError::Frame)?;
+                    return Ok(data);
+                }
                 // Fall back to the CPU for good; a device that failed once
                 // (e.g. removed) will keep failing.
                 Err(_) => self.gpu = None,

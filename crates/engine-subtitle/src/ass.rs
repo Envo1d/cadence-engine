@@ -132,6 +132,7 @@ impl Header {
             start,
             end,
             text,
+            image: None,
             placement,
             size: Some(style.font_size / self.play_res.1),
             layer: layer.trim().parse().unwrap_or(0),

@@ -14,7 +14,7 @@ mod bgra;
 mod semiplanar;
 pub mod tonemap;
 
-pub use bgra::{ColorMatrix, rotate_bgra, to_bgra};
+pub use bgra::{ColorMatrix, fill_alpha, rotate_bgra, to_bgra};
 pub use engine_core::{
     ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,
     Rotation, TransferFunction,
@@ -40,7 +40,7 @@ use engine_core::{Rational, Timestamp};
 ///   `yuv420p10le`. Note that [`P010`](Self::P010) is the opposite: its value
 ///   sits in the *high* 10 bits.
 ///
-/// The enum is `#[non_exhaustive]`: more formats (alpha, monochrome) can be
+/// The enum is `#[non_exhaustive]`: more formats (monochrome, …) can be
 /// added without breaking callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -70,6 +70,10 @@ pub enum PixelFormat {
     Yuv422p12,
     /// 12-bit 4:4:4, three planes of low-bit-aligned `u16` samples.
     Yuv444p12,
+    /// 12-bit 4:4:4 with alpha: [`Yuv444p12`](Self::Yuv444p12) plus a
+    /// fourth, full-resolution plane of straight (not premultiplied) alpha,
+    /// 0 transparent to 4095 opaque. ProRes 4444 decodes to it.
+    Yuva444p12,
 }
 
 /// How chroma is subsampled relative to luma.
@@ -96,7 +100,7 @@ impl ChromaSubsampling {
 
 impl PixelFormat {
     /// Every format, for tests and capability listings.
-    pub const ALL: [PixelFormat; 11] = [
+    pub const ALL: [PixelFormat; 12] = [
         Self::Nv12,
         Self::P010,
         Self::Yuv420p,
@@ -108,6 +112,7 @@ impl PixelFormat {
         Self::Yuv420p12,
         Self::Yuv422p12,
         Self::Yuv444p12,
+        Self::Yuva444p12,
     ];
 
     /// The planar format with this subsampling and bit depth (8, 10 or 12).
@@ -140,6 +145,7 @@ impl PixelFormat {
             Self::Yuv420p12 => "yuv420p12",
             Self::Yuv422p12 => "yuv422p12",
             Self::Yuv444p12 => "yuv444p12",
+            Self::Yuva444p12 => "yuva444p12",
         }
     }
 
@@ -148,7 +154,7 @@ impl PixelFormat {
         match self {
             Self::Nv12 | Self::Yuv420p | Self::Yuv422p | Self::Yuv444p => 8,
             Self::P010 | Self::Yuv420p10 | Self::Yuv422p10 | Self::Yuv444p10 => 10,
-            Self::Yuv420p12 | Self::Yuv422p12 | Self::Yuv444p12 => 12,
+            Self::Yuv420p12 | Self::Yuv422p12 | Self::Yuv444p12 | Self::Yuva444p12 => 12,
         }
     }
 
@@ -158,7 +164,9 @@ impl PixelFormat {
                 ChromaSubsampling::Yuv420
             }
             Self::Yuv422p | Self::Yuv422p10 | Self::Yuv422p12 => ChromaSubsampling::Yuv422,
-            Self::Yuv444p | Self::Yuv444p10 | Self::Yuv444p12 => ChromaSubsampling::Yuv444,
+            Self::Yuv444p | Self::Yuv444p10 | Self::Yuv444p12 | Self::Yuva444p12 => {
+                ChromaSubsampling::Yuv444
+            }
         }
     }
 
@@ -166,6 +174,12 @@ impl PixelFormat {
     /// interleaved in one plane.
     pub fn is_semi_planar(self) -> bool {
         matches!(self, Self::Nv12 | Self::P010)
+    }
+
+    /// `true` when the picture carries an alpha plane (the last plane,
+    /// full resolution, at the format's bit depth).
+    pub fn has_alpha(self) -> bool {
+        matches!(self, Self::Yuva444p12)
     }
 
     /// Bytes per sample (1 for 8-bit formats, 2 for deeper ones).
@@ -192,7 +206,11 @@ impl PixelFormat {
         if self.is_semi_planar() {
             vec![(w * b, h), (cw * 2 * b, ch)]
         } else {
-            vec![(w * b, h), (cw * b, ch), (cw * b, ch)]
+            let mut sizes = vec![(w * b, h), (cw * b, ch), (cw * b, ch)];
+            if self.has_alpha() {
+                sizes.push((w * b, h));
+            }
+            sizes
         }
     }
 }

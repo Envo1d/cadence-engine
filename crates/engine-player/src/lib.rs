@@ -67,7 +67,7 @@ use engine_video::VideoFrame;
 
 pub use engine_io::Source;
 pub use engine_pipeline::{Cue, DecoderInfo, SubtitleSource, SubtitleTrack, TrackId, Waker};
-pub use engine_subtitle::{HAlign, Placement, Rgba, Span, SpanStyle, Text, VAlign};
+pub use engine_subtitle::{HAlign, Placement, Rgba, Span, SpanStyle, SubtitleImage, Text, VAlign};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
@@ -615,13 +615,19 @@ impl Player {
         self.subtitle
     }
 
-    /// Loads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`) as a new track
-    /// and shows it.
+    /// Loads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`, PGS `.sup`,
+    /// VobSub `.idx` with its `.sub`) as new tracks and shows the first
+    /// (a VobSub index can hold several languages).
     pub fn add_subtitle_file(
         &mut self,
         path: impl AsRef<std::path::Path>,
     ) -> Result<TrackId, PlayerError> {
-        let id = self.pipeline.add_subtitle_file(path.as_ref(), None)?.id;
+        let tracks = self.pipeline.add_subtitle_file(path.as_ref(), None)?;
+        let Some(id) = tracks.first().map(|t| t.id) else {
+            return Err(PlayerError::Subtitle(SubtitleError::Invalid(
+                "no subtitle track".into(),
+            )));
+        };
         self.subtitle = Some(id);
         Ok(id)
     }

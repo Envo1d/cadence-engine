@@ -14,7 +14,8 @@
 //! sizing ([`output_size`]), lives here and is tested on every OS. Colours
 //! follow each frame's `ColorInfo`; HDR10 and HLG pictures are tone mapped
 //! to SDR with the curve of `engine_video::tonemap`, in a shader pass after
-//! the video processor (ADR 0016).
+//! the video processor (ADR 0016), or shown as HDR in an scRGB swap chain
+//! on an HDR display (ADR 0019).
 
 pub use engine_video::ColorMatrix;
 

@@ -4,8 +4,8 @@
 //! error instead of fixing its arithmetic, so decoders may differ by one
 //! code value. The first frame of each fixture is therefore compared with
 //! FFmpeg's decode within that tolerance (references in
-//! `tests/fixtures/*.frame0.yuv`: yuv422p10le for 422, yuv444p12le for
-//! 4444), and every frame is pinned to our own hashes to catch regressions
+//! `tests/fixtures/*.frame0.yuv`: yuv422p10le for 422, yuva444p12le for
+//! 4444 with alpha), and every frame is pinned to our own hashes to catch regressions
 //! when oxideav-prores is upgraded.
 
 use std::path::PathBuf;
@@ -25,11 +25,11 @@ const HQ: [u64; 5] = [
     0xd9eda43ada6dd2a7,
 ];
 const P4444: [u64; 5] = [
-    0xbba674285592b2c5,
-    0xbba674285592b2c5,
-    0xb81fc3e529e7892b,
-    0xb81fc3e529e7892b,
-    0x37ca1779dc1ec390,
+    0x9f8b0652aed63813,
+    0x9f8b0652aed63813,
+    0x9f8b0652aed63813,
+    0x9f8b0652aed63813,
+    0xcd086d84e0d244bc,
 ];
 
 fn fixture(name: &str) -> PathBuf {
@@ -121,10 +121,40 @@ fn prores_4444_with_alpha_is_within_one_code_value_of_ffmpeg() {
 }
 
 #[test]
+fn prores_4444_alpha_matches_ffmpeg() {
+    // Alpha is coded losslessly (RDD 36 7.1.2); the fixture codes it at 16
+    // bits, and the conversion to the 12-bit surface may round one code
+    // value apart from FFmpeg's. Compared with the last plane of the
+    // yuva444p12le reference.
+    let frames = decode("prores-4444.mov", None);
+    let Some(rows) = frames.first().and_then(VideoFrame::visible_rows) else {
+        panic!("no frame");
+    };
+    let ours = rows[rows.len() - 32..].concat();
+    let theirs = std::fs::read(fixture("prores-4444.frame0.yuv")).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ours.len(), 48 * 32 * 2);
+    let samples = |b: &[u8]| -> Vec<i32> {
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i32::from(u16::from_le_bytes(*c)))
+            .collect()
+    };
+    let (a, b) = (
+        samples(&ours),
+        samples(&theirs[theirs.len() - ours.len()..]),
+    );
+    let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).max();
+    assert_eq!(max, Some(1), "largest difference from FFmpeg");
+    // The fixture has a real gradient, from transparent to opaque.
+    assert_eq!((a.iter().min(), a.iter().max()), (Some(&0), Some(&4095)));
+}
+
+#[test]
 fn prores_frames_are_stable_in_mov_and_matroska() {
     assert_eq!(hashes("prores-hq.mov", PixelFormat::Yuv422p10), HQ);
     assert_eq!(hashes("prores-hq.mkv", PixelFormat::Yuv422p10), HQ);
-    assert_eq!(hashes("prores-4444.mov", PixelFormat::Yuv444p12), P4444);
+    assert_eq!(hashes("prores-4444.mov", PixelFormat::Yuva444p12), P4444);
 }
 
 #[test]

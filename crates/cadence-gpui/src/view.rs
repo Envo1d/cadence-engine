@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use std::path::Path;
 
+use crate::subtitles::Placed;
 use cadence::{
     Cue, FrameConverter, Player, PlayerEvent, PlayerState, SubtitleTrack, Timestamp, TrackId,
 };
@@ -69,6 +70,8 @@ pub struct VideoPlayer {
     /// Images replaced since the last paint; the element removes them from
     /// the window's sprite atlas (which needs the window).
     retired: Vec<Arc<RenderImage>>,
+    /// Subtitle pictures on screen, as gpui images.
+    pictures: crate::subtitles::Pictures,
     /// Redraws when the next frame is due (dropping it cancels the timer).
     timer: Option<Task<()>>,
     /// Turns wake-ups from the decoder threads into redraws.
@@ -115,6 +118,7 @@ impl VideoPlayer {
             converter,
             image: None,
             retired: Vec::new(),
+            pictures: crate::subtitles::Pictures::default(),
             timer: None,
             _wake: wake,
             last_state,
@@ -299,7 +303,7 @@ impl VideoPlayer {
         &mut self,
         max: (u32, u32),
         cx: &mut Context<Self>,
-    ) -> (Option<Arc<RenderImage>>, Vec<Cue>, bool) {
+    ) -> (Option<Arc<RenderImage>>, Vec<Cue>, Vec<Placed>, bool) {
         self.player.update();
         self.report(cx);
         if let Some(frame) = self.player.current_frame() {
@@ -341,9 +345,12 @@ impl VideoPlayer {
             }
             None => false,
         };
+        let cues = self.player.subtitles().to_vec();
+        let pictures = self.pictures.update(&cues, &mut self.retired);
         (
             self.image.as_ref().map(|(_, i)| i.clone()),
-            self.player.subtitles().to_vec(),
+            cues,
+            pictures,
             keep_drawing,
         )
     }
@@ -396,13 +403,14 @@ pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
             let device = |v: Pixels| (f32::from(v) * scale).round().max(0.0) as u32;
             let max = (device(bounds.size.width), device(bounds.size.height));
             player.update(cx, |p, cx| {
-                let (image, cues, keep_drawing) = p.tick(max, cx);
-                (image, cues, keep_drawing, p.take_retired())
+                let (image, cues, pictures, keep_drawing) = p.tick(max, cx);
+                (image, cues, pictures, keep_drawing, p.take_retired())
             })
         },
-        move |bounds, (image, cues, keep_drawing, retired), window, cx| {
+        move |bounds, (image, cues, pictures, keep_drawing, retired), window, cx| {
             for old in retired {
-                // Frees the old frame's space in the sprite atlas.
+                // Frees an old frame's or subtitle picture's space in the
+                // sprite atlas.
                 let _ = window.drop_image(old);
             }
             window.paint_quad(fill(bounds, black()));
@@ -411,6 +419,7 @@ pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
                 // video was stretched when it was converted).
                 let rect = fit_in(bounds, aspect_of(&image).unwrap_or(1.0));
                 let _ = window.paint_image(rect, Corners::default(), image, 0, false);
+                crate::subtitles::paint_pictures(rect, &pictures, window);
                 crate::subtitles::paint(rect, &cues, window, cx);
             }
             if keep_drawing {

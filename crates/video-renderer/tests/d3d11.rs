@@ -242,3 +242,61 @@ fn hdr10_is_tone_mapped_like_the_cpu_path() {
     let bar = px(&out, 128, 5, 32);
     assert!(near(bar, (128, 0, 0), 6), "bar {bar:?}");
 }
+
+/// On an scRGB target for an HDR display, SDR pictures get the display's
+/// SDR white level, HDR pictures keep their light up to the display's
+/// peak, and the bars are the background at SDR brightness.
+#[test]
+fn scrgb_output_for_an_hdr_display() {
+    use engine_video::tonemap::pq_to_nits;
+    use engine_video::{ColorInfo, TransferFunction};
+    use video_renderer::d3d11::HdrOutput;
+    let Some((gpu, mut r)) = gpu() else { return };
+    let display = HdrOutput {
+        peak_nits: 600.0,
+        sdr_white_nits: 240.0,
+    };
+    r.set_hdr_output(Some(display));
+    let draw = |r: &mut VideoRenderer, frame: &VideoFrame, size: (u32, u32)| {
+        let target =
+            OffscreenTarget::new_scrgb(&gpu, size.0, size.1).unwrap_or_else(|e| panic!("{e}"));
+        r.draw(Some(frame), target.texture())
+            .unwrap_or_else(|e| panic!("draw: {e}"));
+        target.read_scrgb().unwrap_or_else(|e| panic!("read: {e}"))
+    };
+    let near = |got: [f32; 4], nits: [f32; 3]| {
+        got.iter()
+            .zip(nits)
+            .all(|(g, n)| (g * 80.0 - n).abs() <= n.abs() * 0.04 + 1.0)
+    };
+    // SDR white and mid grey.
+    let white = draw(&mut r, &flat(64, 48, 235, 128, 128), (64, 48))[24 * 64 + 32];
+    assert!(near(white, [240.0; 3]), "SDR white {white:?}");
+    // HDR10: grey near 100 cd/m² passes unchanged; the 10 000 cd/m² code
+    // value lands on the display's peak.
+    let pq = ColorInfo {
+        transfer: TransferFunction::Pq,
+        ..ColorInfo::default()
+    };
+    let mut grey = flat10(64, 48, 127, 128, 128);
+    grey.color = pq;
+    let nits = pq_to_nits((508.0 - 64.0) / 876.0);
+    let got = draw(&mut r, &grey, (64, 48))[24 * 64 + 32];
+    assert!(near(got, [nits; 3]), "HDR grey {got:?}, {nits} cd/m²");
+    let mut peak = flat10(64, 48, 235, 128, 128);
+    peak.color = pq;
+    let got = draw(&mut r, &peak, (64, 48))[24 * 64 + 32];
+    assert!(near(got, [600.0; 3]), "HDR peak {got:?}");
+    // Bars beside the picture.
+    r.set_background([0.0, 0.0, 0.5]);
+    let out = draw(&mut r, &grey, (128, 64));
+    let bar = out[32 * 128 + 5];
+    assert!(
+        near(bar, [0.0, 0.0, 0.5f32.powf(2.2) * 240.0]),
+        "bar {bar:?}"
+    );
+    // Without the display description the same target stays SDR-encoded.
+    r.set_hdr_output(None);
+    let got = draw(&mut r, &flat(64, 48, 235, 128, 128), (64, 48))[24 * 64 + 32];
+    assert!(near(got, [80.0; 3]), "{got:?}");
+}

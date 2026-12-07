@@ -110,7 +110,9 @@ impl Decode {
 }
 
 /// Converts a CPU frame to `width` x `height` BGRA pixels (rows of
-/// `width * 4` bytes, alpha 255), scaling with nearest-neighbour sampling.
+/// `width * 4` bytes), scaling with nearest-neighbour sampling. Alpha is 255,
+/// or the frame's straight alpha for formats that carry it
+/// ([`PixelFormat::has_alpha`]).
 /// Output is full-range SDR; HDR pictures are tone mapped.
 ///
 /// Errors for GPU frames (download them first) and for planes smaller than
@@ -132,6 +134,12 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
     } else {
         Some(need(2)?)
     };
+    let alpha = if format.has_alpha() {
+        Some(need(3)?)
+    } else {
+        None
+    };
+    let alpha_max = (1u32 << format.bit_depth()) - 1;
     let b = format.bytes_per_sample();
     // P010 keeps its value in the high bits, planar formats in the low.
     let shift = if format == PixelFormat::P010 { 6 } else { 0 };
@@ -184,7 +192,10 @@ pub fn to_bgra(frame: &VideoFrame, width: u32, height: u32) -> Result<Vec<u8>, S
             px[0] = to8(b);
             px[1] = to8(g);
             px[2] = to8(r);
-            px[3] = 255;
+            px[3] = match alpha {
+                Some(a) => alpha8(sample(a, sy, sx)?, alpha_max),
+                None => 255,
+            };
         }
     }
     Ok(out)
@@ -212,19 +223,87 @@ pub fn rotate_bgra(
     let (src, _) = data.as_chunks::<4>();
     let mut out = vec![0u8; data.len()];
     let (dst, _) = out.as_chunks_mut::<4>();
-    // Source pixel (x, y) lands at (x', y') in a picture `h` wide for a
-    // quarter turn, `w` wide for a half turn.
-    let target = |x: usize, y: usize| match rotation {
-        Rotation::Cw90 => x * h + (h - 1 - y),
-        Rotation::Cw270 => (w - 1 - x) * h + y,
-        _ => (h - 1 - y) * w + (w - 1 - x),
-    };
     for (y, row) in src.chunks_exact(w).enumerate() {
         for (x, px) in row.iter().enumerate() {
-            dst[target(x, y)] = *px;
+            dst[rotated_index(rotation, w, h, x, y)] = *px;
         }
     }
     Ok(out)
+}
+
+/// Where pixel (`x`, `y`) of a `w` x `h` picture lands, as a pixel index,
+/// after turning it by `rotation`. The turned picture is `h` wide for a
+/// quarter turn and `w` wide otherwise.
+fn rotated_index(rotation: Rotation, w: usize, h: usize, x: usize, y: usize) -> usize {
+    match rotation {
+        Rotation::None => y * w + x,
+        Rotation::Cw90 => x * h + (h - 1 - y),
+        Rotation::Cw270 => (w - 1 - x) * h + y,
+        _ => (h - 1 - y) * w + (w - 1 - x),
+    }
+}
+
+/// An alpha sample of `max` full scale, rounded to 8 bits.
+fn alpha8(a: u16, max: u32) -> u8 {
+    ((u32::from(a).min(max) * 255 + max / 2) / max) as u8
+}
+
+/// Writes the frame's alpha plane into the alpha bytes of `bgra`, a
+/// `width` x `height` image of the frame turned by `rotation` (the output of
+/// a converter that does not carry alpha, such as a GPU video processor).
+/// Sampling is nearest-neighbour at pixel centres, like [`to_bgra`].
+///
+/// Returns `Ok(false)` and leaves `bgra` alone when the format has no alpha.
+/// Errors for GPU frames, a missing or short alpha plane, and a buffer that
+/// is not `width` x `height` pixels.
+pub fn fill_alpha(
+    frame: &VideoFrame,
+    rotation: Rotation,
+    bgra: &mut [u8],
+    width: u32,
+    height: u32,
+) -> Result<bool, String> {
+    if !frame.format.has_alpha() {
+        return Ok(false);
+    }
+    let planes = frame
+        .planes()
+        .ok_or("GPU frame: download it to system memory first")?;
+    let a = planes.get(3).ok_or("missing alpha plane")?;
+    let (sw, sh) = (frame.width as usize, frame.height as usize);
+    // The size before turning (a quarter turn swaps the axes either way).
+    let (dw, dh) = {
+        let (w, h) = rotation.apply((width, height));
+        (w as usize, h as usize)
+    };
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Err("empty frame or output size".into());
+    }
+    if dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) != Some(bgra.len()) {
+        return Err(format!(
+            "{} bytes are not {width}x{height} BGRA pixels",
+            bgra.len()
+        ));
+    }
+    let b = frame.format.bytes_per_sample();
+    let max = (1u32 << frame.format.bit_depth()) - 1;
+    if sh > 0 && a.stride * (sh - 1) + sw * b > a.data.len() {
+        return Err("alpha plane smaller than the frame size".into());
+    }
+    for oy in 0..dh {
+        let sy = ((oy * 2 + 1) * sh / (dh * 2)).min(sh - 1);
+        let row = &a.data[sy * a.stride..];
+        for ox in 0..dw {
+            let sx = ((ox * 2 + 1) * sw / (dw * 2)).min(sw - 1);
+            let v = if b == 1 {
+                u16::from(row[sx])
+            } else {
+                u16::from_le_bytes([row[sx * 2], row[sx * 2 + 1]])
+            };
+            bgra[rotated_index(rotation, dw, dh, ox, oy) * 4 + 3] = alpha8(v, max);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -232,6 +311,68 @@ mod tests {
     use super::*;
     use crate::{FrameData, Plane};
     use engine_core::Rational;
+
+    /// A 4x2 `Yuva444p12` mid-grey frame whose alpha rises left to right
+    /// and is halved on the bottom row.
+    fn alpha_frame() -> VideoFrame {
+        let mut f = flat(PixelFormat::Yuva444p12, 4, 2, 128, 128, 128);
+        let alpha: Vec<u8> = [0u16, 1365, 2730, 4095, 0, 683, 1365, 2048]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        if let FrameData::Cpu(p) = &mut f.data {
+            p[3] = Plane {
+                data: alpha,
+                stride: 8,
+            };
+        }
+        f
+    }
+
+    #[test]
+    fn alpha_is_carried_over_straight() {
+        let f = alpha_frame();
+        let out = to_bgra(&f, 4, 2).unwrap_or_else(|e| panic!("{e}"));
+        let alpha: Vec<u8> = out.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+        assert_eq!(alpha, [0, 85, 170, 255, 0, 43, 85, 128]);
+        // Colour is not premultiplied: the transparent pixel keeps its grey.
+        assert!(near(&out[..4], (130, 130, 130)), "{:?}", &out[..4]);
+        // Formats without alpha stay opaque.
+        let opaque = to_bgra(&flat(PixelFormat::Yuv444p12, 4, 2, 128, 128, 128), 4, 2);
+        assert!(opaque.is_ok_and(|p| p.as_chunks::<4>().0.iter().all(|p| p[3] == 255)));
+    }
+
+    #[test]
+    fn fill_alpha_matches_converting_then_turning() {
+        let f = alpha_frame();
+        for rotation in [
+            Rotation::None,
+            Rotation::Cw90,
+            Rotation::Cw180,
+            Rotation::Cw270,
+        ] {
+            let (w, h) = rotation.apply((4, 2));
+            let turned = to_bgra(&f, 4, 2)
+                .and_then(|d| rotate_bgra(d, 4, 2, rotation))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let mut filled = vec![0u8; turned.len()];
+            assert_eq!(fill_alpha(&f, rotation, &mut filled, w, h), Ok(true));
+            let a = |d: &[u8]| {
+                d.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p[3])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(a(&filled), a(&turned), "{rotation:?}");
+        }
+        let plain = flat(PixelFormat::Yuv420p, 4, 2, 128, 128, 128);
+        assert_eq!(
+            fill_alpha(&plain, Rotation::None, &mut [0; 32], 4, 2),
+            Ok(false)
+        );
+        assert!(fill_alpha(&f, Rotation::None, &mut [0; 31], 4, 2).is_err());
+    }
 
     #[test]
     fn rotation_moves_corners() {
@@ -278,11 +419,16 @@ mod tests {
                 plane(cw * 2, ch, [enc(cb), enc(cr)].concat()),
             ]
         } else {
-            vec![
+            let mut p = vec![
                 plane(wu, hu, enc(y)),
                 plane(cw, ch, enc(cb)),
                 plane(cw, ch, enc(cr)),
-            ]
+            ];
+            if format.has_alpha() {
+                let opaque = ((1u16 << format.bit_depth()) - 1).to_le_bytes().to_vec();
+                p.push(plane(wu, hu, opaque));
+            }
+            p
         };
         VideoFrame {
             pts: Some(0),

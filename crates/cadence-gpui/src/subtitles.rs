@@ -5,11 +5,17 @@
 //! stay readable on any picture. gpui has no stroked text, so the outline
 //! is the text painted eight times, offset around the glyphs, under the
 //! text itself. A handful of lines a frame makes that cheap.
+//!
+//! Bitmap subtitles (PGS, VobSub) are pictures: each is expanded to BGRA
+//! once, when its cue comes on screen, and drawn as a gpui image scaled
+//! from the canvas it was authored for onto the picture.
 
-use cadence::{Cue, HAlign, Rgba, Span, VAlign};
+use std::sync::Arc;
+
+use cadence::{Cue, HAlign, Rgba, Span, SubtitleImage, VAlign};
 use gpui::{
-    App, Bounds, FontStyle, FontWeight, Hsla, Pixels, StrikethroughStyle, TextAlign, TextRun,
-    UnderlineStyle, Window, WrappedLine, black, point, px, size, white,
+    App, Bounds, Corners, FontStyle, FontWeight, Hsla, Pixels, RenderImage, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, Window, WrappedLine, black, point, px, size, white,
 };
 
 /// Font size as a fraction of the picture height, when the cue has none.
@@ -75,6 +81,76 @@ pub(crate) fn paint(picture: Bounds<Pixels>, cues: &[Cue], window: &mut Window, 
         };
         let outline = (font_size * OUTLINE).max(1.0);
         text.paint(bounds, line_height, align, outline, window, cx);
+    }
+}
+
+/// The gpui images of the subtitle pictures on screen.
+#[derive(Default)]
+pub(crate) struct Pictures {
+    shown: Vec<(Arc<SubtitleImage>, Arc<RenderImage>)>,
+}
+
+/// A subtitle picture to draw: its rectangle as fractions of the picture
+/// (see [`SubtitleImage::rect`]) and its image.
+pub(crate) struct Placed {
+    rect: [f32; 4],
+    image: Arc<RenderImage>,
+}
+
+impl Pictures {
+    /// The pictures of `cues`, converting the new ones; images of pictures
+    /// no longer shown go to `retired` (to be dropped from the atlas).
+    pub(crate) fn update(
+        &mut self,
+        cues: &[Cue],
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) -> Vec<Placed> {
+        let mut shown = Vec::new();
+        let mut placed = Vec::new();
+        for picture in cues.iter().filter_map(|c| c.image.as_ref()) {
+            let image = match self.shown.iter().position(|(p, _)| p == picture) {
+                Some(i) => self.shown.swap_remove(i).1,
+                None => match to_render_image(picture) {
+                    Some(image) => image,
+                    // Corrupt run-length data: nothing to draw.
+                    None => continue,
+                },
+            };
+            placed.push(Placed {
+                rect: picture.rect(),
+                image: image.clone(),
+            });
+            shown.push((picture.clone(), image));
+        }
+        retired.extend(self.shown.drain(..).map(|(_, image)| image));
+        self.shown = shown;
+        placed
+    }
+}
+
+/// A subtitle picture as a gpui image (whose buffers are BGRA, straight
+/// alpha).
+fn to_render_image(picture: &SubtitleImage) -> Option<Arc<RenderImage>> {
+    let mut pixels = picture.to_rgba().ok()?;
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(picture.width, picture.height, pixels)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+/// Draws subtitle pictures over `picture`, the rectangle the video
+/// occupies.
+pub(crate) fn paint_pictures(picture: Bounds<Pixels>, placed: &[Placed], window: &mut Window) {
+    let (width, height) = (picture.size.width, picture.size.height);
+    for p in placed {
+        let [x, y, w, h] = p.rect;
+        let bounds = Bounds::new(
+            point(picture.origin.x + width * x, picture.origin.y + height * y),
+            size(width * w, height * h),
+        );
+        // Fails only when the atlas is full; the next frame tries again.
+        let _ = window.paint_image(bounds, Corners::default(), p.image.clone(), 0, false);
     }
 }
 

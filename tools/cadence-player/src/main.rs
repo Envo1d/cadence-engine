@@ -7,7 +7,8 @@
 //! Keys: Space play/pause, Left/Right seek -/+5 s, Up/Down volume,
 //! `[` and `]` speed -/+0.25x, S next subtitle track (then none), F
 //! fullscreen, Esc quit. The title bar shows the position. This host has no
-//! text renderer, so subtitles are printed to the console as they change.
+//! text renderer, so subtitles are printed to the console as they change
+//! (bitmap subtitles as their size and place).
 //!
 //! It is a thin host for `cadence::Player`: every redraw it calls
 //! `update`, then draws `current_frame` with the D3D11 renderer and
@@ -275,7 +276,15 @@ mod app {
                     PlayerEvent::FrameReady { .. } => {}
                     PlayerEvent::SubtitlesChanged => {
                         for cue in self.player.subtitles() {
-                            println!("> {}", cue.text.to_plain().replace('\n', " / "));
+                            match &cue.image {
+                                Some(i) => println!(
+                                    "> [picture {}x{} at {},{}]",
+                                    i.width, i.height, i.x, i.y
+                                ),
+                                None => {
+                                    println!("> {}", cue.text.to_plain().replace('\n', " / "));
+                                }
+                            }
                         }
                     }
                     PlayerEvent::Warning(w) => eprintln!("warning: {w}"),
@@ -290,9 +299,20 @@ mod app {
             }
             // Present blocks until vsync, which paces this loop at the
             // display's refresh rate.
+            let hdr_before = self.surface.hdr_output();
             self.surface
                 .render(self.player.current_frame(), true)
                 .map_err(|e| e.to_string())?;
+            let hdr = self.surface.hdr_output();
+            if hdr != hdr_before {
+                match hdr {
+                    Some(d) => println!(
+                        "display: HDR, peak {:.0} cd/m², SDR white {:.0} cd/m²",
+                        d.peak_nits, d.sdr_white_nits
+                    ),
+                    None => println!("display: SDR"),
+                }
+            }
             if self.title_at.elapsed() >= Duration::from_millis(250) {
                 self.title_at = Instant::now();
                 self.window.set_title(&self.title());

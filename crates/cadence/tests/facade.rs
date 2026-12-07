@@ -282,3 +282,39 @@ fn rotated_video_is_converted_upright() {
         assert_eq!((small.width, small.height), (24, 32), "{name}");
     }
 }
+
+/// ProRes 4444 alpha reaches the BGRA image on both converters: the CPU
+/// path converts it, the GPU path fills it in after the video processor.
+#[test]
+fn prores_alpha_survives_conversion() {
+    use cadence::FrameConverter;
+    let name = "prores-4444.mov";
+    let mut p = match Player::open_with(fixture(name), silent()) {
+        Ok(p) => p,
+        Err(e) => panic!("{name}: open: {e}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.current_frame().is_none() {
+        assert!(Instant::now() < deadline, "{name}: no frame");
+        p.update();
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let Some(frame) = p.current_frame().cloned() else {
+        return;
+    };
+    let alphas: Vec<Vec<u8>> = [FrameConverter::new(&p), FrameConverter::cpu_only()]
+        .into_iter()
+        .map(|mut c| {
+            let out = c
+                .convert(&frame, None, Rotation::None, (48, 32))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((out.width, out.height), (48, 32));
+            out.data.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+        })
+        .collect();
+    assert_eq!(alphas[0], alphas[1], "GPU and CPU alpha differ");
+    let a = &alphas[1];
+    // The fixture's alpha runs from transparent to opaque.
+    assert_eq!((a.iter().min(), a.iter().max()), (Some(&0), Some(&255)));
+    assert!(a.iter().filter(|&&v| v != 0 && v != 255).count() > 100);
+}

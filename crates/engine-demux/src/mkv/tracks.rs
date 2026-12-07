@@ -474,6 +474,8 @@ fn map_codec(id: &str, audio: Option<&AudioParams>, private: Option<&[u8]>) -> R
             .and_then(|p| parse_wave_format(p, FMT).ok())
             .map_or_else(|| CodecId::Unknown(id.to_owned()), |wf| wf.codec)),
         "S_TEXT/UTF8" => Ok(CodecId::SubRip),
+        "S_HDMV/PGS" => Ok(CodecId::Pgs),
+        "S_VOBSUB" => Ok(CodecId::VobSub),
         "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA" => Ok(CodecId::Ass),
         "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" | "D_WEBVTT/DESCRIPTIONS" => {
             Ok(CodecId::WebVtt)

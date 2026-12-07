@@ -5,8 +5,9 @@
 //! Every profile decodes: 422 Proxy, LT, Standard and HQ as 10-bit 4:2:2,
 //! 4444 and 4444 XQ as 12-bit 4:4:4 (the depths FFmpeg uses, and enough for
 //! every profile's precision). Interlaced frames come out with both fields
-//! woven. The alpha plane of 4444 streams is decoded by the library but not
-//! passed on yet: [`VideoFrame`] has no alpha formats.
+//! woven. 4444 streams that code alpha decode to
+//! [`PixelFormat::Yuva444p12`]: the alpha plane comes out at 12 bits, straight
+//! (ProRes alpha is not premultiplied).
 //!
 //! ProRes is intra-only: every packet is a complete frame that depends on no
 //! other. The library decodes a frame on one thread (about 50 ms for a 4K
@@ -331,18 +332,21 @@ fn with_frame_atom<'a>(data: &'a [u8], scratch: &'a mut Vec<u8>) -> Result<&'a [
 
 fn decode(data: &[u8], pts: Option<i64>, time_base: Rational) -> Result<VideoFrame> {
     let (header, _) = parse_frame(data).map_err(convert)?;
-    let (depth, format) = match header.chroma_format {
-        ChromaFormat::Y422 => (BitDepth::Ten, PixelFormat::Yuv422p10),
-        ChromaFormat::Y444 => (BitDepth::Twelve, PixelFormat::Yuv444p12),
+    // Alpha is coded only by the 4444 profiles; it comes out as a fourth,
+    // full-resolution plane at the surface depth.
+    let alpha = header.alpha_channel_type != 0;
+    let (depth, format, planes) = match header.chroma_format {
+        ChromaFormat::Y422 => (BitDepth::Ten, PixelFormat::Yuv422p10, 3),
+        ChromaFormat::Y444 if alpha => (BitDepth::Twelve, PixelFormat::Yuva444p12, 4),
+        ChromaFormat::Y444 => (BitDepth::Twelve, PixelFormat::Yuv444p12, 3),
     };
     let decoded = decode_packet_with_depth(data, pts, Some((depth, header.chroma_format)))
         .map_err(convert)?;
-    // Y, Cb, Cr come first; an alpha plane (4444) and side-channel records
-    // may follow and are dropped.
+    // Y, Cb, Cr and alpha come first; side-channel records may follow.
     let planes: Vec<Plane> = decoded
         .planes
         .into_iter()
-        .take(3)
+        .take(planes)
         .map(|p| Plane {
             data: p.data,
             stride: p.stride,

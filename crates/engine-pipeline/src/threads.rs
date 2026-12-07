@@ -117,6 +117,7 @@ pub(crate) fn demux(
             if let Err(e) = demuxer.seek(target) {
                 let _ = events.send(PipelineEvent::ReadError(format!("seek: {e}")));
             }
+            routes.subtitles.reset(&shared.subtitles);
             broadcast(&|| Item::Flush {
                 generation: g,
                 target,
@@ -131,6 +132,7 @@ pub(crate) fn demux(
         let packet = match demuxer.read_packet() {
             Ok(Some(p)) => p,
             Ok(None) => {
+                routes.subtitles.finish(&shared.subtitles);
                 broadcast(&|| Item::Eof { generation });
                 at_eof = true;
                 continue;

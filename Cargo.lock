@@ -860,6 +860,7 @@ name = "cadence"
 version = "0.1.0"
 dependencies = [
  "codec-av1",
+ "codec-h264",
  "codec-prores",
  "codec-vp8",
  "codec-vp9",
@@ -881,6 +882,7 @@ name = "cadence-decode"
 version = "0.1.0"
 dependencies = [
  "codec-av1",
+ "codec-h264",
  "codec-prores",
  "codec-vp8",
  "codec-vp9",
@@ -1150,6 +1152,19 @@ dependencies = [
  "engine-video",
  "libc",
  "rav1d",
+]
+
+[[package]]
+name = "codec-h264"
+version = "0.1.0"
+dependencies = [
+ "engine-codec",
+ "engine-core",
+ "engine-demux",
+ "engine-media",
+ "engine-video",
+ "oxideav-core",
+ "oxideav-h264",
 ]
 
 [[package]]
@@ -4531,6 +4546,16 @@ checksum = "ce90bfbe978dfc46d0c98d137b7c4566ac8eaae8c9209585eb53a8aedb0ef53c"
 dependencies = [
  "bytemuck",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-h264"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f504d8bac39342a928b0744555ccfed0784ba0dc6ae81532d1823c9cc0770a1"
+dependencies = [
+ "oxideav-core",
  "thiserror 2.0.21",
 ]
 

@@ -129,6 +129,10 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
+    // After the platform: Media Foundation keeps the H.264 it decodes;
+    // oxideav-h264 takes High 10, 4:2:2 and 4:4:4 (and everything when the
+    // platform has no decoder).
+    codec_h264::register(&mut registry);
 
     let mut demuxer = engine_demux::open_file(&args.file)?;
     let streams = demuxer.streams().to_vec();

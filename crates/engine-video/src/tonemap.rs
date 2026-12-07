@@ -179,6 +179,14 @@ impl ToneMapper {
         self.eetf
     }
 
+    /// The curve for an HDR display whose peak is `display_peak` cd/m²:
+    /// highlights brighter than it shows roll off towards its peak instead
+    /// of clipping, and content no brighter than the display passes
+    /// unchanged.
+    pub fn eetf_for(&self, display_peak: f32) -> Eetf {
+        Eetf::new(self.source_peak, display_peak.max(1.0))
+    }
+
     /// Non-linear BT.2020 R'G'B' (0..=1) to display light in cd/m²,
     /// still BT.2020 primaries.
     pub fn to_nits(&self, rgb: [f32; 3]) -> [f32; 3] {
@@ -221,6 +229,8 @@ fn encode_sdr(c: [f32; 3]) -> [f32; 3] {
 /// The HLSL twin of [`ToneMapper::to_sdr`], for GPU renderers. `tone_map(c, p)` takes
 /// linear BT.709 RGB in cd/m² and returns gamma-encoded SDR, clipped to
 /// BT.709; `p` is [`Eetf::to_array`] (with SDR white last).
+/// `compress_highlights(c, p)` only applies the curve, for an HDR display:
+/// linear cd/m² in and out, colours outside BT.709 kept.
 pub const HLSL_TONE_MAP: &str = r"
 static const float PQ_M1 = 2610.0 / 16384.0;
 static const float PQ_M2 = 2523.0 / 4096.0 * 128.0;
@@ -254,6 +264,19 @@ float eetf(float nits, float4 p) {
            + (-2.0 * t3 + 3.0 * t2) * max_lum;
     }
     return pq_to_nits(e2 * source_peak_pq);
+}
+
+// Linear BT.2020 to linear BT.709, as bt2020_to_bt709.
+float3 bt2020_to_bt709(float3 c) {
+    return float3(
+        1.660491 * c.r - 0.587641 * c.g - 0.072850 * c.b,
+        -0.124550 * c.r + 1.1329 * c.g - 0.008349 * c.b,
+        -0.018151 * c.r - 0.100579 * c.g + 1.11873 * c.b);
+}
+
+float3 compress_highlights(float3 c, float4 p) {
+    float peak = max(c.r, max(c.g, c.b));
+    return peak > 0.0 ? c * (eetf(peak, p) / peak) : c;
 }
 
 float3 tone_map(float3 c, float4 p) {
@@ -339,6 +362,19 @@ mod tests {
             assert!(v >= last && v <= SDR_WHITE_NITS + 0.5, "{n} -> {v}");
             last = v;
         }
+    }
+
+    #[test]
+    fn hdr_display_curve_ends_at_its_peak() {
+        let Some(t) = ToneMapper::new(&hdr10(4000, 4000.0)) else {
+            panic!("HDR10 has a tone mapper");
+        };
+        let e = t.eetf_for(600.0);
+        assert!(close(e.apply(4000.0), 600.0, 1.0));
+        assert!(close(e.apply(100.0), 100.0, 0.5));
+        // A display brighter than the content changes nothing.
+        let e = t.eetf_for(10_000.0);
+        assert!(e.max_lum >= 1.0 && close(e.apply(3000.0), 3000.0, 1e-3));
     }
 
     #[test]

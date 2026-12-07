@@ -567,6 +567,48 @@ fn cues_follow_the_clock() {
     assert_eq!(seen, expected);
 }
 
+/// The rectangles of the subtitle pictures shown.
+fn pictures(p: &Player) -> Vec<[u32; 4]> {
+    p.subtitles()
+        .iter()
+        .filter_map(|c| c.image.as_ref())
+        .map(|i| [i.x, i.y, i.width, i.height])
+        .collect()
+}
+
+#[test]
+fn bitmap_subtitles_from_the_file_and_from_an_index() {
+    let mut p = open("h264-bitmap-subs.mkv");
+    let tracks = p.subtitle_tracks().to_vec();
+    let codecs: Vec<&CodecId> = tracks.iter().map(|t| &t.codec).collect();
+    assert_eq!(codecs, [&CodecId::Pgs, &CodecId::VobSub, &CodecId::VobSub]);
+    assert!(p.select_subtitle_track(Some(tracks[0].id)));
+    p.seek(Duration::from_millis(1200));
+    run_until(&mut p, |p| !p.subtitles().is_empty());
+    assert_eq!(pictures(&p), [[8, 30, 48, 12]]);
+    // Ended by the next display set, which clears the screen.
+    p.seek(Duration::from_millis(2200));
+    run_until(&mut p, |p| p.position() >= Duration::from_millis(2200));
+    p.update();
+    assert!(p.subtitles().is_empty(), "{:?}", pictures(&p));
+    p.seek(Duration::from_millis(3000));
+    run_until(&mut p, |p| p.subtitles().len() == 2);
+    assert_eq!(pictures(&p), [[2, 2, 20, 8], [30, 36, 30, 10]]);
+
+    // A VobSub index adds a track per language and shows the first.
+    let added = p
+        .add_subtitle_file(fixture("vobsub.idx"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tracks = p.subtitle_tracks().to_vec();
+    assert_eq!(tracks.len(), 5);
+    let langs: Vec<Option<&str>> = tracks[3..].iter().map(|t| t.language.as_deref()).collect();
+    assert_eq!(langs, [Some("en"), Some("de")]);
+    assert_eq!(p.subtitle_track(), Some(added));
+    assert_eq!(added, tracks[3].id);
+    p.update();
+    assert_eq!(pictures(&p), [[0, 40, 64, 8]]);
+}
+
 #[test]
 fn subtitle_files_next_to_the_video_are_loaded_and_preferred() {
     let dir = std::env::temp_dir().join(format!("cadence-sidecar-{}", std::process::id()));

@@ -7,9 +7,9 @@
 //! video frame (count, size, bit depth, strictly increasing timestamps,
 //! first and last time), the exact number of audio frames, and an exact
 //! seek to the middle. Decoding is software only, so results do not depend
-//! on the GPU. H.264 and HEVC need the platform decoders (Windows: Media
-//! Foundation); elsewhere those files must report their video stream as
-//! skipped instead.
+//! on the GPU. HEVC needs the platform decoder (Windows: Media Foundation);
+//! elsewhere those files must report their video stream as skipped
+//! instead. H.264 decodes everywhere (oxideav-h264 after the platform).
 //!
 //! Every mismatch is collected, so one run shows the whole picture.
 
@@ -349,6 +349,13 @@ fn matrix() -> Vec<Expect> {
             video: Some(video_25(0, C::H264)),
             audio: None,
         },
+        // Bitmap subtitles: PGS and two VobSub languages.
+        Expect {
+            file: "h264-bitmap-subs.mkv",
+            container: F::Matroska,
+            video: Some(video(0, C::H264, (64, 48), 25, 0.0, 4.8)),
+            audio: None,
+        },
         Expect {
             file: "h264-movtext.mp4",
             container: F::Mp4,
@@ -417,6 +424,31 @@ fn matrix() -> Vec<Expect> {
             // The second audio track carries the default flag.
             audio: Some(audio(2, C::Opus, 48_000, 1, 48_000)),
         },
+        // H.264 profiles Media Foundation refuses: oxideav-h264 decodes them.
+        Expect {
+            file: "h264-high10.mp4",
+            container: F::Mp4,
+            video: Some(Video {
+                bit_depth: 10,
+                ..video(0, C::H264, (64, 48), 10, 0.0, 0.36)
+            }),
+            audio: None,
+        },
+        Expect {
+            file: "h264-high422.mkv",
+            container: F::Matroska,
+            video: Some(Video {
+                bit_depth: 10,
+                ..video(0, C::H264, (64, 48), 10, 0.0, 0.36)
+            }),
+            audio: None,
+        },
+        Expect {
+            file: "h264-high444.mp4",
+            container: F::Mp4,
+            video: Some(video(0, C::H264, (64, 48), 10, 0.0, 0.36)),
+            audio: None,
+        },
         Expect {
             file: "prores-hq.mov",
             container: F::Mp4,
@@ -447,14 +479,12 @@ fn matrix() -> Vec<Expect> {
     ]
 }
 
-/// Files whose only video stream has no decoder anywhere: H.264 High 10
-/// is not supported by Media Foundation, and no pure-Rust H.264 decoder
-/// is registered.
-const UNDECODABLE_VIDEO: [&str; 1] = ["h264-high10.mp4"];
+/// Files whose only video stream has no decoder anywhere (MPEG-4 Part 2).
+const UNDECODABLE_VIDEO: [&str; 1] = ["mpeg4-part2.mp4"];
 
 /// Whether this platform has a decoder for `codec`.
 fn decodable(codec: &CodecId) -> bool {
-    cfg!(windows) || !matches!(codec, CodecId::H264 | CodecId::Hevc)
+    cfg!(windows) || *codec != CodecId::Hevc
 }
 
 // ---- harness --------------------------------------------------------------
@@ -472,6 +502,7 @@ fn registry() -> Registry {
     codec_vp8::register(&mut r);
     codec_prores::register(&mut r);
     platform_windows::register(&mut r);
+    codec_h264::register(&mut r);
     r
 }
 
@@ -634,8 +665,15 @@ fn matrix_covers_every_fixture() {
     let mut missing: Vec<String> = entries
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| !n.ends_with(".yuv") && !n.ends_with(".rs"))
-        // Subtitle files: engine-subtitle's tests cover them.
-        .filter(|n| ![".srt", ".ass", ".vtt"].iter().any(|e| n.ends_with(e)))
+        // Subtitle files and their references: engine-subtitle's tests
+        // cover them.
+        .filter(|n| {
+            ![
+                ".srt", ".ass", ".vtt", ".sup", ".idx", ".sub", ".rgb", ".js",
+            ]
+            .iter()
+            .any(|e| n.ends_with(e))
+        })
         .filter(|n| !known.contains(&n.as_str()))
         .collect();
     missing.sort();

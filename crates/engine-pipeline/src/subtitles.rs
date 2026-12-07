@@ -66,8 +66,16 @@ impl StreamDecoders {
             return false;
         };
         match decoder.decode(packet) {
-            Ok(cues) if !cues.is_empty() => lock(store).insert(*track, cues),
-            Ok(_) => {}
+            Ok(cues) => {
+                // Bitmap subtitles that wait for their end are shown
+                // meanwhile; the ended cues replace them in the store.
+                let open = decoder.open_cues();
+                if !cues.is_empty() || !open.is_empty() {
+                    let mut store = lock(store);
+                    store.insert(*track, cues);
+                    store.insert(*track, open.iter().cloned());
+                }
+            }
             Err(e) => {
                 let _ = events.send(PipelineEvent::DecodeError {
                     media: MediaType::Subtitle,
@@ -76,6 +84,26 @@ impl StreamDecoders {
             }
         }
         true
+    }
+
+    /// The demuxer jumped: packets no longer follow the ones decoded, so
+    /// cues waiting for their end are dropped (the store's too, as the
+    /// packet that would end them may not be read again).
+    pub(crate) fn reset(&mut self, store: &Mutex<CueStore>) {
+        let mut store = lock(store);
+        for (_, track, decoder) in &mut self.decoders {
+            decoder.reset();
+            store.drop_open(*track);
+        }
+    }
+
+    /// The end of the file: cues waiting for their end get the default
+    /// length.
+    pub(crate) fn finish(&mut self, store: &Mutex<CueStore>) {
+        let mut store = lock(store);
+        for (_, track, decoder) in &mut self.decoders {
+            store.insert(*track, decoder.finish());
+        }
     }
 }
 
@@ -125,27 +153,36 @@ pub(crate) fn open_streams(
     (tracks, StreamDecoders { decoders })
 }
 
-/// Parses a subtitle file into a new track.
+/// Parses a subtitle file into new tracks: one, or one per language of a
+/// VobSub index.
 pub(crate) fn add_file(
     path: &Path,
     sidecar: Option<&SidecarFile>,
     store: &Mutex<CueStore>,
-) -> Result<SubtitleTrack, engine_subtitle::SubtitleError> {
-    let cues = engine_subtitle::load_file(path)?;
+) -> Result<Vec<SubtitleTrack>, engine_subtitle::SubtitleError> {
+    let tracks = engine_subtitle::load_file_tracks(path)?;
     let format = path
         .extension()
         .and_then(|e| e.to_str())
         .and_then(engine_subtitle::FileFormat::from_extension);
     let mut store = lock(store);
-    let id = store.add_track();
-    store.insert(id, cues);
-    Ok(SubtitleTrack {
-        id,
-        source: SubtitleSource::File(path.to_path_buf()),
-        codec: format.map_or(CodecId::SubRip, engine_subtitle::FileFormat::codec),
-        language: sidecar.and_then(|s| s.language.clone()),
-        title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
-        is_default: false,
-        is_forced: sidecar.is_some_and(|s| s.is_forced),
-    })
+    Ok(tracks
+        .into_iter()
+        .map(|t| {
+            let id = store.add_track();
+            store.insert(id, t.cues);
+            SubtitleTrack {
+                id,
+                source: SubtitleSource::File(path.to_path_buf()),
+                codec: format.map_or(CodecId::SubRip, engine_subtitle::FileFormat::codec),
+                // What the file says first, then its name.
+                language: t
+                    .language
+                    .or_else(|| sidecar.and_then(|s| s.language.clone())),
+                title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                is_default: false,
+                is_forced: sidecar.is_some_and(|s| s.is_forced),
+            }
+        })
+        .collect())
 }
