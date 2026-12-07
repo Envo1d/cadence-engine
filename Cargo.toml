@@ -62,7 +62,9 @@ thiserror = "2"
 miniz_oxide = "0.8.9"
 encoding_rs = "0.8.35"
 chardetng = "1.0.0"
-rusty_mp3 = "=1.2.2"
+# Held at 1.0.0 on this branch to share a lockfile with alhazen-core 0.7.3.
+# 1.0.0 decodes no MPEG layer II (MP2) audio.
+rusty_mp3 = "=1.0.0"
 rusty_aac = "=2.3.0"
 lewton = { version = "=0.10.2", default-features = false }
 claxon = "=0.4.3"
