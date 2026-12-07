@@ -7,13 +7,14 @@
 //! without decoding them. Decoding is a separate concern (`engine-codec`).
 //!
 //! All demuxers are written from scratch against the specifications,
-//! with no external parsing dependencies:
+//! with no external parsing dependencies (`miniz_oxide` only inflates
+//! zlib-compressed Matroska tracks):
 //!
 //! | Format | Spec | Notes |
 //! |---|---|---|
-//! | WAV | RIFF/WAVE, `WAVE_FORMAT_EXTENSIBLE` | RF64 not yet supported |
-//! | MP4 | ISO/IEC 14496-12 / -14 | fragmented MP4 (`moof`) not yet supported |
-//! | Matroska / WebM | RFC 9559 | zlib/bzip2/LZO track compression and encryption not supported |
+//! | WAV | RIFF/WAVE, `WAVE_FORMAT_EXTENSIBLE`, RF64/BW64 | |
+//! | MP4 | ISO/IEC 14496-12 / -14 | fragmented MP4 (`moof`) is merged into flat sample tables on open |
+//! | Matroska / WebM | RFC 9559 | header stripping and zlib track compression; bzip2/LZO and encryption not supported |
 //! | Ogg | RFC 3533, RFC 7845, Vorbis I | Vorbis, Opus and FLAC streams; chained files not supported |
 //! | FLAC | RFC 9639 | ID3v2 tags before `fLaC` are skipped |
 //! | MPEG audio (`.mp3`, `.mp2`) | ISO/IEC 11172-3, 13818-3 | Xing/Info, VBRI and LAME gapless headers; ID3v2 tags; free format not supported |

@@ -32,8 +32,8 @@ use std::time::Duration;
 use engine_core::Rational;
 use engine_io::{MediaSource, ReadBytesExt};
 use engine_media::{
-    AudioParams, CodecId, CodecParameters, ContainerFormat, MediaParams, Packet, StreamInfo,
-    TagKey, Tags,
+    AudioParams, CodecId, CodecParameters, ContainerFormat, MediaParams, Packet, Picture,
+    PictureKind, StreamInfo, TagKey, Tags, sniff_image,
 };
 
 use crate::{DemuxError, Demuxer, Result};
@@ -726,6 +726,13 @@ fn parse_id3v2(tag: &[u8], tags: &mut Tags) {
             break;
         };
         at += 10 + size;
+        // Compressed or encrypted frames are skipped.
+        if &h[..4] == b"APIC" && h[9] & 0x0C == 0 {
+            if let Some(p) = parse_apic(body) {
+                tags.push_picture(p);
+            }
+            continue;
+        }
         let key = match &h[..4] {
             b"TIT2" => TagKey::Title,
             b"TPE1" => TagKey::Artist,
@@ -764,6 +771,27 @@ fn parse_id3v2(tag: &[u8], tags: &mut Tags) {
             tags.push(key.clone(), value.to_owned());
         }
     }
+}
+
+/// An attached picture: text encoding, MIME type (Latin-1, zero
+/// terminated), picture type, description (in the text encoding), image.
+fn parse_apic(body: &[u8]) -> Option<Picture> {
+    let (&encoding, rest) = body.split_first()?;
+    let (mime, rest) = split_terminated(rest, 0)?;
+    let (&kind, rest) = rest.split_first()?;
+    let (description, image) = split_terminated(rest, encoding)?;
+    let mime = match decode_text(mime, 0) {
+        m if m.is_empty() || m == "-->" => sniff_image(image)?.to_owned(),
+        // ID3v2.2 style "JPG"/"PNG" and bare "jpeg" are seen in the wild.
+        m if !m.contains('/') => format!("image/{}", m.to_ascii_lowercase()),
+        m => m,
+    };
+    Some(Picture {
+        kind: PictureKind::from_id3(u32::from(kind)),
+        mime,
+        description: decode_text(description, encoding),
+        data: image.into(),
+    })
 }
 
 /// Splits at the first terminator of `encoding` (one zero byte, or two for
@@ -868,8 +896,29 @@ mod tests {
         frame(b"TIT2", b"\x00Title");
         frame(b"TPE1", b"\x01\xFF\xFEA\x00r\x00t\x00");
         frame(b"COMM", b"\x03engdesc\x00Nice");
+        frame(b"APIC", b"\x00image/png\x00\x03Front\x00\x89PNG\x00data");
+        frame(b"APIC", b"\x01PNG\x00\x04\xFF\xFEB\x00\x00\x00\x89PNG");
         let mut tags = Tags::new();
         parse_id3v2(&tag, &mut tags);
+        let pics: Vec<_> = tags
+            .pictures()
+            .iter()
+            .map(|p| {
+                (
+                    p.kind,
+                    p.mime.as_str(),
+                    p.description.as_str(),
+                    p.data.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pics,
+            [
+                (PictureKind::FrontCover, "image/png", "Front", 9),
+                (PictureKind::BackCover, "image/png", "B", 4),
+            ]
+        );
         assert_eq!(tags.get(&TagKey::Title), Some("Title"));
         assert_eq!(tags.get(&TagKey::Artist), Some("Art"));
         assert_eq!(tags.get(&TagKey::Comment), Some("Nice"));

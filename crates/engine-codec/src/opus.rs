@@ -54,15 +54,22 @@ impl DecoderBackend for OpusBackend {
             None => None,
             Some(m) => {
                 // Mapping family 1 lists channels in Vorbis order; reorder
-                // the table itself so the decoder writes WAVE order.
-                let order = wave_order(head.channels).ok_or_else(|| {
-                    DecodeError::Unsupported(format!("Opus with {} channels", head.channels))
-                })?;
+                // the table itself so the decoder writes WAVE order. Family
+                // 255 channels have no defined meaning and are kept as they
+                // are (the mixer treats them like any unknown layout).
+                let mapping = if m.family == 1 {
+                    let order = wave_order(head.channels).ok_or_else(|| {
+                        DecodeError::Unsupported(format!("Opus with {} channels", head.channels))
+                    })?;
+                    order.iter().map(|&i| m.table[i]).collect()
+                } else {
+                    m.table.clone()
+                };
                 Some(ChannelMappingTable {
                     channels: head.channels,
                     stream_count: m.streams,
                     coupled_count: m.coupled,
-                    mapping: order.iter().map(|&i| m.table[i]).collect(),
+                    mapping,
                 })
             }
         };
@@ -196,6 +203,8 @@ struct OpusHead {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChannelMapping {
+    /// 1 (Vorbis channel order) or 255 (unidentified channels).
+    family: u8,
     streams: u8,
     coupled: u8,
     table: Vec<u8>,
@@ -242,7 +251,8 @@ impl OpusHead {
         let mapping = match family {
             0 if *channels <= 2 => None,
             0 => return Err(bad("family 0 with more than 2 channels")),
-            1 => {
+            // Family 2 and 3 (ambisonics) would need a renderer to speakers.
+            1 | 255 => {
                 let [streams, coupled, table @ ..] = rest else {
                     return Err(bad("truncated channel mapping"));
                 };
@@ -251,6 +261,7 @@ impl OpusHead {
                     .ok_or_else(|| bad("truncated channel mapping"))?
                     .to_vec();
                 Some(ChannelMapping {
+                    family: *family,
                     streams: *streams,
                     coupled: *coupled,
                     table,
@@ -311,6 +322,7 @@ mod tests {
         assert_eq!(
             h.mapping,
             Some(ChannelMapping {
+                family: 1,
                 streams: 4,
                 coupled: 2,
                 table: vec![0, 4, 1, 2, 3, 5],
@@ -328,6 +340,29 @@ mod tests {
             OpusHead::parse(&head_le(4, 2, &[])),
             Err(DecodeError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn family_255_keeps_its_channel_order() {
+        // Three unidentified channels, one mono stream each.
+        let h = OpusHead::parse(&head_le(3, 255, &[3, 0, 2, 0, 1]));
+        assert_eq!(
+            h.ok().and_then(|h| h.mapping),
+            Some(ChannelMapping {
+                family: 255,
+                streams: 3,
+                coupled: 0,
+                table: vec![2, 0, 1],
+            })
+        );
+        let mut codec = engine_media::CodecParameters::new(CodecId::Opus);
+        codec.extra_data = Some(head_le(3, 255, &[3, 0, 2, 0, 1]).into());
+        let stream = StreamInfo::new(0, codec, engine_core::Rational::NANOSECOND);
+        assert!(
+            OpusBackend
+                .open_audio(&stream, &DecoderOptions::default())
+                .is_ok()
+        );
     }
 
     #[test]

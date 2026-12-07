@@ -12,23 +12,34 @@ Network streaming (HTTP, HLS, DASH, RTSP, ...) is explicitly out of scope.
 
 ## Status
 
-| Step | Scope | State |
-|---|---|---|
-| 1 | Workspace, demuxers (WAV, MP4, Matroska/WebM), `cadence-probe` | done |
-| 2 | Decoder abstraction, backend registry, PCM/MP3/AAC, Media Foundation H.264/HEVC | done |
-| 3 | Audio output (cpal/WASAPI), resampling, channel mixing, lock-free ring, audio master clock, `cadence-play` | done |
-| 4 | Pipeline, A/V sync, D3D11 renderer, player API, `cadence-player`, `cadence` facade crate | done |
+**Platform: Windows only for now** (Windows 10/11, x86-64). Video decoding
+and rendering use Media Foundation and Direct3D 11; there are no Linux or
+macOS backends yet, and nothing outside Windows is built or tested.
 
-Primary platform today is Windows; Linux and macOS follow.
+What works today:
 
+| Area | State |
+|---|---|
+| Containers | WAV (also RF64/BW64), MP4/MOV (also fragmented), Matroska/WebM, Ogg, FLAC, raw MP3/MP2, ADTS AAC |
+| Video | H.264, HEVC (incl. Main10), VP9, AV1 through Media Foundation with D3D11 hardware decoding; software AV1 (rav1d), VP9 (vp9-mt), VP8, ProRes 422/4444; automatic fallback to the next decoder mid-stream |
+| Audio | PCM, MP3, AAC, Vorbis, FLAC, Opus; resampling, channel mixing, WASAPI output through cpal |
+| Playback | play/pause, frame-accurate seek, A/V sync on the audio clock, speed 0.25x–4x with pitch kept (WSOLA), FrameReady waker for on-demand redraw |
+| Picture | 10/12-bit and 4:2:2/4:4:4 formats, 4K, rotation from container metadata, colour metadata, HDR10 tone mapping to SDR |
+| Subtitles | SRT, ASS/SSA, WebVTT, mov_text from MKV/MP4 and sidecar files (UTF-8, UTF-16 or a detected legacy code page such as CP1251); track switching; drawing in `cadence-gpui` |
+| Metadata | tags and cover art (FLAC, Ogg, MP3 ID3v2, MP4, Matroska attachments) |
+| Integration | `cadence` facade, `cadence-gpui` element, command-line tools |
+
+Known gaps: H.264 High 10 / 4:2:2 is reported as unsupported, there is no
+HDR display output (HDR is tone-mapped to SDR), PGS/VobSub bitmap subtitles
+are skipped, and ProRes alpha is dropped.
 ## Workspace
 
 ```text
 crates/
   engine-core       time bases, timestamps, playback speed, display rotation (no dependencies)
   engine-io         local seekable sources, binary read helpers
-  engine-media      data model: streams, codec parameters, packets, tags
-  engine-demux      WAV, MP4/MOV (also fragmented), Matroska/WebM, Ogg, FLAC, raw MP3/MP2 and ADTS AAC demuxers
+  engine-media      data model: streams, codec parameters, packets, tags and cover art
+  engine-demux      WAV/RF64, MP4/MOV (also fragmented), Matroska/WebM, Ogg, FLAC, raw MP3/MP2 and ADTS AAC demuxers
   engine-metadata   media inspection (probe_file)
   engine-audio      decoded audio frames (interleaved f32), channel mixing, resampling, time stretching, lock-free ring
   engine-sync       audio master clock, system clock, playback speed, frame selection for A/V sync
@@ -44,7 +55,7 @@ crates/
   audio-output      sound card output through cpal (WASAPI on Windows)
   video-renderer    D3D11 video-processor rendering to windows and textures
   cadence           facade for applications: one dependency, Player::open, BGRA frame conversion
-  cadence-gpui      gpui integration: VideoPlayer entity and video_view element (Windows, macOS)
+  cadence-gpui      gpui integration: VideoPlayer entity and video_view element
 tools/
   cadence-probe     command-line media inspector
   cadence-decode    decodes a file and reports backends, frame counts and speed
@@ -101,9 +112,11 @@ let config = PlayerConfig {
 let player = cadence::Player::open_with(Source::file("movie.mkv"), config)?;
 ```
 
-Rust 1.95 or newer is required (oxideav-prores needs it). On Windows, rav1d's assembly is built with the NASM
-in `build-tools/` (wired up in `.cargo/config.toml`). On Linux, audio output needs the ALSA
-development package (`libasound2-dev` / `alsa-lib-devel`).
+The file's metadata, including cover art, is available as `player.tags()`
+(`tags.cover()` gives the encoded image bytes and MIME type).
+
+Rust 1.95 or newer is required (oxideav-prores needs it). rav1d's assembly
+is built with the NASM in `build-tools/` (wired up in `.cargo/config.toml`).
 
 ## Checks
 
@@ -132,8 +145,6 @@ let video = cx.new(|cx| cadence_gpui::VideoPlayer::new(player, cx));
 div().size_full().child(cadence_gpui::video_view(video.clone()).size_full())
 ```
 
-gpui 0.2.2 does not build on Linux at the moment, so `cadence-gpui` is
-empty there.
 
 ## License
 

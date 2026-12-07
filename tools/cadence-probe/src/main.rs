@@ -107,6 +107,24 @@ fn render(path: &std::path::Path, info: &MediaInfo) -> String {
     for (k, v) in info.tags.iter() {
         let _ = writeln!(o, "  {k}: {v}");
     }
+    for p in info.tags.pictures() {
+        let _ = writeln!(
+            o,
+            "  picture: {:?}, {}, {} bytes{}",
+            p.kind,
+            if p.mime.is_empty() {
+                "unknown type"
+            } else {
+                &p.mime
+            },
+            p.data.len(),
+            if p.description.is_empty() {
+                String::new()
+            } else {
+                format!(", \"{}\"", p.description)
+            }
+        );
+    }
     for (i, s) in info.streams.iter().enumerate() {
         let stats = info.stats.as_ref().and_then(|v| v.get(i));
         render_stream(&mut o, s, stats);

@@ -64,6 +64,7 @@ pub(super) const CHANNELS: u32 = 0x9F;
 pub(super) const BIT_DEPTH: u32 = 0x6264;
 pub(super) const CONTENT_ENCODINGS: u32 = 0x6D80;
 pub(super) const CONTENT_ENCODING: u32 = 0x6240;
+pub(super) const CONTENT_ENCODING_SCOPE: u32 = 0x5032;
 pub(super) const CONTENT_ENCODING_TYPE: u32 = 0x5033;
 pub(super) const CONTENT_COMPRESSION: u32 = 0x5034;
 pub(super) const CONTENT_COMP_ALGO: u32 = 0x4254;
@@ -84,6 +85,8 @@ pub(super) const CUE_TIME: u32 = 0xB3;
 pub(super) const CUE_TRACK_POSITIONS: u32 = 0xB7;
 pub(super) const CUE_TRACK: u32 = 0xF7;
 pub(super) const CUE_CLUSTER_POSITION: u32 = 0xF1;
+pub(super) const CUE_RELATIVE_POSITION: u32 = 0xF0;
+pub(super) const CUE_DURATION: u32 = 0xB2;
 
 pub(super) const TAGS: u32 = 0x1254_C367;
 pub(super) const TAG: u32 = 0x7373;
@@ -92,3 +95,11 @@ pub(super) const TAG_TRACK_UID: u32 = 0x63C5;
 pub(super) const SIMPLE_TAG: u32 = 0x67C8;
 pub(super) const TAG_NAME: u32 = 0x45A3;
 pub(super) const TAG_STRING: u32 = 0x4487;
+
+// Attachments
+pub(super) const ATTACHMENTS: u32 = 0x1941_A469;
+pub(super) const ATTACHED_FILE: u32 = 0x61A7;
+pub(super) const FILE_DESCRIPTION: u32 = 0x467E;
+pub(super) const FILE_NAME: u32 = 0x466E;
+pub(super) const FILE_MEDIA_TYPE: u32 = 0x4660;
+pub(super) const FILE_DATA: u32 = 0x465C;

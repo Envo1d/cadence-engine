@@ -57,6 +57,9 @@ platform-windows = { path = "crates/platform-windows" }
 video-renderer = { path = "crates/video-renderer" }
 cadence = { path = "crates/cadence" }
 thiserror = "2"
+miniz_oxide = "0.8.9"
+encoding_rs = "0.8.35"
+chardetng = "1.0.0"
 rusty_mp3 = "=1.2.2"
 rusty_aac = "=2.3.0"
 lewton = { version = "=0.10.2", default-features = false }

@@ -47,7 +47,7 @@ use engine_audio::AudioSink;
 use engine_codec::{BackendKind, DecoderOptions, Registry};
 use engine_core::{Rational, Speed, Timestamp};
 use engine_io::Source;
-use engine_media::{MediaType, StreamInfo};
+use engine_media::{MediaType, StreamInfo, Tags};
 use engine_subtitle::{CueStore, SidecarFile, SubtitleError};
 use engine_video::VideoFrame;
 
@@ -209,6 +209,7 @@ pub struct Pipeline {
     video: Option<StreamInfo>,
     subtitles: Vec<SubtitleTrack>,
     duration: Option<Duration>,
+    tags: Tags,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -228,6 +229,7 @@ impl Pipeline {
     pub fn open(source: &Source, config: PipelineConfig) -> Result<Self, PipelineError> {
         let demuxer = engine_demux::open_source(source)?;
         let duration = demuxer.duration();
+        let tags = demuxer.tags().clone();
         let streams = demuxer.streams().to_vec();
         let pick = |media: MediaType| {
             let mut of_type = streams.iter().filter(|s| s.media_type == media);
@@ -310,6 +312,7 @@ impl Pipeline {
             video: video.as_ref().map(|(s, _)| s.clone()),
             subtitles: subtitle_tracks,
             duration,
+            tags,
         };
 
         let routes = threads::Routes {
@@ -358,6 +361,11 @@ impl Pipeline {
         )?;
         pipeline.threads.push(t);
         Ok(pipeline)
+    }
+
+    /// The file's metadata: title, artist, ... and embedded cover art.
+    pub fn tags(&self) -> &Tags {
+        &self.tags
     }
 
     /// The audio stream being decoded, if any.

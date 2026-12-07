@@ -6,7 +6,11 @@ use engine_media::ContainerFormat;
 /// [`ContainerFormat::Matroska`] for both and the demuxer refines it from the
 /// EBML `DocType`.
 pub fn detect_format(header: &[u8]) -> Option<ContainerFormat> {
-    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+    // RF64 and BW64 are WAV with 64-bit sizes (EBU Tech 3306, ITU-R BS.2088).
+    if header.len() >= 12
+        && matches!(&header[0..4], b"RIFF" | b"RF64" | b"BW64")
+        && &header[8..12] == b"WAVE"
+    {
         return Some(ContainerFormat::Wav);
     }
     if header.starts_with(b"OggS") {
@@ -50,6 +54,10 @@ mod tests {
         assert_eq!(
             detect_format(b"\0\0\0\x20ftypisom\0\0\x02\0"),
             Some(ContainerFormat::Mp4)
+        );
+        assert_eq!(
+            detect_format(b"RF64\xFF\xFF\xFF\xFFWAVEds64"),
+            Some(ContainerFormat::Wav)
         );
         assert_eq!(detect_format(b"RIFF\x24\0\0\0AVI LIST"), None);
         assert_eq!(detect_format(b"ID3\x04"), None);

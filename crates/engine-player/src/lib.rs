@@ -59,6 +59,7 @@ use audio_output::{AudioOutput, OutputConfig, OutputError};
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Rotation, Speed, Timestamp};
 use engine_media::{MediaType, StreamInfo};
+pub use engine_media::{Picture, PictureKind, TagKey, Tags};
 use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_subtitle::SubtitleError;
 use engine_sync::{AudioClock, SystemClock};
@@ -346,6 +347,12 @@ impl Player {
 
     pub fn duration(&self) -> Option<Duration> {
         self.pipeline.duration()
+    }
+
+    /// The file's metadata: title, artist, ... and embedded cover art
+    /// ([`Tags::cover`]).
+    pub fn tags(&self) -> &Tags {
+        self.pipeline.tags()
     }
 
     /// The audio stream being played, if any.

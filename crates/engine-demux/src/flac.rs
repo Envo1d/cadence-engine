@@ -305,6 +305,12 @@ impl FlacDemuxer {
                     let body = source.read_vec(u64::from(len))?;
                     parse_comments(&body, &mut tags);
                 }
+                6 => {
+                    let body = source.read_vec(u64::from(len))?;
+                    if let Some(p) = crate::xiph::parse_picture(&body) {
+                        tags.push_picture(p);
+                    }
+                }
                 127 => return Err(DemuxError::invalid(FMT, "reserved metadata block type")),
                 _ => source.skip(u64::from(len))?,
             }

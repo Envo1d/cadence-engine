@@ -13,7 +13,8 @@
 //!   `S_TEXT/WEBVTT`; MP4 `tx3g` (3GPP timed text, "mov_text") and `wvtt`.
 //! * **Files** next to the video ([`parse_file`]): `.srt`, `.ass`/`.ssa`,
 //!   `.vtt`. UTF-8 and UTF-16 (with a byte-order mark) are read exactly;
-//!   anything else is read as UTF-8 with invalid bytes replaced.
+//!   other files are taken to be in a legacy code page (CP1251, CP1252,
+//!   Shift_JIS, ...), detected from their content.
 //!
 //! [`CueStore`] keeps the cues of several tracks and answers "what is on
 //! screen at time t".
@@ -314,11 +315,35 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Text of a whole subtitle file, in whatever encoding it was saved.
+///
+/// A byte-order mark decides first (UTF-8, UTF-16LE/BE). Text that is valid
+/// UTF-8 is taken as UTF-8. Anything else is a legacy code page (CP1251,
+/// CP1252, Shift_JIS, GBK, ...): `chardetng` guesses which one from the
+/// whole file and `encoding_rs` decodes it. Track packets do not go
+/// through here: containers store subtitle text as UTF-8 (or UTF-16 with a
+/// BOM in MP4), and single lines are too short to guess from.
+pub fn decode_file_text(bytes: &[u8]) -> String {
+    if matches!(
+        bytes,
+        [0xEF, 0xBB, 0xBF, ..] | [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]
+    ) {
+        return decode_text(bytes);
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, chardetng::Utf8Detection::Deny);
+    encoding.decode_without_bom_handling(bytes).0.into_owned()
+}
+
 /// Parses a whole subtitle file. `format` comes from the extension when
-/// known; otherwise it is guessed from the content. Cues come out sorted
-/// by start time.
+/// known; otherwise it is guessed from the content. The text encoding is
+/// detected ([`decode_file_text`]). Cues come out sorted by start time.
 pub fn parse_file(bytes: &[u8], format: Option<FileFormat>) -> Result<Vec<Cue>> {
-    let text = decode_text(bytes);
+    let text = decode_file_text(bytes);
     let format = format
         .or_else(|| FileFormat::sniff(&text))
         .ok_or_else(|| SubtitleError::Unsupported("unknown subtitle file format".into()))?;
@@ -496,6 +521,27 @@ mod tests {
         assert_eq!(decode_text(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
         assert_eq!(decode_text(&[0xFE, 0xFF, 0, b'h', 0, b'i']), "hi");
         assert_eq!(decode_text(b"caf\xE9"), "caf\u{FFFD}");
+    }
+
+    #[test]
+    fn files_in_legacy_code_pages_are_detected() {
+        let (cp1251, _, _) = encoding_rs::WINDOWS_1251.encode(
+            "1\n00:00:01,000 --> 00:00:02,000\nПривет, как дела? Это проверка кодировки.\n",
+        );
+        let text = decode_file_text(&cp1251);
+        assert!(text.contains("Привет, как дела?"), "{text}");
+        let cues = parse_file(&cp1251, Some(FileFormat::SubRip));
+        assert_eq!(cues.map(|c| c.len()).ok(), Some(1));
+
+        let (latin, _, _) =
+            encoding_rs::WINDOWS_1252.encode("Déjà vu: où est le café? Ça va très bien.");
+        assert_eq!(
+            decode_file_text(&latin),
+            "Déjà vu: où est le café? Ça va très bien."
+        );
+        // UTF-8 and BOM-marked text are untouched.
+        assert_eq!(decode_file_text("Привет".as_bytes()), "Привет");
+        assert_eq!(decode_file_text(b"\xEF\xBB\xBFhi"), "hi");
     }
 
     #[test]

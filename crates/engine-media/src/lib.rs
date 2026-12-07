@@ -7,7 +7,8 @@
 //! * [`StreamInfo`] and [`CodecParameters`]: what each elementary stream holds.
 //! * [`Packet`]: one compressed unit of a stream (an encoded video frame or
 //!   a chunk of encoded audio), with timestamps in the stream's time base.
-//! * [`Tags`]: human metadata such as title and artist.
+//! * [`Tags`]: human metadata such as title and artist, and embedded
+//!   [`Picture`]s (cover art).
 //!
 //! A demuxer produces these; a decoder (in `engine-codec`) consumes them.
 //! Neither side needs to know about the other, which is what lets the codec
@@ -21,7 +22,7 @@ mod tags;
 pub use codec::{AudioParams, CodecId, CodecParameters, MediaParams, PcmEncoding, VideoParams};
 pub use packet::Packet;
 pub use stream::{ContainerFormat, MediaType, StreamInfo};
-pub use tags::{TagKey, Tags};
+pub use tags::{Picture, PictureKind, TagKey, Tags, sniff_image};
 
 pub use engine_core::{
     ColorInfo, ColorPrimaries, ColorRange, ContentLightLevel, MasteringDisplay, MatrixCoefficients,

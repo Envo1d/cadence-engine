@@ -54,12 +54,14 @@ impl WavDemuxer {
         let riff: [u8; 4] = source.read_byte_array()?;
         let _riff_size = source.read_u32_le()?;
         let wave: [u8; 4] = source.read_byte_array()?;
-        if &riff == b"RF64" {
-            return Err(DemuxError::unsupported(FMT, "RF64 (WAV larger than 4 GiB)"));
-        }
-        if &riff != b"RIFF" || &wave != b"WAVE" {
+        // RF64 (EBU Tech 3306) and BW64 (ITU-R BS.2088) are WAV with 64-bit
+        // sizes: chunks larger than 4 GiB store 0xFFFFFFFF and take their
+        // real size from the `ds64` chunk that must come first.
+        let is_64 = matches!(&riff, b"RF64" | b"BW64");
+        if !(is_64 || &riff == b"RIFF") || &wave != b"WAVE" {
             return Err(DemuxError::invalid(FMT, "missing RIFF/WAVE header"));
         }
+        let mut ds64 = Ds64::default();
 
         let mut wave_format: Option<WaveFormat> = None;
         let mut data: Option<(u64, u64)> = None;
@@ -70,9 +72,20 @@ impl WavDemuxer {
             let Ok(size) = source.read_u32_le() else {
                 break;
             };
-            let size = u64::from(size);
+            let size = if is_64 && size == u32::MAX {
+                ds64.size_of(&id).unwrap_or(u64::from(size))
+            } else {
+                u64::from(size)
+            };
             let start = source.position()?;
             match &id {
+                b"ds64" if is_64 => {
+                    if size < 24 {
+                        return Err(DemuxError::invalid(FMT, "ds64 chunk shorter than 24 bytes"));
+                    }
+                    let raw = source.read_vec(size)?;
+                    ds64 = Ds64::parse(&raw);
+                }
                 b"fmt " => {
                     if size < 16 {
                         return Err(DemuxError::invalid(FMT, "fmt chunk shorter than 16 bytes"));
@@ -82,7 +95,8 @@ impl WavDemuxer {
                 }
                 b"data" => {
                     // Writers that stream WAV often leave the size as 0 or
-                    // 0xFFFFFFFF; trust the file length in that case.
+                    // 0xFFFFFFFF (or an RF64 ds64 size of 0); trust the file
+                    // length in that case.
                     let available = file_len.map_or(size, |l| l.saturating_sub(start));
                     let len = if size == 0 || size == u64::from(u32::MAX) {
                         available
@@ -162,6 +176,52 @@ impl WavDemuxer {
             frame_bytes,
             offset: 0,
         })
+    }
+}
+
+/// The RF64/BW64 `ds64` chunk: 64-bit sizes for chunks whose 32-bit size
+/// field holds 0xFFFFFFFF.
+#[derive(Debug, Default)]
+struct Ds64 {
+    data_size: Option<u64>,
+    /// `(chunk id, size)` for chunks other than `data`.
+    table: Vec<([u8; 4], u64)>,
+}
+
+impl Ds64 {
+    /// Parses `riffSize, dataSize, sampleCount (u64), tableLength (u32)` and
+    /// the table that follows. A short table is read as far as it goes.
+    fn parse(raw: &[u8]) -> Self {
+        let u64_at = |at: usize| {
+            raw.get(at..at + 8)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_le_bytes)
+        };
+        let data_size = u64_at(8).filter(|&s| s > 0);
+        let entries = raw
+            .get(24..28)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u32::from_le_bytes) as usize;
+        let table = raw
+            .get(28..)
+            .unwrap_or_default()
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .take(entries)
+            .filter_map(|e| {
+                let (id, size) = e.split_first_chunk::<4>()?;
+                Some((*id, u64::from_le_bytes(size.try_into().ok()?)))
+            })
+            .collect();
+        Self { data_size, table }
+    }
+
+    fn size_of(&self, id: &[u8; 4]) -> Option<u64> {
+        if id == b"data" {
+            return self.data_size;
+        }
+        self.table.iter().find(|(i, _)| i == id).map(|&(_, s)| s)
     }
 }
 
@@ -357,6 +417,46 @@ mod tests {
         bytes.truncate(bytes.len() - 401); // cut mid-frame
         let d = open(bytes)?;
         assert_eq!(d.streams()[0].duration, Some(899));
+        Ok(())
+    }
+
+    /// Rewrites [`build_wav`] output as RF64: `ds64` after `WAVE`, and the
+    /// RIFF and data sizes set to 0xFFFFFFFF.
+    fn to_rf64(wav: &[u8], data_size: u64) -> Vec<u8> {
+        let mut ds64 = Vec::new();
+        ds64.extend_from_slice(&(wav.len() as u64 + 28).to_le_bytes());
+        ds64.extend_from_slice(&data_size.to_le_bytes());
+        ds64.extend_from_slice(&0u64.to_le_bytes());
+        ds64.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut out = b"RF64".to_vec();
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"ds64");
+        out.extend_from_slice(&(ds64.len() as u32).to_le_bytes());
+        out.extend_from_slice(&ds64);
+        // fmt chunk (8 + 16 bytes) unchanged, then the data chunk header.
+        out.extend_from_slice(&wav[12..36]);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&wav[44..]);
+        out
+    }
+
+    #[test]
+    fn reads_rf64_sizes_from_ds64() -> Result<()> {
+        let wav = build_wav(8000, 1000, false);
+        // ds64 says 600 frames: the data size comes from ds64, not the file.
+        let mut d = open(to_rf64(&wav, 600 * 4))?;
+        assert_eq!(d.streams()[0].duration, Some(600));
+        let mut frames = 0;
+        while let Some(p) = d.read_packet()? {
+            frames += p.data.len() / 4;
+        }
+        assert_eq!(frames, 600);
+        // A ds64 data size of 0 (still being written) falls back to the file.
+        let d = open(to_rf64(&wav, 0))?;
+        assert_eq!(d.streams()[0].duration, Some(1000));
         Ok(())
     }
 

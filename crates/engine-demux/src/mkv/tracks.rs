@@ -21,8 +21,40 @@ pub(super) enum ContentEncoding {
     /// "Header stripping": a constant prefix removed from every frame by the
     /// muxer that must be put back.
     HeaderStripping(Vec<u8>),
-    /// zlib/bzip2/LZO compression or encryption: not supported.
+    /// Every frame is a zlib stream (mkvmerge used to compress subtitle
+    /// tracks this way by default).
+    Zlib,
+    /// bzip2/LZO compression or encryption: not supported.
     Unsupported(String),
+}
+
+/// Largest frame or CodecPrivate a zlib-compressed track may inflate to, so
+/// that a malformed file cannot make the demuxer allocate without bound.
+const MAX_INFLATED: usize = 64 << 20;
+
+impl ContentEncoding {
+    /// Undoes the encoding of one frame.
+    pub(super) fn decode(&self, data: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::None => Ok(data.to_vec()),
+            Self::HeaderStripping(prefix) => {
+                let mut d = Vec::with_capacity(prefix.len() + data.len());
+                d.extend_from_slice(prefix);
+                d.extend_from_slice(data);
+                Ok(d)
+            }
+            Self::Zlib => inflate(data),
+            Self::Unsupported(what) => Err(DemuxError::unsupported(
+                FMT,
+                format!("track content encoding: {what}"),
+            )),
+        }
+    }
+}
+
+fn inflate(data: &[u8]) -> Result<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_INFLATED)
+        .map_err(|e| DemuxError::invalid(FMT, format!("zlib-compressed frame: {e}")))
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +107,8 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
     let mut video = None;
     let mut audio = None;
     let mut encoding = ContentEncoding::None;
+    // How the CodecPrivate is encoded, when it is inside the encoding's scope.
+    let mut private_encoding = None;
 
     for el in Elements::new(data) {
         let (id, body) = el?;
@@ -94,12 +128,24 @@ fn parse_track_entry(data: &[u8]) -> Result<Option<TrackEntry>> {
             FLAG_FORCED => is_forced = uint(body)? != 0,
             VIDEO => video = Some(parse_video(body)?),
             AUDIO => audio = Some(parse_audio(body)?),
-            CONTENT_ENCODINGS => encoding = parse_encodings(body)?,
+            CONTENT_ENCODINGS => (encoding, private_encoding) = parse_encodings(body)?,
             _ => {}
         }
     }
     if number == 0 {
         return Ok(None);
+    }
+    // A CodecPrivate inside the encoding's scope is decoded once here.
+    // An unsupported encoding fails on the first frame instead, so the other
+    // tracks of the file stay usable.
+    let decoded_private;
+    if let (Some(e), Some(p)) = (&private_encoding, private) {
+        if matches!(e, ContentEncoding::Unsupported(_)) {
+            private = None;
+        } else {
+            decoded_private = e.decode(p)?;
+            private = Some(&decoded_private);
+        }
     }
 
     let media_type = match track_type {
@@ -317,14 +363,27 @@ fn parse_audio(data: &[u8]) -> Result<AudioParams> {
     Ok(a)
 }
 
-fn parse_encodings(data: &[u8]) -> Result<ContentEncoding> {
+/// Parses `ContentEncodings`: how frames are encoded, and whether the
+/// how the CodecPrivate is encoded if it is (scope bit 2). Only one encoding
+/// is supported; a chain of several is reported as unsupported.
+fn parse_encodings(data: &[u8]) -> Result<(ContentEncoding, Option<ContentEncoding>)> {
     let mut result = ContentEncoding::None;
+    let mut private_encoding = None;
+    let mut count = 0;
     for el in Elements::new(data) {
         let (id, body) = el?;
         if id != CONTENT_ENCODING {
             continue;
         }
+        count += 1;
+        if count > 1 {
+            return Ok((
+                ContentEncoding::Unsupported("several content encodings".to_owned()),
+                None,
+            ));
+        }
         let mut kind = 0;
+        let mut scope = 1; // default: all frame contents
         let mut algo = 0; // default: zlib
         let mut settings = Vec::new();
         let mut has_compression = false;
@@ -332,6 +391,7 @@ fn parse_encodings(data: &[u8]) -> Result<ContentEncoding> {
             let (id, body) = el?;
             match id {
                 CONTENT_ENCODING_TYPE => kind = uint(body)?,
+                CONTENT_ENCODING_SCOPE => scope = uint(body)?,
                 CONTENT_COMPRESSION => {
                     has_compression = true;
                     for el in Elements::new(body) {
@@ -346,16 +406,24 @@ fn parse_encodings(data: &[u8]) -> Result<ContentEncoding> {
                 _ => {}
             }
         }
-        result = match (kind, has_compression, algo) {
+        let encoding = match (kind, has_compression, algo) {
             (0, true, 3) => ContentEncoding::HeaderStripping(settings),
-            (0, _, a) => ContentEncoding::Unsupported(format!("compression algorithm {a}")),
+            (0, true, 0) => ContentEncoding::Zlib,
+            (0, _, a) => ContentEncoding::Unsupported(match a {
+                1 => "bzip2 compression".to_owned(),
+                2 => "LZO compression".to_owned(),
+                a => format!("compression algorithm {a}"),
+            }),
             _ => ContentEncoding::Unsupported("encryption".to_owned()),
         };
-        if matches!(result, ContentEncoding::Unsupported(_)) {
-            break;
-        }
+        private_encoding = (scope & 2 != 0).then(|| encoding.clone());
+        result = if scope & 1 != 0 {
+            encoding
+        } else {
+            ContentEncoding::None
+        };
     }
-    Ok(result)
+    Ok((result, private_encoding))
 }
 
 fn map_codec(id: &str, audio: Option<&AudioParams>, private: Option<&[u8]>) -> Result<CodecId> {
@@ -425,5 +493,80 @@ fn vfw_codec(private: Option<&[u8]>) -> CodecId {
         b"HEVC" | b"H265" | b"HVC1" => CodecId::Hevc,
         b"XVID" | b"DIVX" | b"DX50" | b"FMP4" | b"MP4V" => CodecId::Mpeg4Part2,
         _ => CodecId::Unknown(format!("vfw:{}", String::from_utf8_lossy(fourcc))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One EBML element with a 1-byte size (bodies under 127 bytes).
+    fn el(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut out: Vec<u8> = id
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|&b| b == 0)
+            .collect();
+        assert!(body.len() < 127, "1-byte sizes only");
+        out.push(0x80 | body.len() as u8);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn zlib_track(scope: u8, algo: u8, private: &[u8]) -> Vec<u8> {
+        let compression = el(CONTENT_COMPRESSION, &el(CONTENT_COMP_ALGO, &[algo]));
+        let encoding = [el(CONTENT_ENCODING_SCOPE, &[scope]), compression].concat();
+        [
+            el(TRACK_NUMBER, &[1]),
+            el(TRACK_TYPE, &[17]),
+            el(CODEC_ID, b"S_TEXT/UTF8"),
+            el(CODEC_PRIVATE, private),
+            el(CONTENT_ENCODINGS, &el(CONTENT_ENCODING, &encoding)),
+        ]
+        .concat()
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+    }
+
+    #[test]
+    fn zlib_frames_and_codec_private_are_inflated() -> Result<()> {
+        let header = b"[Script Info]\nTitle: test\n";
+        let track = parse_track_entry(&zlib_track(3, 0, &zlib(header)))?
+            .ok_or_else(|| DemuxError::invalid(FMT, "no track"))?;
+        assert_eq!(track.encoding, ContentEncoding::Zlib);
+        assert_eq!(track.codec.extra_data.as_deref(), Some(&header[..]));
+        let line = "Hello, world! Hello, world!".as_bytes();
+        assert_eq!(track.encoding.decode(&zlib(line))?, line);
+        assert!(track.encoding.decode(b"not zlib").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn encoding_scope_decides_what_is_compressed() -> Result<()> {
+        // Scope 2: only the CodecPrivate is compressed, frames are plain.
+        let track = parse_track_entry(&zlib_track(2, 0, &zlib(b"private")))?
+            .ok_or_else(|| DemuxError::invalid(FMT, "no track"))?;
+        assert_eq!(track.encoding, ContentEncoding::None);
+        assert_eq!(track.codec.extra_data.as_deref(), Some(&b"private"[..]));
+        // Scope 1: the CodecPrivate is stored as is.
+        let track = parse_track_entry(&zlib_track(1, 0, b"plain"))?
+            .ok_or_else(|| DemuxError::invalid(FMT, "no track"))?;
+        assert_eq!(track.codec.extra_data.as_deref(), Some(&b"plain"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_compression_fails_on_frames_not_on_open() -> Result<()> {
+        let track = parse_track_entry(&zlib_track(3, 2, b"lzo data"))?
+            .ok_or_else(|| DemuxError::invalid(FMT, "no track"))?;
+        assert_eq!(
+            track.encoding,
+            ContentEncoding::Unsupported("LZO compression".to_owned())
+        );
+        assert_eq!(track.codec.extra_data, None);
+        assert!(track.encoding.decode(b"frame").is_err());
+        Ok(())
     }
 }

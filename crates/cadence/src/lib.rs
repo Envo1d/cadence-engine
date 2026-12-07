@@ -28,9 +28,9 @@ pub use engine_codec::{BackendKind, HardwarePolicy, Registry};
 pub use engine_core::{Rational, Rotation, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
-    AudioMode, Cue, DecoderInfo, HAlign, Placement, PlayerConfig, PlayerError, PlayerEvent,
-    PlayerState, PlayerStats, Rgba, Source, Span, SpanStyle, SubtitleSource, SubtitleTrack, Text,
-    TrackId, VAlign, Waker,
+    AudioMode, Cue, DecoderInfo, HAlign, Picture, PictureKind, Placement, PlayerConfig,
+    PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, Source, Span, SpanStyle,
+    SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
