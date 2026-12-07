@@ -580,14 +580,15 @@ fn play(file: &str, audio: Option<&Audio>, seek: Option<Duration>) -> Result<Run
             hardware: HardwarePolicy::Disable,
             ..DecoderOptions::default()
         },
-        audio: Some(Box::new(MemorySink {
-            rate,
-            channels,
-            state: Arc::clone(&state),
-        })),
         ..PipelineConfig::default()
     };
-    let p = Pipeline::open(&Source::from(fixture(file)), config).map_err(|e| e.to_string())?;
+    let sink = MemorySink {
+        rate,
+        channels,
+        state: Arc::clone(&state),
+    };
+    let p = Pipeline::open(&Source::from(fixture(file)), config, Some(Box::new(sink)))
+        .map_err(|e| e.to_string())?;
     if let Some(t) = seek {
         p.seek(t);
     }

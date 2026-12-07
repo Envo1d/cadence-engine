@@ -164,6 +164,14 @@ impl Renderer {
         self.seen_gen = generation;
         let mark = c.flush_mark.load(Ordering::Relaxed);
         let base_ns = c.flush_base_ns.load(Ordering::Relaxed);
+        if c.reset_speed.swap(false, Ordering::Relaxed) {
+            // A new user: forget the last speed and any change still on its
+            // way, and acknowledge it so the new writer may change speed.
+            self.speed = Speed::ONE;
+            self.pending_speed = None;
+            self.seen_speed_gen = c.speed_gen.load(Ordering::Acquire);
+            c.speed_ack.store(self.seen_speed_gen, Ordering::Release);
+        }
         self.consumer.skip_to(mark);
         self.clock
             .reset(Timestamp::new(base_ns, Rational::NANOSECOND));
@@ -320,6 +328,40 @@ mod tests {
         assert_eq!(out, [0.2; 4]);
         let pos = r.clock.position_at(t0 + Duration::from_secs(1));
         assert!((pos.as_secs_f64() - 0.001).abs() < 1e-6, "{pos:?}");
+    }
+
+    #[test]
+    fn a_reset_flush_drops_the_speed_and_any_pending_change() {
+        let mut r = rig();
+        // The previous user played at 2x and left a 0.5x change pending.
+        r.control
+            .speed_bits
+            .store(Speed::new(2.0).to_bits(), Ordering::Relaxed);
+        r.control.speed_gen.store(1, Ordering::Release);
+        r.producer.push(&[0.1; 4]);
+        let mut out = [0.0f32; 4];
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        r.control
+            .speed_mark
+            .store(r.producer.written() + 4, Ordering::Relaxed);
+        r.control
+            .speed_bits
+            .store(Speed::new(0.5).to_bits(), Ordering::Relaxed);
+        r.control.speed_gen.store(2, Ordering::Release);
+        // What `AudioOutput::open_reusable` publishes for the next user.
+        r.control.reset_speed.store(true, Ordering::Relaxed);
+        r.control
+            .flush_mark
+            .store(r.producer.written(), Ordering::Relaxed);
+        r.control.flush_gen.fetch_add(1, Ordering::Release);
+        r.producer.push(&[0.2; 8]);
+        let t0 = Instant::now();
+        let mut out = [0.0f32; 8];
+        r.renderer.render(&mut out, t0, Duration::ZERO);
+        assert_eq!(r.control.speed_ack.load(Ordering::Acquire), 2);
+        // 4 frames at 1x: 4 ms of media at 1 kHz.
+        let pos = r.clock.position_at(t0 + Duration::from_secs(1));
+        assert!((pos.as_secs_f64() - 0.004).abs() < 1e-6, "{pos:?}");
     }
 
     #[test]

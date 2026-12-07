@@ -329,7 +329,7 @@ impl Converter {
         max: (u32, u32),
         keep_last: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let gpu = platform_windows::GpuContext::new()?;
+        let gpu = platform_windows::GpuContext::shared()?;
         platform_windows::register_with_gpu(registry, &gpu);
         Ok(Self {
             inner: video_renderer::d3d11::FrameConverter::new(&gpu)?,

@@ -31,6 +31,7 @@ pub use engine_player::{
     AudioMode, Cue, DecoderInfo, HAlign, Picture, PictureKind, Placement, PlayerConfig,
     PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, Source, Span, SpanStyle,
     SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker,
+    release_audio_device,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
@@ -74,34 +75,51 @@ impl Player {
     /// decoding allowed, hardware decoders share one GPU device and frames
     /// stay on it. When it is off, or no GPU device can be created, frames
     /// arrive in system memory.
+    ///
+    /// The GPU device is the process-wide one (`GpuContext::shared` on
+    /// Windows), created on the first open of a file with video and
+    /// reused by every later open; the audio device is opened only for a
+    /// file with sound, while the decoders open.
     pub fn open_with(source: impl Into<Source>, config: PlayerConfig) -> Result<Self, PlayerError> {
-        let mut registry = Registry::with_builtin();
-        // Pure-Rust software decoders rank before the platform's software
-        // decoders; hardware decoders are still tried first.
-        codec_av1::register(&mut registry);
-        codec_vp9::register(&mut registry);
-        codec_vp8::register(&mut registry);
-        codec_prores::register(&mut registry);
+        let probe = engine_player::Probe::open(&source.into())?;
         #[cfg(windows)]
-        let gpu = if config.gpu_frames && config.hardware != HardwarePolicy::Disable {
-            platform_windows::GpuContext::new().ok()
-        } else {
-            None
+        let want_gpu = config.gpu_frames
+            && config.hardware != HardwarePolicy::Disable
+            && probe.video_stream().is_some();
+        #[cfg(windows)]
+        let mut gpu = None;
+        // Runs while the audio device opens on another thread, so creating
+        // the GPU device (tens of milliseconds the first time) overlaps it.
+        let registry = || {
+            let mut registry = Registry::with_builtin();
+            // Pure-Rust software decoders rank before the platform's
+            // software decoders; hardware decoders are still tried first.
+            codec_av1::register(&mut registry);
+            codec_vp9::register(&mut registry);
+            codec_vp8::register(&mut registry);
+            codec_prores::register(&mut registry);
+            #[cfg(windows)]
+            {
+                gpu = want_gpu
+                    .then(|| platform_windows::GpuContext::shared().ok())
+                    .flatten();
+                match &gpu {
+                    Some(gpu) => platform_windows::register_with_gpu(&mut registry, gpu),
+                    None => platform_windows::register(&mut registry),
+                }
+            }
+            #[cfg(not(windows))]
+            platform_windows::register(&mut registry);
+            // After the platform: Media Foundation keeps the H.264 it
+            // decodes (mature, and hardware where available); oxideav-h264
+            // takes what it refuses (High 10, 4:2:2, 4:4:4), and everything
+            // elsewhere.
+            codec_h264::register(&mut registry);
+            registry
         };
-        #[cfg(windows)]
-        match &gpu {
-            Some(gpu) => platform_windows::register_with_gpu(&mut registry, gpu),
-            None => platform_windows::register(&mut registry),
-        }
-        #[cfg(not(windows))]
-        platform_windows::register(&mut registry);
-        // After the platform: Media Foundation keeps the H.264 it decodes
-        // (mature, and hardware where available); oxideav-h264 takes what
-        // it refuses (High 10, 4:2:2, 4:4:4), and everything elsewhere.
-        codec_h264::register(&mut registry);
-
+        let inner = engine_player::Player::open_probed(probe, config, registry)?;
         Ok(Self {
-            inner: engine_player::Player::open_with_registry(source, config, registry)?,
+            inner,
             #[cfg(windows)]
             gpu,
         })
@@ -191,7 +209,7 @@ impl FrameConverter {
             let gpu = player
                 .gpu()
                 .cloned()
-                .or_else(|| platform_windows::GpuContext::new().ok())
+                .or_else(|| platform_windows::GpuContext::shared().ok())
                 .and_then(|g| video_renderer::d3d11::FrameConverter::new(&g).ok());
             Self { gpu }
         }

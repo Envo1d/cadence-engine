@@ -44,8 +44,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use engine_audio::AudioSink;
-use engine_codec::{BackendKind, DecoderOptions, Registry};
+use engine_codec::{AudioDecoder, BackendKind, DecoderOptions, Opened, Registry, VideoDecoder};
 use engine_core::{Rational, Speed, Timestamp};
+use engine_demux::Demuxer;
 use engine_io::Source;
 use engine_media::{MediaType, StreamInfo, Tags};
 use engine_subtitle::{CueStore, SidecarFile, SubtitleError};
@@ -71,8 +72,9 @@ pub struct PipelineConfig {
     pub registry: Registry,
     /// How decoders are chosen (hardware policy) and configured (threads).
     pub decoder: DecoderOptions,
-    /// Where decoded audio goes. `None` ignores the audio stream.
-    pub audio: Option<Box<dyn AudioSink>>,
+    /// Decode audio. `false` ignores the audio stream. Audio plays only
+    /// when a sink is given too ([`Prepared::start`]).
+    pub audio: bool,
     /// Decode video. `false` ignores the video stream.
     pub video: bool,
     /// Decoded frames buffered ahead of presentation. GPU frames hold a
@@ -87,7 +89,7 @@ impl Default for PipelineConfig {
         Self {
             registry: Registry::with_builtin(),
             decoder: DecoderOptions::default(),
-            audio: None,
+            audio: true,
             video: true,
             frame_queue: 4,
             packet_queue: 128,
@@ -222,20 +224,80 @@ impl std::fmt::Debug for Pipeline {
     }
 }
 
-impl Pipeline {
-    /// Opens `source`, picks the first (or default) audio and video stream,
-    /// opens decoders and starts the threads. Decoding begins immediately
-    /// and runs until the queues are full.
-    pub fn open(source: &Source, config: PipelineConfig) -> Result<Self, PipelineError> {
+/// A file opened and its streams found, before any decoder is opened: the
+/// first step of [`Pipeline::open`], separate so that the caller can set
+/// up the rest from what the file holds (open an audio device only for a
+/// file with sound, a GPU device only for one with video).
+///
+/// [`prepare`](Self::prepare) opens the decoders, [`Prepared::start`] the
+/// threads. Between the two the caller can do other slow work, such as
+/// opening the audio device on another thread while the decoders open.
+pub struct Probe {
+    source: Source,
+    demuxer: Box<dyn Demuxer>,
+    streams: Vec<StreamInfo>,
+    audio: Option<StreamInfo>,
+    video: Option<StreamInfo>,
+    duration: Option<Duration>,
+    tags: Tags,
+}
+
+impl std::fmt::Debug for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Probe")
+            .field("audio", &self.audio)
+            .field("video", &self.video)
+            .field("duration", &self.duration)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Probe {
+    /// Opens `source` and reads its headers. Picks the first (or default)
+    /// audio and video stream.
+    pub fn open(source: &Source) -> Result<Self, PipelineError> {
         let demuxer = engine_demux::open_source(source)?;
-        let duration = demuxer.duration();
-        let tags = demuxer.tags().clone();
         let streams = demuxer.streams().to_vec();
         let pick = |media: MediaType| {
             let mut of_type = streams.iter().filter(|s| s.media_type == media);
             let first = of_type.clone().next().cloned();
             of_type.find(|s| s.is_default).cloned().or(first)
         };
+        Ok(Self {
+            source: source.clone(),
+            audio: pick(MediaType::Audio),
+            video: pick(MediaType::Video),
+            duration: demuxer.duration(),
+            tags: demuxer.tags().clone(),
+            streams,
+            demuxer,
+        })
+    }
+
+    /// What was opened.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// The audio stream that would be played, if the file has one.
+    pub fn audio_stream(&self) -> Option<&StreamInfo> {
+        self.audio.as_ref()
+    }
+
+    /// The video stream that would be played, if the file has one.
+    pub fn video_stream(&self) -> Option<&StreamInfo> {
+        self.video.as_ref()
+    }
+
+    /// Every stream of the file.
+    pub fn streams(&self) -> &[StreamInfo] {
+        &self.streams
+    }
+
+    /// Opens the decoders of the chosen streams (those `config` asks for).
+    /// A stream whose decoder fails to open is skipped with a
+    /// [`PipelineEvent::StreamSkipped`]; if no stream is left, this fails.
+    pub fn prepare(self, config: PipelineConfig) -> Result<Prepared, PipelineError> {
         let (tx, events) = mpsc::channel();
         let wake = Arc::new(Wake::default());
         let events_tx = Events {
@@ -245,12 +307,12 @@ impl Pipeline {
 
         let mut cues = CueStore::new();
         let (subtitle_tracks, subtitle_decoders) =
-            subtitles::open_streams(&streams, &mut cues, &events_tx);
+            subtitles::open_streams(&self.streams, &mut cues, &events_tx);
 
         let mut audio = None;
-        if let (Some(sink), Some(stream)) = (config.audio, pick(MediaType::Audio)) {
+        if let Some(stream) = self.audio.filter(|_| config.audio) {
             match config.registry.open_audio(&stream, &config.decoder) {
-                Ok(o) => audio = Some((stream, o, sink)),
+                Ok(o) => audio = Some((stream, o)),
                 Err(e) => {
                     let _ = events_tx.send(PipelineEvent::StreamSkipped {
                         media: MediaType::Audio,
@@ -260,7 +322,7 @@ impl Pipeline {
             }
         }
         let mut video = None;
-        if let Some(stream) = pick(MediaType::Video).filter(|_| config.video) {
+        if let Some(stream) = self.video.filter(|_| config.video) {
             match config.registry.open_video(&stream, &config.decoder) {
                 Ok(o) => video = Some((stream, o)),
                 Err(e) => {
@@ -271,14 +333,109 @@ impl Pipeline {
                 }
             }
         }
-        if audio.is_none() && video.is_none() {
-            let why: Vec<String> = events.try_iter().map(|e| format!("{e:?}")).collect();
-            return Err(PipelineError::NothingToPlay(if why.is_empty() {
-                "no audio or video stream".into()
-            } else {
-                why.join("; ")
-            }));
+        let prepared = Prepared {
+            demuxer: self.demuxer,
+            config,
+            events,
+            events_tx,
+            wake,
+            cues,
+            subtitle_tracks,
+            subtitle_decoders,
+            audio,
+            video,
+            duration: self.duration,
+            tags: self.tags,
+        };
+        prepared.check_playable(prepared.audio.is_some())?;
+        Ok(prepared)
+    }
+}
+
+type OpenedAudio = (StreamInfo, Opened<Box<dyn AudioDecoder>>);
+type OpenedVideo = (StreamInfo, Opened<Box<dyn VideoDecoder>>);
+
+/// A file with its decoders open, ready to [`start`](Self::start); see
+/// [`Probe`].
+pub struct Prepared {
+    demuxer: Box<dyn Demuxer>,
+    config: PipelineConfig,
+    events: mpsc::Receiver<PipelineEvent>,
+    events_tx: Events,
+    wake: Arc<Wake>,
+    cues: CueStore,
+    subtitle_tracks: Vec<SubtitleTrack>,
+    subtitle_decoders: subtitles::StreamDecoders,
+    audio: Option<OpenedAudio>,
+    video: Option<OpenedVideo>,
+    duration: Option<Duration>,
+    tags: Tags,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field(
+                "audio",
+                &self.audio.as_ref().map(|(s, o)| (s.index, o.backend)),
+            )
+            .field(
+                "video",
+                &self.video.as_ref().map(|(s, o)| (s.index, o.backend)),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Prepared {
+    /// The audio stream whose decoder is open, if any.
+    pub fn audio_stream(&self) -> Option<&StreamInfo> {
+        self.audio.as_ref().map(|(s, _)| s)
+    }
+
+    /// The video stream whose decoder is open, if any.
+    pub fn video_stream(&self) -> Option<&StreamInfo> {
+        self.video.as_ref().map(|(s, _)| s)
+    }
+
+    /// Fails with the reasons streams were skipped if nothing would play.
+    fn check_playable(&self, audio: bool) -> Result<(), PipelineError> {
+        if audio || self.video.is_some() {
+            return Ok(());
         }
+        let why: Vec<String> = self.events.try_iter().map(|e| format!("{e:?}")).collect();
+        Err(PipelineError::NothingToPlay(if why.is_empty() {
+            "no audio or video stream".into()
+        } else {
+            why.join("; ")
+        }))
+    }
+
+    /// Starts the threads; decoding begins immediately and runs until the
+    /// queues are full. Decoded audio goes to `audio`; without a sink the
+    /// audio stream is dropped (and the pipeline fails if that leaves
+    /// nothing to play).
+    pub fn start(self, audio: Option<Box<dyn AudioSink>>) -> Result<Pipeline, PipelineError> {
+        let has_audio = self.audio.is_some() && audio.is_some();
+        self.check_playable(has_audio)?;
+        let Self {
+            demuxer,
+            config,
+            events,
+            events_tx,
+            wake,
+            cues,
+            subtitle_tracks,
+            subtitle_decoders,
+            audio: audio_decoder,
+            video,
+            duration,
+            tags,
+        } = self;
+        let audio = match (audio_decoder, audio) {
+            (Some((stream, opened)), Some(sink)) => Some((stream, opened, sink)),
+            _ => None,
+        };
 
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -303,7 +460,7 @@ impl Pipeline {
             wake,
         });
         let (commands, command_rx) = mpsc::channel();
-        let mut pipeline = Self {
+        let mut pipeline = Pipeline {
             shared: Arc::clone(&shared),
             commands: Some(commands),
             events,
@@ -361,6 +518,22 @@ impl Pipeline {
         )?;
         pipeline.threads.push(t);
         Ok(pipeline)
+    }
+}
+
+impl Pipeline {
+    /// Opens `source`, picks the first (or default) audio and video stream,
+    /// opens decoders and starts the threads, all in one go: [`Probe::open`],
+    /// [`Probe::prepare`], [`Prepared::start`]. Decoding begins immediately
+    /// and runs until the queues are full. Decoded audio goes to `audio`;
+    /// `None` ignores the audio stream.
+    pub fn open(
+        source: &Source,
+        mut config: PipelineConfig,
+        audio: Option<Box<dyn AudioSink>>,
+    ) -> Result<Self, PipelineError> {
+        config.audio &= audio.is_some();
+        Probe::open(source)?.prepare(config)?.start(audio)
     }
 
     /// The file's metadata: title, artist, ... and embedded cover art.

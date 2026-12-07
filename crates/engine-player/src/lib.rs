@@ -55,11 +55,16 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
+/// Closes the audio device stream kept for the next player (see
+/// [`Player::open_probed`]), e.g. when the application stops playing for a
+/// while. The next open creates a new one.
+pub use audio_output::release_idle as release_audio_device;
 use audio_output::{AudioOutput, OutputConfig, OutputError};
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Rotation, Speed, Timestamp};
 use engine_media::{MediaType, StreamInfo};
 pub use engine_media::{Picture, PictureKind, TagKey, Tags};
+pub use engine_pipeline::Probe;
 use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
 use engine_subtitle::SubtitleError;
 use engine_sync::{AudioClock, SystemClock};
@@ -264,40 +269,78 @@ impl Player {
         config: PlayerConfig,
         registry: Registry,
     ) -> Result<Self, PlayerError> {
-        let source = source.into();
+        Self::open_probed(Probe::open(&source.into())?, config, || registry)
+    }
+
+    /// Like [`open_with_registry`](Self::open_with_registry), for a file
+    /// already opened with [`Probe::open`], so the decoders can be chosen
+    /// from its streams (as the `cadence` facade does: a GPU device only
+    /// for a file with video).
+    ///
+    /// The audio device is opened only if the file has an audio stream to
+    /// play, and on its own thread, while `registry` is built and the
+    /// decoders open on this one: the waits overlap. `registry` runs once,
+    /// on the calling thread.
+    ///
+    /// The device stream of the previous player is reused when it was
+    /// opened with the same device and buffer settings and still works
+    /// (`AudioOutput::open_reusable`); [`release_audio_device`] closes the
+    /// one kept while no player is open.
+    pub fn open_probed(
+        probe: Probe,
+        config: PlayerConfig,
+        registry: impl FnOnce() -> Registry,
+    ) -> Result<Self, PlayerError> {
+        let source = probe.source().clone();
         let mut events = VecDeque::new();
         let device = match &config.audio {
             AudioMode::Default => Some(None),
             AudioMode::Device(name) => Some(Some(name.clone())),
             AudioMode::Disabled => None,
-        };
-        let mut output = None;
-        let mut sink = None;
-        if let Some(device) = device {
-            match AudioOutput::open(&OutputConfig {
-                device,
-                buffer: config.audio_buffer,
-            }) {
-                Ok((o, w)) => {
-                    output = Some(o);
-                    sink = Some(Box::new(w) as Box<dyn engine_audio::AudioSink>);
-                }
-                Err(e) => events.push_back(PlayerEvent::Warning(format!(
-                    "no audio output, playing without sound: {e}"
-                ))),
-            }
         }
-        let mut pipeline = Pipeline::open(
-            &source,
-            PipelineConfig {
-                registry,
+        .filter(|_| probe.audio_stream().is_some())
+        .map(|device| OutputConfig {
+            device,
+            buffer: config.audio_buffer,
+        });
+        let (prepared, opened) = std::thread::scope(|scope| {
+            let audio = device.as_ref().map(|device| {
+                std::thread::Builder::new()
+                    .name("cadence-audio-open".into())
+                    .spawn_scoped(scope, || AudioOutput::open_reusable(device))
+                    .map_err(|_| device)
+            });
+            let prepared = probe.prepare(PipelineConfig {
+                registry: registry(),
                 decoder: config.decoder_options(),
-                audio: sink,
+                audio: device.is_some(),
                 video: true,
                 frame_queue: config.frame_queue,
                 packet_queue: config.packet_queue,
-            },
-        )?;
+            });
+            let opened = audio.map(|audio| match audio {
+                Ok(thread) => thread.join().unwrap_or_else(|_| {
+                    Err(OutputError::Backend("opening the device panicked".into()))
+                }),
+                // No thread to spare: open it here, after the decoders.
+                Err(device) => AudioOutput::open_reusable(device),
+            });
+            (prepared, opened)
+        });
+        let prepared = prepared?;
+        let mut output = None;
+        let mut sink = None;
+        match opened {
+            Some(Ok((o, w))) => {
+                output = Some(o);
+                sink = Some(Box::new(w) as Box<dyn engine_audio::AudioSink>);
+            }
+            Some(Err(e)) => events.push_back(PlayerEvent::Warning(format!(
+                "no audio output, playing without sound: {e}"
+            ))),
+            None => {}
+        }
+        let mut pipeline = prepared.start(sink)?;
         if pipeline.audio_stream().is_none() {
             // No audio to play: the device would only play silence.
             output = None;

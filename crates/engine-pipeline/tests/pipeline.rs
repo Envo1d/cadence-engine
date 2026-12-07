@@ -12,7 +12,7 @@ use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoD
 use engine_core::{Rational, Speed, Timestamp};
 use engine_io::Source;
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_pipeline::{Pipeline, PipelineConfig};
+use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, Probe};
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
 fn fixture(name: &str) -> PathBuf {
@@ -153,13 +153,13 @@ fn open(name: &str, accept: bool) -> (Pipeline, Arc<Mutex<SinkState>>) {
     registry.register(FakeBackend);
     let config = PipelineConfig {
         registry,
-        audio: Some(Box::new(MemorySink {
-            state: Arc::clone(&state),
-            accept,
-        })),
         ..PipelineConfig::default()
     };
-    match Pipeline::open(&Source::from(fixture(name)), config) {
+    let sink = MemorySink {
+        state: Arc::clone(&state),
+        accept,
+    };
+    match Pipeline::open(&Source::from(fixture(name)), config, Some(Box::new(sink))) {
         Ok(p) => (p, state),
         Err(e) => panic!("{name}: {e}"),
     }
@@ -338,4 +338,43 @@ fn waker_coalesces_until_rearmed() {
     while p.take_next_frame().is_some() {}
     wait(|| count.load(Ordering::SeqCst) == 2);
     p.set_waker(None);
+}
+
+// ---- probe, prepare, start ------------------------------------------------
+
+#[test]
+fn probe_reports_streams_before_any_decoder_opens() {
+    let source = Source::from(fixture("sine.flac"));
+    let probe = Probe::open(&source).unwrap_or_else(|e| panic!("{e}"));
+    assert!(probe.audio_stream().is_some());
+    assert!(probe.video_stream().is_none());
+    assert_eq!(probe.source(), &source);
+}
+
+#[test]
+fn prepared_audio_without_a_sink_is_dropped() {
+    let probe =
+        Probe::open(&Source::from(fixture("h264-aac.mp4"))).unwrap_or_else(|e| panic!("{e}"));
+    let mut registry = Registry::with_builtin();
+    registry.register(FakeBackend);
+    let config = PipelineConfig {
+        registry,
+        ..PipelineConfig::default()
+    };
+    let prepared = probe.prepare(config).unwrap_or_else(|e| panic!("{e}"));
+    assert!(prepared.audio_stream().is_some());
+    let pipeline = prepared.start(None).unwrap_or_else(|e| panic!("{e}"));
+    assert!(pipeline.audio_stream().is_none());
+    assert!(pipeline.video_stream().is_some());
+}
+
+#[test]
+fn audio_only_file_without_a_sink_has_nothing_to_play() {
+    let prepared = Probe::open(&Source::from(fixture("sine.flac")))
+        .and_then(|p| p.prepare(PipelineConfig::default()))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(
+        prepared.start(None),
+        Err(PipelineError::NothingToPlay(_))
+    ));
 }

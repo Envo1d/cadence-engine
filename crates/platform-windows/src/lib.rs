@@ -18,9 +18,9 @@
 //!
 //! Two ways to register them:
 //!
-//! * [`register`]: each hardware decoder gets a private D3D11 device and
-//!   frames are read back into system memory (`FrameData::Cpu`). Simple;
-//!   used by tools that inspect pixels.
+//! * [`register`]: hardware decoders decode on the process-wide device
+//!   ([`GpuContext::shared`]) and frames are read back into system memory
+//!   (`FrameData::Cpu`). Simple; used by tools that inspect pixels.
 //! * [`register_with_gpu`]: hardware decoders decode into the application's
 //!   [`GpuContext`] and frames stay on the GPU as [`D3D11Surface`]s
 //!   (`FrameData::Gpu`), which a renderer on the same device presents

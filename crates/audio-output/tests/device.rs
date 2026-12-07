@@ -124,3 +124,47 @@ fn clock_never_moves_back_after_play() {
     assert!(worst < sample, "clock moved back by {:.3} ms", worst * 1e3);
     assert!(last > 0.2, "clock at {last} s after 400 ms");
 }
+
+#[test]
+fn a_reused_output_starts_like_a_new_one() {
+    let config = OutputConfig::default();
+    let (mut out, mut w) = match AudioOutput::open_reusable(&config) {
+        Ok(ow) => ow,
+        Err(e) => {
+            println!("SKIPPED: no usable audio output ({e})");
+            return;
+        }
+    };
+    let f = out.format();
+    let chunk = vec![0.0f32; f.sample_rate as usize * usize::from(f.channels) / 20];
+    assert!(w.write(&chunk) > 0);
+    out.set_volume(0.5);
+    assert!(out.play().is_ok());
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(w.set_speed(engine_core::Speed::new(2.0)));
+    // Left queued: the next user must not hear it.
+    w.write(&chunk);
+    drop(w);
+    drop(out);
+
+    let started = Instant::now();
+    let Ok((out, mut w)) = AudioOutput::open_reusable(&config) else {
+        panic!("reopen failed");
+    };
+    let reopen = started.elapsed();
+    println!("reopened in {reopen:?}");
+    assert!(!out.is_playing());
+    assert_eq!(out.volume(), 1.0);
+    assert_eq!(out.stats().underruns, 0);
+    assert_eq!(w.queued(), 0);
+    assert_eq!(w.free(), w.capacity());
+    assert!(out.clock().position().as_secs_f64().abs() < 1e-9);
+    // Speed 1 again: setting 1 is a no-op.
+    assert!(w.set_speed(engine_core::Speed::ONE));
+    // The whole buffer can be written before playing.
+    let full = vec![0.0f32; w.capacity()];
+    assert_eq!(w.write(&full), w.capacity());
+    drop(w);
+    drop(out);
+    audio_output::release_idle();
+}

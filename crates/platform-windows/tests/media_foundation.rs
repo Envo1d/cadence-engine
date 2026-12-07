@@ -375,3 +375,20 @@ fn gpu_decoding_continues_while_frames_are_held() {
         }
     }
 }
+
+#[test]
+fn shared_gpu_context_is_reused() {
+    let (a, b) = match (
+        platform_windows::GpuContext::shared(),
+        platform_windows::GpuContext::shared(),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("SKIPPED: no D3D11 device: {e}");
+            return;
+        }
+    };
+    use platform_windows::windows::core::Interface;
+    assert!(!a.is_lost());
+    assert_eq!(a.device().as_raw(), b.device().as_raw());
+}

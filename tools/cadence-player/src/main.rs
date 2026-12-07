@@ -163,7 +163,7 @@ mod app {
             // renderer still needs one (CPU frames are uploaded to it).
             let gpu = match player.gpu() {
                 Some(g) => g.clone(),
-                None => GpuContext::new().map_err(|e| e.to_string())?,
+                None => GpuContext::shared().map_err(|e| e.to_string())?,
             };
             let size = window.inner_size();
             let mut surface = WindowSurface::new(&gpu, &window, size.width, size.height)

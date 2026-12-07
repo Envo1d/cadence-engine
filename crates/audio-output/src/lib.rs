@@ -25,9 +25,9 @@
 
 mod render;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -57,7 +57,7 @@ impl From<cpal::Error> for OutputError {
 }
 
 /// How to open the output.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputConfig {
     /// Case-insensitive substring of the device name; `None` for the system default.
     pub device: Option<String>,
@@ -118,6 +118,9 @@ pub(crate) struct Control {
     pub(crate) drained: AtomicBool,
     pub(crate) callbacks: AtomicU64,
     pub(crate) underruns: AtomicU64,
+    /// Set with a flush when an idle output is handed to a new player: the
+    /// callback also forgets the last speed and any pending change.
+    pub(crate) reset_speed: AtomicBool,
 }
 
 impl Control {
@@ -135,7 +138,24 @@ impl Control {
             drained: AtomicBool::new(false),
             callbacks: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            reset_speed: AtomicBool::new(false),
         }
+    }
+}
+
+/// The output [`AudioOutput::open_reusable`] left behind, if any.
+static IDLE: Mutex<Option<AudioOutput>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Closes the idle output kept by [`AudioOutput::open_reusable`], if any,
+/// releasing the device until the next open.
+pub fn release_idle() {
+    let idle = lock(&IDLE).take();
+    if let Some(mut idle) = idle {
+        idle.reusable = None;
     }
 }
 
@@ -152,7 +172,8 @@ pub fn list_devices() -> Result<Vec<String>, OutputError> {
 pub struct AudioOutput {
     // Declared first so it is dropped first: the callback (which owns the
     // ring consumer and the clock writer) stops before anything else goes.
-    stream: cpal::Stream,
+    // `None` only while dropping.
+    stream: Option<cpal::Stream>,
     control: Arc<Control>,
     clock: AudioClock,
     format: OutputFormat,
@@ -160,6 +181,16 @@ pub struct AudioOutput {
     host_name: &'static str,
     errors: mpsc::Receiver<cpal::Error>,
     playing: bool,
+    /// Where the writer leaves its ring producer when it is dropped.
+    returned: Arc<Mutex<Option<RingProducer>>>,
+    /// Most samples the writer queues (the configured buffer).
+    limit: usize,
+    /// What it was opened with; set for an output from
+    /// [`open_reusable`](Self::open_reusable), which is kept for reuse when
+    /// dropped.
+    reusable: Option<OutputConfig>,
+    /// The backend reported an error: never reuse this stream.
+    failed: AtomicBool,
 }
 
 impl std::fmt::Debug for AudioOutput {
@@ -203,7 +234,11 @@ impl AudioOutput {
             * f64::from(format.sample_rate)
             * f64::from(format.channels))
         .ceil() as usize;
-        let (producer, consumer) = sample_ring(ring_samples);
+        // Twice the buffer: after a flush the writer refills at once, while
+        // the discarded samples still occupy the ring until the callback
+        // skips them (on its next run, which while paused is only after
+        // `play`).
+        let (producer, consumer) = sample_ring(ring_samples.saturating_mul(2));
         let control = Arc::new(Control::new());
         let renderer = Renderer::new(consumer, writer, Arc::clone(&control), format.channels);
         let (err_tx, errors) = mpsc::channel();
@@ -229,16 +264,8 @@ impl AudioOutput {
         // device (and how long a speed change takes to be heard).
         let channels = usize::from(format.channels.max(1));
         let limit = (ring_samples.div_ceil(channels) * channels).min(producer.capacity());
-        let writer = AudioWriter {
-            producer,
-            limit,
-            control: Arc::clone(&control),
-            clock: clock.clone(),
-            format,
-            speed: Speed::ONE,
-        };
         let output = Self {
-            stream,
+            stream: Some(stream),
             control,
             clock,
             format,
@@ -246,8 +273,77 @@ impl AudioOutput {
             host_name: host.id().name(),
             errors,
             playing: false,
+            returned: Arc::new(Mutex::new(None)),
+            limit,
+            reusable: None,
+            failed: AtomicBool::new(false),
         };
+        let writer = output.writer(producer);
         Ok((output, writer))
+    }
+
+    /// Like [`open`](Self::open), but takes the output a previous
+    /// `open_reusable` left behind when it was dropped, if it was opened with
+    /// the same configuration and is still usable, and leaves this one
+    /// behind in turn. Building a device stream costs about 10 ms (WASAPI
+    /// activates and initialises an audio client); taking the idle one,
+    /// well under one.
+    ///
+    /// The idle output is the same paused stream, rewound: queued samples
+    /// discarded, clock held at zero, speed 1, volume 1, counters at zero.
+    /// It is kept only if its [`AudioWriter`] was dropped first and the
+    /// device reported no error (for the system default device, a change of
+    /// default device is such an error). One output is kept per process;
+    /// [`release_idle`] closes it.
+    pub fn open_reusable(config: &OutputConfig) -> Result<(Self, AudioWriter), OutputError> {
+        let idle = lock(&IDLE).take();
+        if let Some(mut idle) = idle {
+            if idle.reusable.as_ref() == Some(config) {
+                if let Some(reused) = idle.revive() {
+                    return Ok(reused);
+                }
+            } else {
+                idle.reusable = None;
+            }
+        }
+        let (mut output, writer) = Self::open(config)?;
+        output.reusable = Some(config.clone());
+        Ok((output, writer))
+    }
+
+    /// Rewinds an idle output for a new user; `None` if it cannot be used.
+    fn revive(mut self) -> Option<(Self, AudioWriter)> {
+        let producer = lock(&self.returned).take();
+        let Some(producer) = producer.filter(|_| self.errors.try_recv().is_err()) else {
+            // Close it rather than leave it behind again.
+            self.reusable = None;
+            return None;
+        };
+        let c = &*self.control;
+        c.volume_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        c.callbacks.store(0, Ordering::Relaxed);
+        c.underruns.store(0, Ordering::Relaxed);
+        c.speed_bits.store(Speed::ONE.to_bits(), Ordering::Relaxed);
+        // Published by the flush below (its generation store is Release).
+        c.reset_speed.store(true, Ordering::Relaxed);
+        let mut writer = self.writer(producer);
+        writer.flush(Timestamp::new(0, Rational::NANOSECOND));
+        self.playing = false;
+        Some((self, writer))
+    }
+
+    fn writer(&self, producer: RingProducer) -> AudioWriter {
+        let producer_written = producer.written();
+        AudioWriter {
+            producer: Some(producer),
+            limit: self.limit,
+            control: Arc::clone(&self.control),
+            clock: self.clock.clone(),
+            format: self.format,
+            speed: Speed::ONE,
+            flushed_at: producer_written,
+            returned: Arc::clone(&self.returned),
+        }
     }
 
     pub fn format(&self) -> OutputFormat {
@@ -276,7 +372,9 @@ impl AudioOutput {
         if !self.playing {
             // The clock stays held at the paused position until the first
             // callback reports real progress.
-            self.stream.play()?;
+            if let Some(s) = &self.stream {
+                s.play()?;
+            }
             self.playing = true;
         }
         Ok(())
@@ -284,7 +382,9 @@ impl AudioOutput {
 
     pub fn pause(&mut self) -> Result<(), OutputError> {
         if self.playing {
-            self.stream.pause()?;
+            if let Some(s) = &self.stream {
+                s.pause()?;
+            }
             self.clock.freeze(Instant::now());
             self.playing = false;
         }
@@ -324,14 +424,59 @@ impl AudioOutput {
     /// The next error reported by the backend since the last call, e.g. the
     /// device was unplugged. Playback cannot continue after most of them.
     pub fn poll_error(&self) -> Option<OutputError> {
-        self.errors.try_recv().ok().map(OutputError::from)
+        let error = self.errors.try_recv().ok().map(OutputError::from);
+        if error.is_some() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        error
+    }
+}
+
+impl Drop for AudioOutput {
+    fn drop(&mut self) {
+        let Some(config) = self.reusable.take() else {
+            return;
+        };
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        // Keep only a healthy stream whose writer is gone; otherwise it
+        // closes here.
+        if stream.pause().is_err()
+            || lock(&self.returned).is_none()
+            || self.failed.load(Ordering::Relaxed)
+            || self.errors.try_recv().is_ok()
+        {
+            return;
+        }
+        self.clock.freeze(Instant::now());
+        let idle = AudioOutput {
+            stream: Some(stream),
+            control: Arc::clone(&self.control),
+            clock: self.clock.clone(),
+            format: self.format,
+            device_name: std::mem::take(&mut self.device_name),
+            host_name: self.host_name,
+            errors: std::mem::replace(&mut self.errors, mpsc::channel().1),
+            playing: false,
+            returned: Arc::clone(&self.returned),
+            limit: self.limit,
+            reusable: Some(config),
+            failed: AtomicBool::new(false),
+        };
+        let previous = lock(&IDLE).replace(idle);
+        // Closed outside the lock, and not left behind again.
+        if let Some(mut previous) = previous {
+            previous.reusable = None;
+        }
     }
 }
 
 /// The writing half of an [`AudioOutput`]: a lock-free queue into the
 /// device callback. `Send`, so it can be moved to the decoding thread.
 pub struct AudioWriter {
-    producer: RingProducer,
+    // `None` only while dropping.
+    producer: Option<RingProducer>,
     /// Most samples queued at once: the configured buffer length.
     limit: usize,
     control: Arc<Control>,
@@ -339,6 +484,12 @@ pub struct AudioWriter {
     format: OutputFormat,
     /// The speed of the samples written last.
     speed: Speed,
+    /// Producer position at the last flush; samples before it no longer
+    /// count as queued.
+    flushed_at: usize,
+    /// Where the producer goes when this writer is dropped, so that a
+    /// reusable [`AudioOutput`] can hand it to its next writer.
+    returned: Arc<Mutex<Option<RingProducer>>>,
 }
 
 impl std::fmt::Debug for AudioWriter {
@@ -351,6 +502,20 @@ impl std::fmt::Debug for AudioWriter {
 }
 
 impl AudioWriter {
+    fn producer(&self) -> &RingProducer {
+        match &self.producer {
+            Some(p) => p,
+            None => unreachable!("producer taken before drop"),
+        }
+    }
+
+    fn producer_mut(&mut self) -> &mut RingProducer {
+        match &mut self.producer {
+            Some(p) => p,
+            None => unreachable!("producer taken before drop"),
+        }
+    }
+
     pub fn format(&self) -> OutputFormat {
         self.format
     }
@@ -359,17 +524,22 @@ impl AudioWriter {
     /// blocks; the caller decides whether to wait and retry.
     pub fn write(&mut self, samples: &[f32]) -> usize {
         let n = samples.len().min(self.free());
-        self.producer.push(&samples[..n])
+        self.producer_mut().push(&samples[..n])
     }
 
     /// Samples that [`write`](Self::write) would accept now.
     pub fn free(&self) -> usize {
-        self.limit.saturating_sub(self.queued())
+        self.limit
+            .saturating_sub(self.queued())
+            .min(self.producer().free())
     }
 
-    /// Samples queued in the ring (not yet handed to the device).
+    /// Samples queued to play (not yet handed to the device), not counting
+    /// those a [`flush`](Self::flush) discarded that the callback has not
+    /// skipped yet.
     pub fn queued(&self) -> usize {
-        self.producer.capacity() - self.producer.free()
+        let p = self.producer();
+        (p.capacity() - p.free()).min(p.written().wrapping_sub(self.flushed_at))
     }
 
     /// Most samples queued at once: the configured buffer length.
@@ -386,8 +556,8 @@ impl AudioWriter {
         // not be able to happen before it.
         self.clock.hold(position);
         let c = &*self.control;
-        c.flush_mark
-            .store(self.producer.written(), Ordering::Relaxed);
+        self.flushed_at = self.producer().written();
+        c.flush_mark.store(self.flushed_at, Ordering::Relaxed);
         c.flush_base_ns.store(
             position.rescale(Rational::NANOSECOND).ticks,
             Ordering::Relaxed,
@@ -412,7 +582,7 @@ impl AudioWriter {
             return false;
         }
         c.speed_mark
-            .store(self.producer.written(), Ordering::Relaxed);
+            .store(self.producer().written(), Ordering::Relaxed);
         c.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
         // Release publishes mark and speed together with the generation.
         c.speed_gen.store(generation + 1, Ordering::Release);
@@ -431,6 +601,14 @@ impl AudioWriter {
     /// [`AudioClock::latency`] later.
     pub fn is_drained(&self) -> bool {
         self.control.ended.load(Ordering::Acquire) && self.queued() == 0
+    }
+}
+
+impl Drop for AudioWriter {
+    fn drop(&mut self) {
+        if let Some(p) = self.producer.take() {
+            *lock(&self.returned) = Some(p);
+        }
     }
 }
 

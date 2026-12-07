@@ -5,10 +5,11 @@
 //! [`GpuContext`] is that device plus the Media Foundation device manager
 //! the decoder needs to use it. The application creates one context, hands
 //! it to [`crate::register_with_gpu`] for decoding and to its renderer for
-//! presentation.
+//! presentation. [`GpuContext::shared`] is that one context for the whole
+//! process, reused by every open.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use engine_video::{GpuSurface, Plane};
 use windows::Win32::Foundation::{E_POINTER, HMODULE};
@@ -99,6 +100,36 @@ impl GpuContext {
             manager
         };
         Ok(Self { device, manager })
+    }
+
+    /// The process-wide device: created on the first call and handed out
+    /// (cloned) to every later caller, so opening a file does not pay for a
+    /// new device each time (tens of milliseconds). If the device was lost
+    /// (removed or reset: driver update or crash, GPU unplugged), a new one
+    /// replaces it; holders of the old one keep it until they drop it,
+    /// their decoders fail and fall back as they would anyway.
+    ///
+    /// The device lives until the process exits.
+    pub fn shared() -> windows::core::Result<Self> {
+        static SHARED: Mutex<Option<GpuContext>> = Mutex::new(None);
+        // Creating under the lock: two first opens at once make one device.
+        let mut slot = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ctx) = slot.as_ref()
+            && !ctx.is_lost()
+        {
+            return Ok(ctx.clone());
+        }
+        let ctx = Self::new()?;
+        *slot = Some(ctx.clone());
+        Ok(ctx)
+    }
+
+    /// `true` once the device is removed or reset
+    /// (`DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`, ...): every
+    /// call on it fails from then on and it must be replaced.
+    pub fn is_lost(&self) -> bool {
+        // SAFETY: plain query on a valid device.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     pub fn device(&self) -> &ID3D11Device {

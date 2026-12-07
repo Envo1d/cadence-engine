@@ -26,7 +26,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use engine_codec::bitstream::AnnexBConverter;
 use engine_codec::{
@@ -40,7 +40,9 @@ use engine_video::{
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
@@ -139,30 +141,30 @@ fn ensure_com() {
     });
 }
 
-/// Holds one `MFStartup` reference; `MFShutdown` runs on drop.
-struct MfRuntime;
-
-impl MfRuntime {
-    fn start() -> windows::core::Result<Self> {
-        // SAFETY: MFStartup is reference counted and has no preconditions
-        // beyond COM being initialised on this thread (`ensure_com`).
+/// Starts Media Foundation for the rest of the process, once.
+///
+/// It is never shut down: `MFShutdown` (when the last user's reference
+/// goes) throws away the platform's decoder registry cache, and the next
+/// `MFTEnumEx` then reads it from the registry again, about 20 ms for
+/// H.264 on every open.
+fn start_media_foundation() -> windows::core::Result<()> {
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*started {
+        // SAFETY: MFStartup has no preconditions beyond COM being
+        // initialised on this thread (`ensure_com`).
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)? };
-        Ok(Self)
+        *started = true;
     }
-}
-
-impl Drop for MfRuntime {
-    fn drop(&mut self) {
-        // SAFETY: balances the successful MFStartup in `start`.
-        let _ = unsafe { MFShutdown() };
-    }
+    Ok(())
 }
 
 /// Which D3D11 device a decoder uses.
 enum Device {
     /// Software decoding.
     None,
-    /// A private device; frames are read back to system memory.
+    /// The process-wide device ([`GpuContext::shared`]), but frames are
+    /// read back to system memory.
     Own,
     /// The application's device; frames stay on the GPU.
     Shared(GpuContext),
@@ -185,11 +187,11 @@ pub(crate) struct OutputLayout {
 
 struct MfVideoDecoder {
     // Field order is drop order: the transform must be released before the
-    // device it renders into, and everything before MFShutdown.
+    // device it renders into.
     transform: IMFTransform,
-    activate: IMFActivate,
+    /// `None` for a decoder created directly (see `find_decoder`).
+    activate: Option<IMFActivate>,
     _gpu: Option<GpuContext>,
-    _runtime: MfRuntime,
     /// Hand out D3D11 textures (copied into this pool) instead of copying
     /// to system memory.
     gpu_pool: Option<TexturePool>,
@@ -263,13 +265,13 @@ impl MfVideoDecoder {
                 DecodeError::InvalidData("video stream without dimensions".into())
             })?;
 
-        let runtime = MfRuntime::start().map_err(|e| mf_err(backend, "MFStartup", &e))?;
+        start_media_foundation().map_err(|e| mf_err(backend, "MFStartup", &e))?;
         let (transform, activate) = find_decoder(subtype, codec, backend)?;
 
         let (gpu, gpu_output) = match device {
             Device::None => (None, false),
             Device::Own => {
-                let ctx = GpuContext::new()
+                let ctx = GpuContext::shared()
                     .map_err(|e| mf_err(backend, "D3D11 device (no GPU video support?)", &e))?;
                 (Some(ctx), false)
             }
@@ -293,7 +295,6 @@ impl MfVideoDecoder {
             transform,
             activate,
             _gpu: gpu,
-            _runtime: runtime,
             gpu_pool,
             backend,
             converter,
@@ -847,13 +848,39 @@ impl Drop for MfVideoDecoder {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = self.activate.ShutdownObject();
+            if let Some(activate) = &self.activate {
+                let _ = activate.ShutdownObject();
+            }
         }
     }
 }
 
-/// Finds and instantiates the system's synchronous decoder MFT for `subtype`.
+/// Instantiates the decoder for `subtype`. The H.264 decoder that ships
+/// with Windows is created directly: enumerating decoders costs some 40 ms
+/// the first time in a process, and for H.264 it finds that one decoder
+/// anyway. Everything else (and H.264 if that fails) is enumerated:
+/// the system's synchronous decoder MFTs in their preferred order. The
+/// activation object is `None` for a decoder created directly.
 fn find_decoder(
+    subtype: GUID,
+    codec: &CodecId,
+    backend: &'static str,
+) -> Result<(IMFTransform, Option<IMFActivate>)> {
+    if subtype == MFVideoFormat_H264 {
+        // SAFETY: creates an in-process COM object; the result is owned.
+        let direct = unsafe {
+            CoCreateInstance::<_, IMFTransform>(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+        };
+        if let Ok(t) = direct {
+            return Ok((t, None));
+        }
+    }
+    let (t, activate) = enumerate_decoders(subtype, codec, backend)?;
+    Ok((t, Some(activate)))
+}
+
+/// Finds and instantiates the system's synchronous decoder MFT for `subtype`.
+fn enumerate_decoders(
     subtype: GUID,
     codec: &CodecId,
     backend: &'static str,
