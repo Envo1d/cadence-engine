@@ -17,16 +17,23 @@
 //!
 //! # Threading and COM
 //!
-//! MF objects are COM objects. Every thread that touches them must have COM
-//! initialised; we join the multithreaded apartment (MTA) lazily on each
-//! entry point. The Microsoft H.264/HEVC decoders are free-threaded but not
-//! re-entrant; `&mut self` on every decoder method guarantees exclusive use,
-//! which is what makes the `Send` implementation below sound.
+//! MF objects are COM objects, so every thread that touches them must be in
+//! a COM apartment. The engine never initialises COM on a thread: decoders
+//! open on the application's thread (`Player::open`), which may be a UI
+//! thread that has to become single-threaded later (`OleInitialize`, for
+//! drag and drop, fails with `RPC_E_CHANGED_MODE` on a thread that joined
+//! the multithreaded apartment). Instead [`ensure_com`] keeps the process's
+//! multithreaded apartment (MTA) alive with `CoIncrementMTAUsage`: a thread
+//! that has not initialised COM is then an implicit member of it, and a
+//! thread that has (STA or MTA) keeps its own choice; the Microsoft
+//! decoders work in either. The Microsoft H.264/HEVC decoders are
+//! free-threaded but not re-entrant; `&mut self` on every decoder method
+//! guarantees exclusive use, which is what makes the `Send` implementation
+//! below sound.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use engine_codec::bitstream::AnnexBConverter;
 use engine_codec::{
@@ -41,7 +48,7 @@ use engine_video::{
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
@@ -125,19 +132,24 @@ impl DecoderBackend for MfBackend {
     }
 }
 
-/// Joins the COM multithreaded apartment once per thread.
+/// Makes COM usable on this thread without changing its apartment.
+///
+/// The first call creates the process's multithreaded apartment and keeps
+/// it for the rest of the process (`CoIncrementMTAUsage`), so threads that
+/// have not initialised COM use it implicitly. A thread that has
+/// initialised COM keeps its apartment: the engine never calls
+/// `CoInitializeEx` on a thread it does not own, and needs it on none of
+/// its own.
 fn ensure_com() {
-    thread_local! {
-        static INITIALISED: Cell<bool> = const { Cell::new(false) };
-    }
-    INITIALISED.with(|done| {
-        if !done.get() {
-            // SAFETY: CoInitializeEx has no memory-safety preconditions. A
-            // failure (e.g. RPC_E_CHANGED_MODE because the thread is already
-            // in an STA) is tolerated: the MS decoders work in either model.
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            done.set(true);
-        }
+    static MTA: OnceLock<()> = OnceLock::new();
+    MTA.get_or_init(|| {
+        // SAFETY: CoIncrementMTAUsage has no memory-safety preconditions
+        // and leaves the calling thread's apartment alone. The cookie is
+        // never given to CoDecrementMTAUsage: the MTA lives as long as
+        // Media Foundation (see `start_media_foundation`). On failure (out
+        // of memory) a thread without COM gets CO_E_NOTINITIALIZED from the
+        // calls that follow, which surface as decoder errors.
+        let _ = unsafe { CoIncrementMTAUsage() };
     });
 }
 
@@ -151,16 +163,16 @@ fn start_media_foundation() -> windows::core::Result<()> {
     static STARTED: Mutex<bool> = Mutex::new(false);
     let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
     if !*started {
-        // SAFETY: MFStartup has no preconditions beyond COM being
-        // initialised on this thread (`ensure_com`).
+        // SAFETY: MFStartup has no preconditions beyond COM being usable
+        // on this thread (`ensure_com`, which every caller runs first).
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)? };
         *started = true;
     }
     Ok(())
 }
 
-/// Joins COM on this thread and starts Media Foundation ahead of the first
-/// decoder.
+/// Starts Media Foundation ahead of the first decoder. Leaves the calling
+/// thread's COM apartment alone.
 pub(crate) fn prewarm() -> windows::core::Result<()> {
     ensure_com();
     start_media_foundation()
@@ -220,7 +232,7 @@ struct MfVideoDecoder {
 
 // SAFETY: the decoder exclusively owns its COM objects (none are shared or
 // handed out), every method takes `&mut self`, and every entry point joins
-// the MTA first. The Microsoft decoder MFTs and D3D11 devices are
+// COM first (`ensure_com`). The Microsoft decoder MFTs and D3D11 devices are
 // free-threaded, so moving them to another thread between calls is allowed.
 unsafe impl Send for MfVideoDecoder {}
 

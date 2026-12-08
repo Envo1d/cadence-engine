@@ -46,9 +46,10 @@ use engine_codec::Registry;
 /// Starts Media Foundation for the process, so the first open does not pay
 /// for it. Safe to call more than once.
 ///
-/// Joins the COM multithreaded apartment on the calling thread (as every
-/// decoder thread does), so do not call it on a thread that must become
-/// single-threaded later, such as a UI thread before `OleInitialize`.
+/// Leaves the calling thread's COM apartment alone, so any thread may call
+/// it, a UI thread before `OleInitialize` included: the engine keeps the
+/// process's multithreaded apartment alive (`CoIncrementMTAUsage`) instead
+/// of initialising COM on threads.
 #[cfg(windows)]
 pub fn prewarm() -> windows::core::Result<()> {
     mf::prewarm()

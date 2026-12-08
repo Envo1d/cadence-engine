@@ -19,7 +19,7 @@ mod track;
 use std::io::SeekFrom;
 use std::time::Duration;
 
-use engine_core::Rational;
+use engine_core::{Rational, rescale};
 use engine_io::{MediaSource, ReadBytesExt};
 use engine_media::{ContainerFormat, MediaType, Packet, StreamInfo, Tags};
 
@@ -32,6 +32,32 @@ pub(crate) use self::track::{h264_profile, hevc_profile, prores_profile};
 /// The `moov` box is read whole. Real files keep it to a few MiB even for
 /// hours of video; this cap rejects corrupt sizes before allocating.
 const MAX_MOOV_SIZE: u64 = 256 * 1024 * 1024;
+
+/// How far (in decode time) one track may be read ahead of another before
+/// [`pick_next`] leaves file order. Well-interleaved files stay within
+/// about a second, so their reads remain sequential.
+const MAX_INTERLEAVE_SKEW_NS: i64 = 1_000_000_000;
+
+/// The next sample of one track, for [`pick_next`].
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    track: usize,
+    offset: u64,
+    dts_ns: i64,
+}
+
+/// Chooses the track to read from: among the tracks whose next sample is
+/// at most [`MAX_INTERLEAVE_SKEW_NS`] after the earliest next sample, the
+/// one stored first in the file. The earliest sample always qualifies, so
+/// no track falls further behind than the skew.
+fn pick_next(candidates: impl Iterator<Item = Candidate> + Clone) -> Option<usize> {
+    let earliest = candidates.clone().map(|c| c.dts_ns).min()?;
+    let limit = earliest.saturating_add(MAX_INTERLEAVE_SKEW_NS);
+    candidates
+        .filter(|c| c.dts_ns <= limit)
+        .min_by_key(|c| c.offset)
+        .map(|c| c.track)
+}
 
 pub(crate) struct Mp4Demuxer {
     source: Box<dyn MediaSource>,
@@ -215,19 +241,27 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>> {
-        // Serve samples in file order: pick the track whose next sample has
-        // the lowest byte offset. This matches the interleaving the muxer
-        // chose and keeps reads mostly sequential.
-        let next = self
+        // Serve samples in file order, as the muxer interleaved them, but
+        // never let one track run more than `MAX_INTERLEAVE_SKEW_NS` ahead of
+        // another: some files store long runs of one track (seconds of
+        // video, then the audio), and a player whose packet queues have a
+        // bounded size would otherwise starve the lagging track.
+        let candidates = self
             .tracks
             .iter()
             .zip(&self.cursors)
             .enumerate()
-            .filter_map(|(i, (t, &c))| t.samples.get(c).map(|s| (i, *s)))
-            .min_by_key(|(_, s)| s.offset);
-        let Some((ti, sample)) = next else {
+            .filter_map(|(i, (t, &c))| {
+                t.samples.get(c).map(|s| Candidate {
+                    track: i,
+                    offset: s.offset,
+                    dts_ns: rescale(s.dts, t.info.time_base, Rational::NANOSECOND),
+                })
+            });
+        let Some(ti) = pick_next(candidates) else {
             return Ok(None);
         };
+        let sample = self.tracks[ti].samples[self.cursors[ti]];
         self.cursors[ti] += 1;
 
         self.source.seek(SeekFrom::Start(sample.offset))?;

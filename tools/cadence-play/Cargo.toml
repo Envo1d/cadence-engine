@@ -1,7 +1,7 @@
 [package]
 name = "cadence-play"
 description = "Plays the audio of a local media file through cadence-engine's output path; a test bed for the clock, resampler and device output."
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

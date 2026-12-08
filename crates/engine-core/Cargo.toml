@@ -1,7 +1,7 @@
 [package]
 name = "engine-core"
 description = "Foundational types shared by every cadence-engine crate: rational time bases and timestamps."
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
