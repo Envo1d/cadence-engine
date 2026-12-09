@@ -447,6 +447,8 @@ fn parse_stsd(stsd: &[u8]) -> Result<SampleDescription> {
             | b"raw "
             | b"ulaw"
             | b"alaw"
+            | b"ipcm"
+            | b"fpcm"
     );
     if is_audio {
         return parse_audio_entry(entry, &kind, tag);
@@ -627,7 +629,11 @@ fn parse_audio_entry(entry: &[u8], kind: &FourCc, tag: String) -> Result<SampleD
     r.skip(4)?; // compression id, packet size
     let mut sample_rate = r.u32_be()? >> 16;
     let mut lpcm_flags = 0u32;
+    // `ipcm`/`fpcm` (ISO/IEC 23003-5) are ISO sample entries: version 1
+    // there (AudioSampleEntryV1) has no QuickTime extension fields.
+    let iso_pcm = matches!(kind, b"ipcm" | b"fpcm");
     match version {
+        _ if iso_pcm => {}
         1 => r.skip(16)?,
         2 => {
             r.skip(4)?; // sizeOfStructOnly
@@ -661,8 +667,15 @@ fn parse_audio_entry(entry: &[u8], kind: &FourCc, tag: String) -> Result<SampleD
         b"ulaw" => CodecId::Pcm(PcmEncoding::MuLaw),
         b"alaw" => CodecId::Pcm(PcmEncoding::ALaw),
         b"lpcm" => lpcm_codec(lpcm_flags, bits),
+        b"ipcm" | b"fpcm" => {
+            let pcmc = find(children, b"pcmC").ok().flatten();
+            iso_pcm_codec(kind, pcmc, bits)
+        }
         _ => CodecId::Unknown(tag.clone()),
     };
+    if iso_pcm && let Some(rate) = find(children, b"srat").ok().flatten().and_then(parse_srat) {
+        sample_rate = rate;
+    }
 
     let mut codec = CodecParameters::new(codec_id.clone());
     codec.codec_tag = Some(tag);
@@ -751,6 +764,43 @@ fn lpcm_codec(flags: u32, bits: u16) -> CodecId {
         _ => return CodecId::Unknown(format!("lpcm:{bits}bit")),
     };
     CodecId::Pcm(enc)
+}
+
+/// Maps an ISO/IEC 23003-5 `ipcm`/`fpcm` entry to a PCM layout. The `pcmC`
+/// box (a full box: format flags, bit 0 = little endian, then the sample
+/// size in bits) is authoritative; without one the entry's sample size is
+/// used and the data is taken as big-endian, the format's default.
+/// 8-bit `ipcm` is signed, which no [`PcmEncoding`] describes yet.
+fn iso_pcm_codec(kind: &FourCc, pcmc: Option<&[u8]>, entry_bits: u16) -> CodecId {
+    let (little_endian, bits) = match pcmc.map(|p| full_box(p).map(|(_, _, r)| r)) {
+        Some(Ok(mut r)) => match (r.u8(), r.u8()) {
+            (Ok(flags), Ok(bits)) => (flags & 1 != 0, u16::from(bits)),
+            _ => return CodecId::Unknown(fourcc_str(kind)),
+        },
+        Some(Err(_)) => return CodecId::Unknown(fourcc_str(kind)),
+        None => (false, entry_bits),
+    };
+    let enc = match (kind, little_endian, bits) {
+        (b"ipcm", true, 16) => PcmEncoding::S16Le,
+        (b"ipcm", false, 16) => PcmEncoding::S16Be,
+        (b"ipcm", true, 24) => PcmEncoding::S24Le,
+        (b"ipcm", false, 24) => PcmEncoding::S24Be,
+        (b"ipcm", true, 32) => PcmEncoding::S32Le,
+        (b"ipcm", false, 32) => PcmEncoding::S32Be,
+        (b"fpcm", true, 32) => PcmEncoding::F32Le,
+        (b"fpcm", false, 32) => PcmEncoding::F32Be,
+        (b"fpcm", true, 64) => PcmEncoding::F64Le,
+        (b"fpcm", false, 64) => PcmEncoding::F64Be,
+        _ => return CodecId::Unknown(format!("{}:{bits}bit", fourcc_str(kind))),
+    };
+    CodecId::Pcm(enc)
+}
+
+/// `srat` (ISO/IEC 14496-12 §12.2.4): the sample rate of an
+/// AudioSampleEntryV1, for rates the 16.16 entry field cannot hold.
+fn parse_srat(payload: &[u8]) -> Option<u32> {
+    let (_, _, mut r) = full_box(payload).ok()?;
+    r.u32_be().ok().filter(|&rate| rate > 0)
 }
 
 struct EsDescriptor {
@@ -1061,6 +1111,9 @@ fn build_samples(stbl: &[u8], desc: &SampleDescription, edit_shift: i64) -> Resu
     Ok(samples)
 }
 
+/// Most audio frames in one PCM packet: about 85 ms at 48 kHz.
+const PCM_PACKET_FRAMES: u64 = 4096;
+
 fn build_pcm_chunks(
     chunk_offsets: &[u64],
     stsc_runs: &[(u32, u32)],
@@ -1081,17 +1134,26 @@ fn build_pcm_chunks(
         if frames == 0 {
             break;
         }
-        let size = u32::try_from(frames * u64::from(frame_bytes))
-            .map_err(|_| DemuxError::invalid(FMT, "PCM chunk larger than 4 GiB"))?;
-        out.push(Sample {
-            offset: off,
-            size,
-            duration: frames as u32,
-            dts: ts + edit_shift,
-            pts: ts + edit_shift,
-            keyframe: true,
-        });
-        ts += frames as i64;
+        // A writer may put seconds of audio (or the whole track) in one
+        // chunk; split it so packets stay small and seeking stays precise.
+        let mut chunk_off = off;
+        let mut chunk_left = frames;
+        while chunk_left > 0 {
+            let n = chunk_left.min(PCM_PACKET_FRAMES);
+            let size = u32::try_from(n * u64::from(frame_bytes))
+                .map_err(|_| DemuxError::invalid(FMT, "PCM packet larger than 4 GiB"))?;
+            out.push(Sample {
+                offset: chunk_off,
+                size,
+                duration: n as u32,
+                dts: ts + edit_shift,
+                pts: ts + edit_shift,
+                keyframe: true,
+            });
+            chunk_off += u64::from(size);
+            ts += n as i64;
+            chunk_left -= n;
+        }
         frames_left -= frames;
     }
     Ok(out)
@@ -1111,6 +1173,66 @@ fn check_count(count: u64, available: usize, entry_size: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_pcm_layouts() {
+        // pcmC: version/flags, format_flags (bit 0 = little endian), bits.
+        let pcmc = |flags: u8, bits: u8| [0, 0, 0, 0, flags, bits];
+        let pcm = CodecId::Pcm;
+        assert_eq!(
+            iso_pcm_codec(b"ipcm", Some(&pcmc(1, 16)), 16),
+            pcm(PcmEncoding::S16Le)
+        );
+        assert_eq!(
+            iso_pcm_codec(b"ipcm", Some(&pcmc(0, 24)), 16),
+            pcm(PcmEncoding::S24Be)
+        );
+        assert_eq!(
+            iso_pcm_codec(b"ipcm", Some(&pcmc(1, 32)), 32),
+            pcm(PcmEncoding::S32Le)
+        );
+        assert_eq!(
+            iso_pcm_codec(b"fpcm", Some(&pcmc(1, 32)), 32),
+            pcm(PcmEncoding::F32Le)
+        );
+        assert_eq!(
+            iso_pcm_codec(b"fpcm", Some(&pcmc(0, 64)), 64),
+            pcm(PcmEncoding::F64Be)
+        );
+        // Without pcmC: the entry's sample size, big-endian.
+        assert_eq!(iso_pcm_codec(b"ipcm", None, 16), pcm(PcmEncoding::S16Be));
+        // Signed 8-bit, odd sizes and truncated boxes are not guessed at.
+        assert!(matches!(
+            iso_pcm_codec(b"ipcm", Some(&pcmc(1, 8)), 8),
+            CodecId::Unknown(_)
+        ));
+        assert!(matches!(
+            iso_pcm_codec(b"fpcm", Some(&pcmc(1, 16)), 16),
+            CodecId::Unknown(_)
+        ));
+        assert!(matches!(
+            iso_pcm_codec(b"ipcm", Some(&[0, 0, 0, 0, 1]), 16),
+            CodecId::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn large_pcm_chunks_are_split() {
+        // One chunk of 10000 stereo 16-bit frames, then one of 100.
+        let s = build_pcm_chunks(&[1000, 100_000], &[(1, 10_000), (2, 100)], 10_100, 4, 5)
+            .unwrap_or_default();
+        let got: Vec<_> = s.iter().map(|s| (s.offset, s.size, s.dts)).collect();
+        assert_eq!(
+            got,
+            [
+                (1000, 4096 * 4, 5),
+                (1000 + 4096 * 4, 4096 * 4, 4096 + 5),
+                (1000 + 8192 * 4, 1808 * 4, 8192 + 5),
+                (100_000, 400, 10_000 + 5),
+            ]
+        );
+        assert!(s.iter().all(|s| s.pts == s.dts && s.keyframe));
+    }
 
     #[test]
     fn language_decoding() {

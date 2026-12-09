@@ -200,6 +200,34 @@ fn check_seek(name: &str) {
 }
 
 #[test]
+fn mp4_ipcm() {
+    // FFmpeg stores PCM in MP4 as `ipcm` with one sample per audio frame
+    // (3200 here); the demuxer packs them per chunk instead.
+    let mut d = open("h264-ipcm.mp4");
+    let s = &d.streams()[1];
+    assert_eq!(s.media_type, MediaType::Audio);
+    assert_eq!(s.codec.codec, CodecId::Pcm(PcmEncoding::S16Le));
+    assert_eq!(
+        s.codec
+            .audio()
+            .map(|a| (a.sample_rate, a.channels, a.bits_per_sample)),
+        Some((8000, 2, Some(16)))
+    );
+    assert_close(s.duration_as(), 400);
+    let packets = read_all(&mut *d);
+    let audio = of_stream(&packets, 1);
+    assert!(audio.len() < 10, "{} audio packets", audio.len());
+    let bytes: usize = audio.iter().map(|p| p.data.len()).sum();
+    assert_eq!(bytes, 3200 * 4);
+    // Packets are contiguous on the audio timeline.
+    let mut next = 0;
+    for p in &audio {
+        assert_eq!(p.pts, Some(next));
+        next += p.data.len() as i64 / 4;
+    }
+}
+
+#[test]
 fn seek_mp4() {
     check_seek("h264-aac.mp4");
 }

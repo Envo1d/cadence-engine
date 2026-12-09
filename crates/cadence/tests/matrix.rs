@@ -221,6 +221,14 @@ fn matrix() -> Vec<Expect> {
             video: Some(video_25(0, C::H264)),
             audio: Some(audio(1, C::Aac, 44_100, 1, 44_100)),
         },
+        // ISO/IEC 23003-5 integer PCM (`ipcm` + `pcmC`), as FFmpeg writes
+        // PCM into MP4: one container sample per audio frame.
+        Expect {
+            file: "h264-ipcm.mp4",
+            container: F::Mp4,
+            video: Some(video(0, C::H264, (64, 48), 10, 0.0, 0.36)),
+            audio: Some(audio(1, pcm(PcmEncoding::S16Le), 8_000, 2, 3_200)),
+        },
         Expect {
             file: "h264-aac-live.mkv",
             container: F::Matroska,

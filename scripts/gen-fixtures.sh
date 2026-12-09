@@ -18,6 +18,11 @@ $FF -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=1" -ac 2 -c:a pcm_
 $FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libx264 -preset ultrafast -bf 2 -g 10 \
     -pix_fmt yuv420p -c:a aac -b:a 64k -shortest -metadata title="Fixture MP4" \
     -movflags +faststart h264-aac.mp4
+# H.264 + 16-bit stereo PCM in MP4: FFmpeg writes ISO/IEC 23003-5 `ipcm`
+# with a `pcmC` box and one container sample per audio frame.
+$FF -f lavfi -i "testsrc2=size=64x48:rate=25:duration=0.4" \
+    -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=0.4" -c:v libx264 -preset ultrafast \
+    -g 10 -pix_fmt yuv420p -c:a pcm_s16le -ac 2 -shortest h264-ipcm.mp4
 # HEVC + MP3 in Matroska.
 $FF -f lavfi -i "$SRC_V" -f lavfi -i "$SRC_A" -c:v libx265 -preset ultrafast \
     -x265-params log-level=error:keyint=10 -pix_fmt yuv420p -c:a libmp3lame -b:a 64k \

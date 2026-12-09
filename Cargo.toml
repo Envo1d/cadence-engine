@@ -30,9 +30,8 @@ members = [
 ]
 
 [workspace.package]
-# Release version of the engine as a whole. Crates do not inherit it: each
-# declares its own version (see docs/design-decisions/0022-crate-versioning.md).
-version = "0.2.0"
+# Release version of the engine as a whole
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
