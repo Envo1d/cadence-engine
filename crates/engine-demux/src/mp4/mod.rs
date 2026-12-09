@@ -211,14 +211,18 @@ impl Mp4Demuxer {
     }
 }
 
-/// MP4 has no "default track" flag that players honour consistently; treat
-/// the first track of each media type as the default.
+/// MP4 has no "default track" flag as such. Writers (FFmpeg, Apple) set the
+/// `tkhd` "enabled" flag on the track of each kind to play by default and
+/// clear it on its alternatives, so the first enabled track of each media
+/// type is the default; when none of a type is enabled, the first one.
 fn mark_defaults(tracks: &mut [Track]) {
     let mut seen = Vec::new();
-    for t in tracks {
-        if !seen.contains(&t.info.media_type) {
-            seen.push(t.info.media_type);
-            t.info.is_default = true;
+    for pass_enabled_only in [true, false] {
+        for t in tracks.iter_mut() {
+            if (t.enabled || !pass_enabled_only) && !seen.contains(&t.info.media_type) {
+                seen.push(t.info.media_type);
+                t.info.is_default = true;
+            }
         }
     }
 }
@@ -312,7 +316,15 @@ impl Demuxer for Mp4Demuxer {
             }
             let local = engine_core::rescale(anchor, anchor_tb, t.info.time_base);
             let at = t.samples.partition_point(|s| s.dts <= local);
-            self.cursors[i] = at.saturating_sub(1);
+            // Audio starts one packet earlier: decoders need the packet
+            // before the first one they play (AAC overlap, MP3 bit
+            // reservoir); the caller trims what is before the target.
+            let back = if t.info.media_type == MediaType::Audio {
+                2
+            } else {
+                1
+            };
+            self.cursors[i] = at.saturating_sub(back);
         }
         Ok(())
     }

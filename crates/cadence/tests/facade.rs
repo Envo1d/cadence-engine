@@ -318,3 +318,59 @@ fn prores_alpha_survives_conversion() {
     assert_eq!((a.iter().min(), a.iter().max()), (Some(&0), Some(&255)));
     assert!(a.iter().filter(|&&v| v != 0 && v != 255).count() > 100);
 }
+
+/// The audio track API reaches through the facade: listing, choosing by
+/// language at open, switching while playing.
+#[cfg(windows)]
+#[test]
+fn audio_tracks_switch_through_the_facade() {
+    use cadence::{AudioTrack, PipelineError, PlayerError, PlayerEvent};
+
+    let silent_player = Player::open_with(fixture("multi-audio.mp4"), silent());
+    let Ok(mut p) = silent_player else {
+        panic!("open failed");
+    };
+    let tracks: &[AudioTrack] = p.audio_tracks();
+    assert_eq!(
+        tracks.iter().map(|t| t.label()).collect::<Vec<_>>(),
+        [
+            "eng · English Stereo · AAC 2ch",
+            "rus · Russian Mono · AAC 1ch"
+        ]
+    );
+    assert!(matches!(
+        p.select_audio_track(2),
+        Err(PlayerError::Pipeline(PipelineError::NoAudio))
+    ));
+
+    let config = PlayerConfig {
+        audio_language: Some("rus".into()),
+        ..PlayerConfig::default()
+    };
+    let mut p = match Player::open_with(fixture("multi-audio.mkv"), config) {
+        Ok(p) => p,
+        Err(e) => panic!("{e}"),
+    };
+    if !p.has_audio_output() {
+        eprintln!("no audio device: skipped");
+        return;
+    }
+    assert_eq!(p.audio_track(), Some(2));
+    assert!(p.play().is_ok());
+    assert!(p.select_audio_track(1).is_ok());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut changed = Vec::new();
+    while p.state() != PlayerState::Ended {
+        assert!(Instant::now() < deadline, "did not end");
+        p.update();
+        changed.extend(
+            std::iter::from_fn(|| p.poll_event()).filter_map(|e| match e {
+                PlayerEvent::AudioTrackChanged(id) => Some(id),
+                _ => None,
+            }),
+        );
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert_eq!(changed, [1]);
+    assert_eq!(p.audio_track(), Some(1));
+}

@@ -11,8 +11,8 @@ use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoD
 use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_player::{
-    AudioMode, Player, PlayerConfig, PlayerEvent, PlayerState, START_TIMEOUT, Source,
-    SubtitleSource,
+    AudioMode, PipelineError, Player, PlayerConfig, PlayerError, PlayerEvent, PlayerState,
+    START_TIMEOUT, Source, SubtitleSource,
 };
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
@@ -873,4 +873,136 @@ fn audio_only_seek_starts_at_once() {
         "{:?}",
         start.elapsed()
     );
+}
+
+// ---- audio tracks ---------------------------------------------------------
+
+/// Opens with the default sound device; `None` (test skipped) on a machine
+/// without one.
+fn open_with_sound(name: &str, language: Option<&str>) -> Option<Player> {
+    let config = PlayerConfig {
+        audio_language: language.map(str::to_owned),
+        ..PlayerConfig::default()
+    };
+    let p = Player::open_with_registry(fixture(name), config, fake_registry())
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    if !p.has_audio_output() {
+        eprintln!("no audio device: skipped");
+        return None;
+    }
+    Some(p)
+}
+
+fn audio_track_events(p: &mut Player) -> Vec<usize> {
+    std::iter::from_fn(|| p.poll_event())
+        .filter_map(|e| match e {
+            PlayerEvent::AudioTrackChanged(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn audio_tracks_are_listed_without_sound_but_cannot_be_selected() {
+    let mut p = open("multi-audio.mkv");
+    let tracks: Vec<_> = p
+        .audio_tracks()
+        .iter()
+        .map(|t| (t.id, t.language.clone(), t.title.clone(), t.is_default))
+        .collect();
+    assert_eq!(
+        tracks,
+        [
+            (1, Some("eng".into()), Some("English Stereo".into()), true),
+            (2, Some("rus".into()), Some("Russian Mono".into()), false)
+        ]
+    );
+    assert_eq!(p.audio_track(), None);
+    assert!(matches!(
+        p.select_audio_track(2),
+        Err(PlayerError::Pipeline(PipelineError::NoAudio))
+    ));
+    assert!(audio_track_events(&mut p).is_empty());
+}
+
+#[test]
+fn default_or_preferred_language_track_plays_at_open() {
+    for name in ["multi-audio.mkv", "multi-audio.mp4"] {
+        let Some(p) = open_with_sound(name, None) else {
+            return;
+        };
+        assert_eq!(p.audio_track(), Some(1), "{name}");
+        let Some(p) = open_with_sound(name, Some("rus")) else {
+            return;
+        };
+        assert_eq!(p.audio_track(), Some(2), "{name}");
+        assert_eq!(
+            p.audio_stream().and_then(|s| s.language.as_deref()),
+            Some("rus")
+        );
+    }
+}
+
+#[test]
+fn selecting_an_audio_track_while_paused_keeps_position_and_picture() {
+    let Some(mut p) = open_with_sound("multi-audio.mp4", None) else {
+        return;
+    };
+    p.seek(Duration::from_millis(500));
+    run_until(&mut p, |p| (frame_secs(p) - 0.48).abs() < 1e-9);
+    audio_track_events(&mut p);
+    let shown = p.stats().frames_shown;
+    assert!(p.select_audio_track(2).is_ok());
+    assert_eq!(p.audio_track(), Some(2));
+    assert_eq!(p.state(), PlayerState::Paused);
+    assert_eq!(p.position(), Duration::from_millis(500));
+    // The picture at the position comes back, not an earlier one.
+    run_until(&mut p, |p| p.stats().frames_shown > shown);
+    assert!((frame_secs(&p) - 0.48).abs() < 1e-9, "{}", frame_secs(&p));
+    assert_eq!(p.position(), Duration::from_millis(500));
+    assert_eq!(audio_track_events(&mut p), [2]);
+    assert_eq!(p.audio_decoder().map(|d| d.codec), Some(CodecId::Aac));
+    // The same track again: nothing happens.
+    assert!(p.select_audio_track(2).is_ok());
+    assert!(audio_track_events(&mut p).is_empty());
+    // Not audio tracks.
+    for id in [0, 9] {
+        assert!(matches!(
+            p.select_audio_track(id),
+            Err(PlayerError::Pipeline(PipelineError::UnknownAudioTrack(i))) if i == id
+        ));
+    }
+    assert_eq!(p.audio_track(), Some(2));
+}
+
+#[test]
+fn selecting_audio_tracks_while_playing_keeps_playing_to_the_end() {
+    for name in ["multi-audio.mkv", "multi-audio.mp4"] {
+        let Some(mut p) = open_with_sound(name, None) else {
+            return;
+        };
+        assert!(p.play().is_ok());
+        run_until(&mut p, |p| p.position() >= Duration::from_millis(300));
+        let before = p.position();
+        assert!(p.select_audio_track(2).is_ok());
+        assert_eq!(p.state(), PlayerState::Playing);
+        // The clock holds at the position until the new audio starts.
+        let after = p.position();
+        assert!(
+            after.abs_diff(before) < Duration::from_millis(50),
+            "{before:?} -> {after:?}"
+        );
+        // Twice more in quick succession, then to the end.
+        assert!(p.cycle_audio_track().is_ok_and(|t| t == Some(1)));
+        assert!(p.cycle_audio_track().is_ok_and(|t| t == Some(2)));
+        assert_eq!(audio_track_events(&mut p), [2, 1, 2]);
+        run_until(&mut p, |p| p.state() == PlayerState::Ended);
+        assert_eq!(p.audio_track(), Some(2));
+        // At the end the player stays ended; play starts over.
+        assert!(p.select_audio_track(1).is_ok());
+        assert_eq!(p.state(), PlayerState::Ended);
+        assert!(p.play().is_ok());
+        run_until(&mut p, |p| p.state() == PlayerState::Ended);
+        assert_eq!(p.audio_track(), Some(1), "{name}");
+    }
 }

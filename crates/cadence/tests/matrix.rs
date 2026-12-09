@@ -424,6 +424,19 @@ fn matrix() -> Vec<Expect> {
             // The second audio track carries the default flag.
             audio: Some(audio(2, C::Opus, 48_000, 1, 48_000)),
         },
+        // Two AAC tracks; the first is the default (MP4: tkhd enabled flag).
+        Expect {
+            file: "multi-audio.mkv",
+            container: F::Matroska,
+            video: Some(video_25(0, C::H264)),
+            audio: Some(audio(1, C::Aac, 44_100, 2, 44_100)),
+        },
+        Expect {
+            file: "multi-audio.mp4",
+            container: F::Mp4,
+            video: Some(video_25(0, C::H264)),
+            audio: Some(audio(1, C::Aac, 44_100, 2, 44_100)),
+        },
         // H.264 profiles Media Foundation refuses: oxideav-h264 decodes them.
         Expect {
             file: "h264-high10.mp4",

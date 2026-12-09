@@ -1,14 +1,15 @@
 //! `cadence-player`: a minimal windowed player.
 //!
 //! ```text
-//! cadence-player [--start SECS] [--no-audio] [--device NAME] [--software] [--threads N] <file>
+//! cadence-player [--start SECS] [--no-audio] [--device NAME] [--lang CODE] [--software] [--threads N] <file>
 //! ```
 //!
 //! Keys: Space play/pause, Left/Right seek -/+5 s, Up/Down volume,
-//! `[` and `]` speed -/+0.25x, S next subtitle track (then none), F
-//! fullscreen, Esc quit. The title bar shows the position. This host has no
-//! text renderer, so subtitles are printed to the console as they change
-//! (bitmap subtitles as their size and place).
+//! `[` and `]` speed -/+0.25x, S next subtitle track (then none), A next
+//! audio track, F fullscreen, Esc quit. The title bar shows the position.
+//! This host has no text renderer, so subtitles are printed to the console
+//! as they change (bitmap subtitles as their size and place). `--lang`
+//! picks the audio track in that language (e.g. `rus`) at open.
 //!
 //! It is a thin host for `cadence::Player`: every redraw it calls
 //! `update`, then draws `current_frame` with the D3D11 renderer and
@@ -17,7 +18,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cadence-player [--start SECS] [--no-audio] [--device NAME] [--software] [--threads N] <file>";
+const USAGE: &str = "usage: cadence-player [--start SECS] [--no-audio] [--device NAME] [--lang CODE] [--software] [--threads N] <file>";
 
 #[derive(Debug)]
 struct Args {
@@ -42,6 +43,10 @@ fn parse_args() -> Result<Args, String> {
             Some("--device") => {
                 let name = it.next().and_then(|v| v.into_string().ok());
                 config.audio = cadence::AudioMode::Device(name.ok_or("--device needs a name")?);
+            }
+            Some("--lang") => {
+                let lang = it.next().and_then(|v| v.into_string().ok());
+                config.audio_language = Some(lang.ok_or("--lang needs a language code")?);
             }
             Some("--start") => {
                 start = it
@@ -254,6 +259,18 @@ mod app {
                             t.language.as_deref().or(t.title.as_deref()).unwrap_or("")
                         ),
                         None => println!("subtitles: off"),
+                    }
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                    match p.cycle_audio_track() {
+                        Ok(Some(id)) => {
+                            if let Some(t) = p.audio_tracks().iter().find(|t| t.id == id) {
+                                println!("audio: {t}");
+                            }
+                        }
+                        Ok(None) => println!("audio: none"),
+                        // No sound (--no-audio) or the track cannot be decoded.
+                        Err(e) => eprintln!("audio track: {e}"),
                     }
                 }
                 Key::Named(NamedKey::Escape) => event_loop.exit(),

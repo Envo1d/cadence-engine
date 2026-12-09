@@ -22,7 +22,7 @@ What works today:
 |---|---|
 | Containers | WAV (also RF64/BW64), MP4/MOV (also fragmented), Matroska/WebM, Ogg, FLAC, raw MP3/MP2, ADTS AAC |
 | Video | H.264, HEVC (incl. Main10), VP9, AV1 through Media Foundation with D3D11 hardware decoding; software AV1 (rav1d), VP9 (vp9-mt), VP8, ProRes 422/4444; automatic fallback to the next decoder mid-stream |
-| Audio | PCM, MP3, AAC, Vorbis, FLAC, Opus; resampling, channel mixing, WASAPI output through cpal |
+| Audio | PCM, MP3, AAC, Vorbis, FLAC, Opus; resampling, channel mixing, WASAPI output through cpal; several audio tracks: listed with language/title/codec/channels, chosen by language at open, switched during playback (`A` in the example players) |
 | Playback | play/pause, frame-accurate seek, A/V sync on the audio clock, speed 0.25x–4x with pitch kept (WSOLA), FrameReady waker for on-demand redraw |
 | Picture | 10/12-bit and 4:2:2/4:4:4 formats, 4K, rotation from container metadata, colour metadata, HDR10 tone mapping to SDR |
 | Subtitles | SRT, ASS/SSA, WebVTT, mov_text from MKV/MP4 and sidecar files (UTF-8, UTF-16 or a detected legacy code page such as CP1251); track switching; drawing in `cadence-gpui` |
@@ -144,6 +144,14 @@ let video = cx.new(|cx| cadence_gpui::VideoPlayer::new(player, cx));
 // in render():
 div().size_full().child(cadence_gpui::video_view(video.clone()).size_full())
 ```
+
+Audio tracks: `video.read(cx).audio_tracks()` lists them (`AudioTrack::label()`
+gives `"eng · English Stereo · AAC 2ch"`), `audio_track()` is the one
+playing, and `video.update(cx, |v, cx| v.select_audio_track(id, cx))`
+switches at the current position, keeping play or pause.
+`VideoPlayerEvent::AudioTrackChanged(id)` follows. To prefer a language at
+open, set `PlayerConfig::audio_language` (e.g. `Some("rus".into())`) and
+open with `Player::open_with`.
 
 
 ## License

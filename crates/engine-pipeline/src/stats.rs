@@ -92,7 +92,8 @@ struct Identity {
 #[derive(Debug)]
 pub(crate) struct DecoderStats {
     media: MediaType,
-    codec: CodecId,
+    /// Changes when another audio track is selected.
+    codec: Mutex<CodecId>,
     identity: Mutex<Identity>,
     packets: AtomicU64,
     frames: AtomicU64,
@@ -109,7 +110,7 @@ impl DecoderStats {
     ) -> Self {
         Self {
             media,
-            codec,
+            codec: Mutex::new(codec),
             identity: Mutex::new(Identity {
                 backend,
                 kind,
@@ -164,11 +165,21 @@ impl DecoderStats {
         };
     }
 
+    /// Records that the stream itself changed (another audio track): new
+    /// codec and backend, counters from zero.
+    pub(crate) fn replaced(&self, codec: CodecId, backend: &'static str, kind: BackendKind) {
+        *lock(&self.codec) = codec;
+        self.switched(backend, kind);
+        for counter in [&self.packets, &self.frames, &self.errors, &self.decode_ns] {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> DecoderInfo {
         let id = *lock(&self.identity);
         DecoderInfo {
             media: self.media,
-            codec: self.codec.clone(),
+            codec: lock(&self.codec).clone(),
             backend: id.backend,
             kind: id.kind,
             pixel_format: id.pixel_format,

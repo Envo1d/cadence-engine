@@ -105,14 +105,21 @@ pub(crate) fn demux(
         } else {
             commands.try_recv().ok()
         };
-        // Only the newest of several queued seeks matters.
-        let command = command.map(|c| commands.try_iter().last().unwrap_or(c));
+        // Only the newest of several queued seeks matters, but an audio
+        // track change in an older one still applies.
+        let command = command.map(|c| commands.try_iter().fold(c, Command::then));
         if let Some(Command::Seek {
             generation: g,
             target,
+            audio,
         }) = command
         {
             generation = g;
+            if audio.is_some() {
+                // From the seek on, the new track's packets go to the audio
+                // thread, which takes its decoder at this seek's flush.
+                routes.audio = audio;
+            }
             at_eof = false;
             if let Err(e) = demuxer.seek(target) {
                 let _ = events.send(PipelineEvent::ReadError(format!("seek: {e}")));
@@ -163,7 +170,7 @@ pub(crate) fn demux(
 /// playback speed and writes it.
 pub(crate) fn audio(
     shared: &Shared,
-    end: Option<Duration>,
+    mut end: Option<Duration>,
     mut decoder: Box<dyn AudioDecoder>,
     mut sink: Box<dyn AudioSink>,
     events: &Events,
@@ -208,6 +215,21 @@ pub(crate) fn audio(
         }
         let at_eof = match item {
             Item::Flush { target, .. } => {
+                // Another audio track was selected: its decoder takes over.
+                let new = {
+                    let mut slot = crate::queue::lock(&shared.new_audio);
+                    match slot.take() {
+                        Some(n) if n.generation > generation => {
+                            *slot = Some(n);
+                            None
+                        }
+                        other => other,
+                    }
+                };
+                if let Some(new) = new {
+                    decoder = new.decoder;
+                    end = new.end;
+                }
                 decoder.flush();
                 converter.reset();
                 stretch.reset();

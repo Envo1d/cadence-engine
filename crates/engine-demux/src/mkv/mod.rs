@@ -77,6 +77,9 @@ pub(crate) struct MkvDemuxer {
     /// Set after a cue-based seek: `(stream index, keyframe time)`. Packets
     /// that end before the keyframe are dropped until the keyframe arrives.
     skip_until: Option<(usize, i64)>,
+    /// While skipping: the last dropped packet of each audio stream, kept
+    /// as decoder pre-roll (see `read_packet`).
+    preroll: Vec<Option<Packet>>,
 }
 
 impl std::fmt::Debug for MkvDemuxer {
@@ -291,6 +294,7 @@ impl MkvDemuxer {
             cluster_ts: None,
             pending: VecDeque::new(),
             skip_until: None,
+            preroll: Vec::new(),
         })
     }
 
@@ -790,18 +794,29 @@ impl Demuxer for MkvDemuxer {
             // The cue time is in block ticks; packets may use a finer base.
             let ticks = |t: i64| engine_core::rescale(t, p.time_base, self.time_base);
             let pts = p.pts.map_or(i64::MIN, ticks);
+            let media = self.streams[p.stream_index].media_type;
             if p.stream_index == stream {
                 if p.is_keyframe && pts >= key_time {
                     self.skip_until = None;
-                    return Ok(Some(p));
+                    let held: Vec<Packet> =
+                        self.preroll.iter_mut().filter_map(Option::take).collect();
+                    return Ok(Some(self.after(held, p)));
                 }
-            } else if self.streams[p.stream_index].media_type == MediaType::Subtitle
+            } else if media == MediaType::Subtitle
                 || pts.saturating_add(p.duration.map_or(0, ticks)) > key_time
             {
                 // Subtitle packets all pass: one that started before the
                 // keyframe may still be on screen at the target, and the
                 // ones re-read through the index come first.
-                return Ok(Some(p));
+                let held = self.preroll.get_mut(p.stream_index).and_then(Option::take);
+                return Ok(Some(self.after(held.into_iter().collect(), p)));
+            } else if media == MediaType::Audio
+                && let Some(slot) = self.preroll.get_mut(p.stream_index)
+            {
+                // An audio decoder needs the packet before the first one it
+                // plays (AAC overlap, MP3 bit reservoir); the caller trims
+                // what it decodes before the target.
+                *slot = Some(p);
             }
         }
     }
@@ -812,6 +827,19 @@ impl Demuxer for MkvDemuxer {
 }
 
 impl MkvDemuxer {
+    /// Returns the first of `held` (pre-roll packets) and queues the rest,
+    /// then `next`; just `next` when nothing is held.
+    fn after(&mut self, mut held: Vec<Packet>, next: Packet) -> Packet {
+        if held.is_empty() {
+            return next;
+        }
+        let first = held.remove(0);
+        for (i, p) in held.into_iter().chain(std::iter::once(next)).enumerate() {
+            self.pending.insert(i, p);
+        }
+        first
+    }
+
     /// Reads the next packet in file order, without seek filtering.
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         loop {
@@ -970,6 +998,8 @@ impl MkvDemuxer {
         self.pending.clear();
         self.cluster_ts = None;
         self.skip_until = None;
+        self.preroll.clear();
+        self.preroll.resize(self.streams.len(), None);
         if self.duration.is_some_and(|d| target >= d) {
             self.source.seek(SeekFrom::End(0))?;
             return Ok(());

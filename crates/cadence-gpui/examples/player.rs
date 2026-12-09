@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Space play/pause, Left/Right seek -/+5 s, Up/Down volume, `[` and `]` speed
-//! -/+0.25x, S next subtitle track (then none), Esc quit.
+//! -/+0.25x, S next subtitle track (then none), A next audio track, Esc quit.
+//! With several audio tracks a row of buttons picks one.
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
@@ -39,6 +40,7 @@ mod app {
             SpeedDown,
             SpeedUp,
             CycleSubtitles,
+            CycleAudio,
             Quit
         ]
     );
@@ -70,6 +72,9 @@ mod app {
                         VideoPlayerEvent::DecoderChanged { from, to, .. } => {
                             this.status = format!("decoder {from} failed, now {to}").into();
                         }
+                        VideoPlayerEvent::AudioTrackChanged(id) => {
+                            this.status = format!("audio track {id}").into();
+                        }
                         _ => return,
                     }
                     cx.notify();
@@ -80,6 +85,19 @@ mod app {
                 focus,
                 status: SharedString::default(),
                 _subscriptions: subscriptions,
+            }
+        }
+
+        /// Plays audio track `id`, or the next one with `None`; a failure
+        /// shows in the status line.
+        fn select_audio(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
+            let r = self.video.update(cx, |v, cx| match id {
+                Some(id) => v.select_audio_track(id, cx),
+                None => v.cycle_audio_track(cx).map(|_| ()),
+            });
+            if let Err(e) = r {
+                self.status = format!("audio track: {e}").into();
+                cx.notify();
             }
         }
 
@@ -136,6 +154,43 @@ mod app {
         }
     }
 
+    /// One button per audio track ("eng · English Stereo · AAC 2ch"), the one
+    /// playing highlighted; nothing for a file with fewer than two tracks.
+    fn audio_picker(
+        tracks: &[(usize, String)],
+        active: Option<usize>,
+        cx: &mut Context<PlayerWindow>,
+    ) -> impl IntoElement {
+        let mut row = div().flex().flex_row().flex_wrap().gap_2().px_2().pb_2();
+        if tracks.len() < 2 {
+            return row;
+        }
+        row = row.child("audio:");
+        for (id, label) in tracks {
+            let id = *id;
+            let bg = if active == Some(id) {
+                0x2f5f9f
+            } else {
+                0x2a2a2a
+            };
+            row = row.child(
+                div()
+                    .id(("audio-track", id))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(bg))
+                    .hover(|s| s.bg(rgb(0x3a3a3a)))
+                    .cursor_pointer()
+                    .child(label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_audio(Some(id), cx);
+                    })),
+            );
+        }
+        row
+    }
+
     impl Render for PlayerWindow {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let v = self.video.read(cx);
@@ -146,6 +201,9 @@ mod app {
             );
             let volume = format!("vol {:.0}%  {}x", v.volume() * 100.0, v.speed());
             let subtitles = subtitle_label(v);
+            let audio: Vec<(usize, String)> =
+                v.audio_tracks().iter().map(|t| (t.id, t.label())).collect();
+            let active_audio = v.audio_track();
             let play_label = if v.is_playing() { "Pause" } else { "Play" };
 
             div()
@@ -190,6 +248,9 @@ mod app {
                         v.cycle_subtitle_track(cx);
                     });
                 }))
+                .on_action(cx.listener(|this, _: &CycleAudio, _, cx| {
+                    this.select_audio(None, cx);
+                }))
                 .on_action(|_: &Quit, _, cx| cx.quit())
                 .size_full()
                 .flex()
@@ -232,6 +293,7 @@ mod app {
                         .child(subtitles)
                         .child(self.status.clone()),
                 )
+                .child(audio_picker(&audio, active_audio, cx))
         }
     }
 
@@ -252,7 +314,18 @@ mod app {
             .apply(player.video_size().unwrap_or((960, 540)));
         // Fit big videos into a 1280x720 window, plus the control bar.
         let scale = (1280.0 / w as f32).min(720.0 / h as f32).min(1.0);
-        let (ww, wh) = (w as f32 * scale, h as f32 * scale + 44.0);
+        // At least 640x360 for the picture, so the controls fit next to
+        // tiny videos.
+        let (ww, wh) = (
+            (w as f32 * scale).max(640.0),
+            (h as f32 * scale).max(360.0) + 44.0,
+        );
+        // Room for the row of audio track buttons.
+        let wh = if player.audio_tracks().len() > 1 {
+            wh + 40.0
+        } else {
+            wh
+        };
 
         Application::new().run(move |cx: &mut App| {
             cx.bind_keys([
@@ -264,6 +337,7 @@ mod app {
                 KeyBinding::new("[", SpeedDown, None),
                 KeyBinding::new("]", SpeedUp, None),
                 KeyBinding::new("s", CycleSubtitles, None),
+                KeyBinding::new("a", CycleAudio, None),
                 KeyBinding::new("escape", Quit, None),
             ]);
             cx.on_window_closed(|cx| {

@@ -1,7 +1,7 @@
 [package]
 name = "engine-demux"
 description = "Container demuxers for cadence-engine (WAV, MP4, Matroska/WebM): stream discovery, packet extraction and seeking."
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

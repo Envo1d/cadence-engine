@@ -648,3 +648,67 @@ fn hdr10_colour_metadata() {
     let color = d.streams()[0].codec.video().map(|v| v.color);
     assert!(color.is_some_and(|c| !c.is_hdr() && c.mastering.is_none()));
 }
+
+/// (language, title, sample rate, channels, default) of each audio stream.
+type TrackSummary<'a> = (Option<&'a str>, Option<&'a str>, u32, u16, bool);
+
+fn audio_tracks(d: &dyn Demuxer) -> Vec<TrackSummary<'_>> {
+    d.streams()
+        .iter()
+        .filter(|s| s.media_type == MediaType::Audio)
+        .map(|s| {
+            let a = s.codec.audio().copied().unwrap_or_else(|| panic!("{s:?}"));
+            assert_eq!(s.codec.codec, CodecId::Aac);
+            (
+                s.language.as_deref(),
+                s.title.as_deref(),
+                a.sample_rate,
+                a.channels,
+                s.is_default,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn several_audio_tracks_carry_language_title_and_default() {
+    let expected = vec![
+        (Some("eng"), Some("English Stereo"), 44_100, 2, true),
+        (Some("rus"), Some("Russian Mono"), 48_000, 1, false),
+    ];
+    for name in ["multi-audio.mkv", "multi-audio.mp4"] {
+        let d = open(name);
+        assert_eq!(audio_tracks(d.as_ref()), expected, "{name}");
+        let video = d
+            .streams()
+            .iter()
+            .find(|s| s.media_type == MediaType::Video);
+        // FFmpeg's MP4 "VideoHandler" is no title.
+        assert!(video.is_some_and(|v| v.title.is_none()), "{name}");
+    }
+}
+
+/// After a seek, audio starts one packet before the video keyframe: an AAC
+/// decoder needs the packet before the first one it plays. A seek to 0
+/// therefore returns the priming packet again.
+#[test]
+fn seek_keeps_one_audio_packet_of_preroll() {
+    for name in ["multi-audio.mkv", "multi-audio.mp4", "h264-aac.mp4"] {
+        let mut d = open(name);
+        let first_audio = |d: &mut dyn Demuxer| {
+            let packets = read_all(d);
+            let audio: Vec<f64> = of_stream(&packets, 1)
+                .into_iter()
+                .take(2)
+                .map(secs)
+                .collect();
+            audio
+        };
+        let at_open = first_audio(d.as_mut());
+        assert!(at_open[0] < 0.0, "{name}: {at_open:?}");
+        if let Err(e) = d.seek(Duration::ZERO) {
+            panic!("{name}: {e}");
+        }
+        assert_eq!(first_audio(d.as_mut()), at_open, "{name}");
+    }
+}

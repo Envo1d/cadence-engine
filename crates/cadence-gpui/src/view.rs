@@ -5,7 +5,8 @@ use std::path::Path;
 
 use crate::subtitles::Placed;
 use cadence::{
-    Cue, FrameConverter, Player, PlayerEvent, PlayerState, SubtitleTrack, Timestamp, TrackId,
+    AudioTrack, Cue, FrameConverter, Player, PlayerEvent, PlayerState, SubtitleTrack, Timestamp,
+    TrackId,
 };
 use gpui::{
     App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
@@ -44,6 +45,8 @@ pub enum VideoPlayerEvent {
     /// The subtitles on screen changed (a cue started or ended, or another
     /// track was selected).
     SubtitlesChanged,
+    /// Another audio track plays; the value is its `AudioTrack::id`.
+    AudioTrackChanged(usize),
 }
 
 /// Which frame an image was made from, and at what size.
@@ -242,6 +245,41 @@ impl VideoPlayer {
         track
     }
 
+    /// The audio tracks of the file (see `cadence::Player::audio_tracks`);
+    /// `AudioTrack::label` makes a menu entry.
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        self.player.audio_tracks()
+    }
+
+    /// The id of the audio track playing, `None` without sound.
+    pub fn audio_track(&self) -> Option<usize> {
+        self.player.audio_track()
+    }
+
+    /// Plays the audio track `id` from the current position, keeping play
+    /// or pause (see `cadence::Player::select_audio_track`). Emits
+    /// [`VideoPlayerEvent::AudioTrackChanged`] when it changed.
+    pub fn select_audio_track(
+        &mut self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), cadence::PlayerError> {
+        let r = self.player.select_audio_track(id);
+        self.changed(cx);
+        r
+    }
+
+    /// Plays the next audio track that can be decoded, after the last the
+    /// first again. Returns the track now playing.
+    pub fn cycle_audio_track(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<usize>, cadence::PlayerError> {
+        let r = self.player.cycle_audio_track();
+        self.changed(cx);
+        r
+    }
+
     /// Loads a subtitle file as a new track and shows it.
     pub fn add_subtitle_file(
         &mut self,
@@ -269,6 +307,7 @@ impl VideoPlayer {
                 PlayerEvent::AudioLost(e) => VideoPlayerEvent::AudioLost(e),
                 PlayerEvent::FrameReady { pts } => VideoPlayerEvent::FrameReady(pts),
                 PlayerEvent::SubtitlesChanged => VideoPlayerEvent::SubtitlesChanged,
+                PlayerEvent::AudioTrackChanged(id) => VideoPlayerEvent::AudioTrackChanged(id),
                 PlayerEvent::DecoderChanged {
                     media,
                     from,

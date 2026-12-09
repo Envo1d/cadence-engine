@@ -77,14 +77,17 @@ use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::{Rational, Rotation, Speed, Timestamp};
 use engine_media::{MediaType, StreamInfo};
 pub use engine_media::{Picture, PictureKind, TagKey, Tags};
+pub use engine_pipeline::PipelineError;
 pub use engine_pipeline::Probe;
-use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, PipelineEvent};
+use engine_pipeline::{AudioSwitch, Pipeline, PipelineConfig, PipelineEvent};
 use engine_subtitle::SubtitleError;
 use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
 
 pub use engine_io::Source;
-pub use engine_pipeline::{Cue, DecoderInfo, SubtitleSource, SubtitleTrack, TrackId, Waker};
+pub use engine_pipeline::{
+    AudioTrack, Cue, DecoderInfo, SubtitleSource, SubtitleTrack, TrackId, Waker,
+};
 pub use engine_subtitle::{HAlign, Placement, Rgba, Span, SpanStyle, SubtitleImage, Text, VAlign};
 
 /// Opens the audio device a player with `config` would use and leaves its
@@ -152,6 +155,12 @@ pub struct PlayerConfig {
     /// Load subtitle files next to the video (`movie.srt`, `movie.en.ass`,
     /// `movie.rus.forced.vtt` for `movie.mkv`) as extra tracks.
     pub subtitle_files: bool,
+    /// Play the audio track in this language when the file has several
+    /// (ISO 639-2 such as `"rus"`, as Matroska and MP4 store it, or BCP 47
+    /// such as `"en-US"`). `None` (the default): the track the file marks
+    /// as default, else the first. A track that cannot be decoded is
+    /// passed over. [`Player::select_audio_track`] switches later.
+    pub audio_language: Option<String>,
 }
 
 impl Default for PlayerConfig {
@@ -166,6 +175,7 @@ impl Default for PlayerConfig {
             packet_queue: 128,
             frame_tolerance: Duration::from_millis(4),
             subtitle_files: true,
+            audio_language: None,
         }
     }
 }
@@ -231,6 +241,9 @@ pub enum PlayerEvent {
     /// The cues to show changed ([`Player::subtitles`]): a cue started or
     /// ended, or another track was selected.
     SubtitlesChanged,
+    /// Another audio track plays ([`Player::select_audio_track`]); the
+    /// value is its [`AudioTrack::id`].
+    AudioTrackChanged(usize),
 }
 
 /// Longest time [`Player::next_wakeup`] asks for while playing, so the end
@@ -359,6 +372,7 @@ impl Player {
                 video: true,
                 frame_queue: config.frame_queue,
                 packet_queue: config.packet_queue,
+                audio_language: config.audio_language.clone(),
             });
             let opened = audio.map(|audio| match audio {
                 Ok(thread) => thread.join().unwrap_or_else(|_| {
@@ -601,6 +615,11 @@ impl Player {
     /// milliseconds. While playing a file with video, the sound waits for
     /// the picture (see "Starting together" in the module docs).
     pub fn seek(&mut self, target: Duration) {
+        self.restart(target, None);
+    }
+
+    /// [`seek`](Self::seek), switching the audio to `audio` on the way.
+    fn restart(&mut self, target: Duration, audio: Option<AudioSwitch>) {
         let target = self.duration().map_or(target, |d| target.min(d));
         if self.output.is_none()
             && let Clock::Audio(_) = self.clock
@@ -630,12 +649,79 @@ impl Player {
             Clock::Audio(c) => c.hold(ts(target)),
             Clock::System(c) => c.set(ts(target), Instant::now()),
         }
-        self.pipeline.seek(target);
+        match audio {
+            Some(switch) => self.pipeline.switch_audio(switch, target),
+            None => self.pipeline.seek(target),
+        }
         self.want_preview = true;
         self.drained_at = None;
         if self.state == PlayerState::Ended {
             self.state = PlayerState::Paused;
         }
+    }
+
+    /// The file's audio tracks in file order, including ones that cannot be
+    /// decoded ([`AudioTrack::supported`]). Listed even when no sound plays.
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        self.pipeline.audio_tracks()
+    }
+
+    /// The [`AudioTrack::id`] of the track playing, `None` without sound
+    /// (no audio stream, no device, [`AudioMode::Disabled`]). After opening:
+    /// [`PlayerConfig::audio_language`] if the file has it, else the track
+    /// the file marks as default, else the first one that decodes.
+    pub fn audio_track(&self) -> Option<usize> {
+        self.pipeline.audio_stream().map(|s| s.index)
+    }
+
+    /// Plays the audio track `id` ([`AudioTrack::id`]) from the current
+    /// position, like changing the track in mpv: playing or paused stays as
+    /// it is, the picture stays where it is, and the new track is heard
+    /// within a few milliseconds (a seek to the position with the new
+    /// decoder; while playing a file with video the clock waits for the
+    /// picture, as after any seek). At the end of the file the player stays
+    /// ended. Selecting the track already playing does nothing.
+    ///
+    /// Fails, changing nothing, for an id that is not an audio track
+    /// ([`PipelineError::UnknownAudioTrack`]), a track that cannot be
+    /// decoded ([`PipelineError::AudioTrackUnsupported`]), or when no
+    /// sound plays ([`PipelineError::NoAudio`]). On success
+    /// [`PlayerEvent::AudioTrackChanged`] follows.
+    pub fn select_audio_track(&mut self, id: usize) -> Result<(), PlayerError> {
+        if self.audio_track() == Some(id) {
+            return Ok(());
+        }
+        let switch = self.pipeline.open_audio_track(id)?;
+        let ended = self.state == PlayerState::Ended;
+        let position = self.position();
+        self.restart(position, Some(switch));
+        if ended {
+            // Nothing is left to play; `play` restarts from the beginning.
+            self.state = PlayerState::Ended;
+        }
+        self.events.push_back(PlayerEvent::AudioTrackChanged(id));
+        Ok(())
+    }
+
+    /// Switches to the next audio track that can be decoded, after the last
+    /// back to the first (for an "audio track" key). Returns the track now
+    /// playing; with fewer than two playable tracks it changes nothing.
+    pub fn cycle_audio_track(&mut self) -> Result<Option<usize>, PlayerError> {
+        let current = self.audio_track();
+        let playable: Vec<usize> = self
+            .audio_tracks()
+            .iter()
+            .filter(|t| t.supported)
+            .map(|t| t.id)
+            .collect();
+        let next = match current.and_then(|c| playable.iter().position(|&id| id == c)) {
+            Some(i) => playable.get(i + 1).or(playable.first()).copied(),
+            None => playable.first().copied(),
+        };
+        if let Some(id) = next.filter(|&id| Some(id) != current) {
+            self.select_audio_track(id)?;
+        }
+        Ok(self.audio_track())
     }
 
     /// Relative seek, e.g. `seek_by(5.0)` or `seek_by(-5.0)` seconds.

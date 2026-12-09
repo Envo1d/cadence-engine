@@ -27,12 +27,14 @@
 //! * **Shutdown** is deterministic: dropping the [`Pipeline`] raises a stop
 //!   flag, wakes every waiting thread and joins them.
 
+mod audio_tracks;
 mod fallback;
 mod queue;
 mod stats;
 mod subtitles;
 mod threads;
 
+pub use audio_tracks::{AudioSwitch, AudioTrack};
 pub use engine_subtitle::{Cue, TrackId};
 pub use stats::DecoderInfo;
 pub use subtitles::{SubtitleSource, SubtitleTrack};
@@ -63,6 +65,16 @@ pub enum PipelineError {
     NothingToPlay(String),
     #[error("failed to start a pipeline thread: {0}")]
     Thread(String),
+    /// No audio stream with this id ([`AudioTrack::id`]).
+    #[error("no audio track {0}")]
+    UnknownAudioTrack(usize),
+    /// The track cannot be decoded: no backend, or opening its decoder failed.
+    #[error("audio track {id} cannot be decoded: {reason}")]
+    AudioTrackUnsupported { id: usize, reason: String },
+    /// Audio is not being played (no sound device, audio disabled, or no
+    /// audio stream could be decoded at open), so there is no track to switch.
+    #[error("no audio is playing")]
+    NoAudio,
 }
 
 /// How to build a pipeline.
@@ -82,6 +94,11 @@ pub struct PipelineConfig {
     pub frame_queue: usize,
     /// Packets buffered per stream ahead of decoding.
     pub packet_queue: usize,
+    /// Play an audio track in this language when the file has one (ISO
+    /// 639-2 such as `"rus"`, as Matroska and MP4 store it, or BCP 47 such
+    /// as `"en-US"`). `None`: the track the file marks as default, else the
+    /// first. Either way a track that cannot be decoded is passed over.
+    pub audio_language: Option<String>,
 }
 
 impl Default for PipelineConfig {
@@ -93,6 +110,7 @@ impl Default for PipelineConfig {
             video: true,
             frame_queue: 4,
             packet_queue: 128,
+            audio_language: None,
         }
     }
 }
@@ -189,6 +207,9 @@ pub(crate) struct Shared {
     pub(crate) video_done: AtomicU64,
     /// Cues of every subtitle track (see the `subtitles` module).
     pub(crate) subtitles: Mutex<CueStore>,
+    /// The decoder of a newly selected audio track, until the audio thread
+    /// takes it over (see the `audio_tracks` module).
+    pub(crate) new_audio: Mutex<Option<audio_tracks::NewAudio>>,
 }
 
 impl Shared {
@@ -198,7 +219,33 @@ impl Shared {
 }
 
 pub(crate) enum Command {
-    Seek { generation: u64, target: Duration },
+    /// Seek to `target`; with `audio`, also route that stream to the audio
+    /// thread from now on (another audio track was selected).
+    Seek {
+        generation: u64,
+        target: Duration,
+        audio: Option<usize>,
+    },
+}
+
+impl Command {
+    /// One command doing what `self` and then `newer` would: the newer
+    /// seek wins, an audio stream change is kept unless replaced.
+    pub(crate) fn then(self, newer: Self) -> Self {
+        let (
+            Self::Seek { audio: old, .. },
+            Self::Seek {
+                generation,
+                target,
+                audio,
+            },
+        ) = (self, newer);
+        Self::Seek {
+            generation,
+            target,
+            audio: audio.or(old),
+        }
+    }
 }
 
 /// A running pipeline. Dropping it stops and joins every thread.
@@ -210,6 +257,11 @@ pub struct Pipeline {
     audio: Option<StreamInfo>,
     video: Option<StreamInfo>,
     subtitles: Vec<SubtitleTrack>,
+    audio_tracks: Vec<AudioTrack>,
+    /// Every audio stream of the file, to open another track's decoder.
+    audio_streams: Vec<StreamInfo>,
+    registry: Registry,
+    decoder_options: DecoderOptions,
     duration: Option<Duration>,
     tags: Tags,
 }
@@ -309,18 +361,40 @@ impl Probe {
         let (subtitle_tracks, subtitle_decoders) =
             subtitles::open_streams(&self.streams, &mut cues, &events_tx);
 
+        // The preferred track first; one that fails to open is passed over
+        // for the next, and only if none opens is the audio skipped.
         let mut audio = None;
-        if let Some(stream) = self.audio.filter(|_| config.audio) {
-            match config.registry.open_audio(&stream, &config.decoder) {
-                Ok(o) => audio = Some((stream, o)),
-                Err(e) => {
-                    let _ = events_tx.send(PipelineEvent::StreamSkipped {
-                        media: MediaType::Audio,
-                        reason: e.to_string(),
-                    });
+        if config.audio {
+            let mut first_error = None;
+            let order = audio_tracks::candidates(
+                &self.streams,
+                self.audio.as_ref(),
+                config.audio_language.as_deref(),
+            );
+            for stream in order {
+                match config.registry.open_audio(stream, &config.decoder) {
+                    Ok(o) => {
+                        audio = Some((stream.clone(), o));
+                        break;
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert(e);
+                    }
                 }
             }
+            if let (None, Some(e)) = (&audio, first_error) {
+                let _ = events_tx.send(PipelineEvent::StreamSkipped {
+                    media: MediaType::Audio,
+                    reason: e.to_string(),
+                });
+            }
         }
+        let audio_streams: Vec<StreamInfo> = self
+            .streams
+            .iter()
+            .filter(|s| s.media_type == MediaType::Audio)
+            .cloned()
+            .collect();
         let mut video = None;
         if let Some(stream) = self.video.filter(|_| config.video) {
             match config.registry.open_video(&stream, &config.decoder) {
@@ -343,6 +417,7 @@ impl Probe {
             subtitle_tracks,
             subtitle_decoders,
             audio,
+            audio_streams,
             video,
             duration: self.duration,
             tags: self.tags,
@@ -367,6 +442,7 @@ pub struct Prepared {
     subtitle_tracks: Vec<SubtitleTrack>,
     subtitle_decoders: subtitles::StreamDecoders,
     audio: Option<OpenedAudio>,
+    audio_streams: Vec<StreamInfo>,
     video: Option<OpenedVideo>,
     duration: Option<Duration>,
     tags: Tags,
@@ -428,6 +504,7 @@ impl Prepared {
             subtitle_tracks,
             subtitle_decoders,
             audio: audio_decoder,
+            audio_streams,
             video,
             duration,
             tags,
@@ -457,6 +534,7 @@ impl Prepared {
             audio_done: AtomicU64::new(u64::MAX),
             video_done: AtomicU64::new(u64::MAX),
             subtitles: Mutex::new(cues),
+            new_audio: Mutex::new(None),
             wake,
         });
         let (commands, command_rx) = mpsc::channel();
@@ -468,6 +546,13 @@ impl Prepared {
             audio: audio.as_ref().map(|(s, _, _)| s.clone()),
             video: video.as_ref().map(|(s, _)| s.clone()),
             subtitles: subtitle_tracks,
+            audio_tracks: audio_streams
+                .iter()
+                .map(|s| AudioTrack::new(s, &config.registry))
+                .collect(),
+            audio_streams,
+            registry: config.registry.clone(),
+            decoder_options: config.decoder,
             duration,
             tags,
         };
@@ -653,6 +738,70 @@ impl Pipeline {
     /// before the seek is discarded and new data arrives shortly.
     pub fn seek(&self, target: Duration) {
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.restart(generation, target, None);
+    }
+
+    /// The audio tracks of the file, in file order, whether or not they can
+    /// be decoded (see [`AudioTrack::supported`]).
+    pub fn audio_tracks(&self) -> &[AudioTrack] {
+        &self.audio_tracks
+    }
+
+    /// Opens a decoder for the audio track `id` ([`AudioTrack::id`]), the
+    /// first half of switching to it: fails, with nothing changed, for an
+    /// unknown track, one that cannot be decoded, or when no audio plays.
+    /// Hand the result to [`switch_audio`](Self::switch_audio).
+    pub fn open_audio_track(&self, id: usize) -> Result<AudioSwitch, PipelineError> {
+        let stream = self
+            .audio_streams
+            .iter()
+            .find(|s| s.index == id)
+            .ok_or(PipelineError::UnknownAudioTrack(id))?;
+        if self.shared.audio_q.is_none() {
+            return Err(PipelineError::NoAudio);
+        }
+        let opened = self
+            .registry
+            .open_audio(stream, &self.decoder_options)
+            .map_err(|e| PipelineError::AudioTrackUnsupported {
+                id,
+                reason: e.to_string(),
+            })?;
+        Ok(AudioSwitch {
+            stream: stream.clone(),
+            opened,
+        })
+    }
+
+    /// Plays the track `switch` was opened for, from `target`: a seek to
+    /// `target` (normally the current position) after which the audio
+    /// thread decodes the new stream. Queued audio and video are discarded
+    /// as for [`seek`](Self::seek); [`audio_stream`](Self::audio_stream)
+    /// and [`audio_decoder`](Self::audio_decoder) describe the new track at
+    /// once. Several switches in a row are safe: the newest one wins and no
+    /// packet of another stream reaches its decoder.
+    pub fn switch_audio(&mut self, switch: AudioSwitch, target: Duration) {
+        let AudioSwitch { stream, opened } = switch;
+        // The slot first, tagged with the generation about to start, so the
+        // audio thread can only take it at that generation's flush or later.
+        let generation = self.shared.generation.load(Ordering::Acquire) + 1;
+        *queue::lock(&self.shared.new_audio) = Some(audio_tracks::NewAudio {
+            generation,
+            decoder: opened.decoder,
+            end: stream.end_as(),
+        });
+        if let Some(stats) = &self.shared.audio_stats {
+            stats.replaced(stream.codec.codec.clone(), opened.backend, opened.kind);
+        }
+        let index = stream.index;
+        self.audio = Some(stream);
+        // Only this thread bumps the generation, so `generation` is still next.
+        self.shared.generation.store(generation, Ordering::Release);
+        self.restart(generation, target, Some(index));
+    }
+
+    /// Empties the queues for `generation` and sends the seek command.
+    fn restart(&self, generation: u64, target: Duration, audio: Option<usize>) {
         if let Some(q) = &self.shared.audio_q {
             q.clear();
         }
@@ -662,7 +811,11 @@ impl Pipeline {
         self.shared.frames.clear();
         if let Some(tx) = &self.commands {
             // Fails only if the demux thread is gone (shutdown).
-            let _ = tx.send(Command::Seek { generation, target });
+            let _ = tx.send(Command::Seek {
+                generation,
+                target,
+                audio,
+            });
         }
     }
 

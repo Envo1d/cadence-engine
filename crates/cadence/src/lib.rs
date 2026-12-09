@@ -28,10 +28,10 @@ pub use engine_codec::{BackendKind, HardwarePolicy, Registry};
 pub use engine_core::{Rational, Rotation, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
-    AudioMode, Cue, DecoderInfo, HAlign, Picture, PictureKind, Placement, PlayerConfig,
-    PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, Source, Span, SpanStyle,
-    SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker,
-    release_audio_device,
+    AudioMode, AudioTrack, Cue, DecoderInfo, HAlign, Picture, PictureKind, PipelineError,
+    Placement, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, Source,
+    Span, SpanStyle, SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId,
+    VAlign, Waker, release_audio_device,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,

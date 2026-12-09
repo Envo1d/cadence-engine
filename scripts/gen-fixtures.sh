@@ -136,4 +136,19 @@ $FF -f lavfi -i "testsrc2=size=64x48:rate=25:duration=0.2" -c:v libx264 -preset 
 $FF -display_rotation:v -90 -i rot-src.mp4 -c copy h264-rot90.mp4
 $FF -display_rotation:v 90 -i rot-src.mp4 -c copy h264-rot270.mkv
 rm rot-src.mp4
+# Two AAC audio tracks to switch between: English stereo 44.1 kHz (default)
+# and Russian mono 48 kHz, different rates on purpose. MKV names them with
+# Name, MP4 with the hdlr name; MP4 marks the default with tkhd "enabled".
+# 64x48: the hardware H.264 decoder here returns no frames for 32x32.
+MULTI=(-f lavfi -i "$SRC_V"
+    -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=1"
+    -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=1"
+    -map 0:v -map 1:a -map 2:a -c:v libx264 -preset ultrafast -g 10 -pix_fmt yuv420p
+    -c:a aac -b:a 16k -ac:a:0 2 -ac:a:1 1
+    -metadata:s:a:0 language=eng -metadata:s:a:1 language=rus
+    -disposition:a:0 default -disposition:a:1 0 -shortest)
+$FF "${MULTI[@]}" -metadata:s:a:0 title="English Stereo" \
+    -metadata:s:a:1 title="Russian Mono" multi-audio.mkv
+$FF "${MULTI[@]}" -metadata:s:a:0 handler_name="English Stereo" \
+    -metadata:s:a:1 handler_name="Russian Mono" -movflags +faststart multi-audio.mp4
 ls -l

@@ -26,6 +26,8 @@ fn fixture(name: &str) -> PathBuf {
 #[derive(Debug, Default)]
 struct SinkState {
     samples_since_flush: usize,
+    /// What was written since the last flush (48 kHz stereo).
+    data: Vec<f32>,
     flushes: Vec<Timestamp>,
     speeds: Vec<Speed>,
     finished: bool,
@@ -51,12 +53,14 @@ impl AudioSink for MemorySink {
         }
         if let Ok(mut s) = self.state.lock() {
             s.samples_since_flush += samples.len();
+            s.data.extend_from_slice(samples);
         }
         samples.len()
     }
     fn flush(&mut self, position: Timestamp) {
         if let Ok(mut s) = self.state.lock() {
             s.samples_since_flush = 0;
+            s.data.clear();
             s.flushes.push(position);
             s.finished = false;
         }
@@ -377,4 +381,180 @@ fn audio_only_file_without_a_sink_has_nothing_to_play() {
         prepared.start(None),
         Err(PipelineError::NothingToPlay(_))
     ));
+}
+
+// ---- audio tracks ---------------------------------------------------------
+
+fn open_with(name: &str, config: PipelineConfig) -> (Pipeline, Arc<Mutex<SinkState>>) {
+    let state = Arc::new(Mutex::new(SinkState::default()));
+    let sink = MemorySink {
+        state: Arc::clone(&state),
+        accept: true,
+    };
+    let mut config = config;
+    config.registry.register(FakeBackend);
+    match Pipeline::open(&Source::from(fixture(name)), config, Some(Box::new(sink))) {
+        Ok(p) => (p, state),
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+/// The sink's audio since the last flush: (seconds, frequency of the left
+/// channel from its zero crossings).
+fn heard(state: &Mutex<SinkState>) -> (f64, f64) {
+    let Ok(s) = state.lock() else {
+        panic!("sink state");
+    };
+    let left: Vec<f32> = s.data.iter().step_by(2).copied().collect();
+    let crossings = left
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count();
+    let secs = left.len() as f64 / 48_000.0;
+    (secs, crossings as f64 / 2.0 / secs.max(1e-9))
+}
+
+fn last_flush(state: &Mutex<SinkState>) -> Option<f64> {
+    state
+        .lock()
+        .ok()
+        .and_then(|s| s.flushes.last().map(|t| t.as_secs_f64()))
+}
+
+#[test]
+fn audio_tracks_are_listed_and_the_default_one_plays() {
+    for name in ["multi-audio.mkv", "multi-audio.mp4"] {
+        let (p, state) = open(name, true);
+        let tracks: Vec<_> = p
+            .audio_tracks()
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    t.language.as_deref(),
+                    t.sample_rate,
+                    t.channels,
+                    t.is_default,
+                    t.supported,
+                )
+            })
+            .collect();
+        assert_eq!(
+            tracks,
+            [
+                (1, Some("eng"), 44_100, 2, true, true),
+                (2, Some("rus"), 48_000, 1, false, true)
+            ],
+            "{name}"
+        );
+        assert_eq!(p.audio_tracks()[1].label(), "rus · Russian Mono · AAC 1ch");
+        assert_eq!(p.audio_stream().map(|s| s.index), Some(1), "{name}");
+        wait(|| p.audio_finished());
+        let (secs, hz) = heard(&state);
+        assert!((secs - 1.0).abs() < 0.03, "{name}: {secs} s");
+        assert!((400.0..480.0).contains(&hz), "{name}: {hz} Hz");
+    }
+}
+
+#[test]
+fn preferred_language_picks_the_track_at_open() {
+    let config = PipelineConfig {
+        audio_language: Some("rus".into()),
+        ..PipelineConfig::default()
+    };
+    let (p, state) = open_with("multi-audio.mkv", config);
+    assert_eq!(p.audio_stream().map(|s| s.index), Some(2));
+    wait(|| p.audio_finished());
+    let (_, hz) = heard(&state);
+    assert!((830.0..930.0).contains(&hz), "{hz} Hz");
+    // A language the file lacks falls back to the default track.
+    let config = PipelineConfig {
+        audio_language: Some("fre".into()),
+        ..PipelineConfig::default()
+    };
+    let (p, _) = open_with("multi-audio.mp4", config);
+    assert_eq!(p.audio_stream().map(|s| s.index), Some(1));
+}
+
+#[test]
+fn switching_the_audio_track_restarts_at_the_position_with_the_new_stream() {
+    for name in ["multi-audio.mkv", "multi-audio.mp4"] {
+        let (mut p, state) = open(name, true);
+        // Played to the end first: switching after EOF must work too.
+        wait(|| p.audio_finished());
+        let switch = match p.open_audio_track(2) {
+            Ok(s) => s,
+            Err(e) => panic!("{name}: {e}"),
+        };
+        assert_eq!(switch.stream().index, 2);
+        let generation = p.generation();
+        p.switch_audio(switch, Duration::from_millis(500));
+        assert_eq!(p.generation(), generation + 1);
+        assert_eq!(p.audio_stream().map(|s| s.index), Some(2));
+        let decoder = p.audio_decoder();
+        assert_eq!(decoder.map(|d| (d.packets, d.frames)), Some((0, 0)));
+        wait(|| p.audio_finished());
+        assert_eq!(last_flush(&state), Some(0.5), "{name}");
+        let (secs, hz) = heard(&state);
+        assert!((secs - 0.5).abs() < 0.03, "{name}: {secs} s");
+        assert!((830.0..930.0).contains(&hz), "{name}: {hz} Hz");
+        // Video restarted at the position too: the frame showing at 0.5 s.
+        let frames = drain_frames(&p);
+        assert_eq!(frames.first().copied(), Some(0.48), "{name}: {frames:?}");
+    }
+}
+
+#[test]
+fn rapid_switches_and_seeks_settle_on_the_last_track() {
+    let (mut p, state) = open("multi-audio.mkv", true);
+    for (id, at) in [(2, 100), (1, 200), (2, 300)] {
+        let switch = p.open_audio_track(id).unwrap_or_else(|e| panic!("{e}"));
+        p.switch_audio(switch, Duration::from_millis(at));
+    }
+    // A plain seek right after must keep the last switch.
+    p.seek(Duration::from_millis(400));
+    wait(|| p.audio_finished());
+    assert_eq!(last_flush(&state), Some(0.4));
+    let (secs, hz) = heard(&state);
+    assert!((secs - 0.6).abs() < 0.03, "{secs} s");
+    assert!((830.0..930.0).contains(&hz), "{hz} Hz");
+    // And back to the first track.
+    let switch = p.open_audio_track(1).unwrap_or_else(|e| panic!("{e}"));
+    p.switch_audio(switch, Duration::ZERO);
+    wait(|| p.audio_finished());
+    let (_, hz) = heard(&state);
+    assert!((400.0..480.0).contains(&hz), "{hz} Hz");
+}
+
+#[test]
+fn unknown_or_unplayable_audio_tracks_are_refused() {
+    let (p, _) = open("multi-audio.mkv", true);
+    // Stream 0 is the video, 9 does not exist.
+    for id in [0, 9] {
+        assert!(matches!(
+            p.open_audio_track(id),
+            Err(PipelineError::UnknownAudioTrack(i)) if i == id
+        ));
+    }
+    // Without a sink nothing plays audio, so there is nothing to switch.
+    let mut registry = Registry::with_builtin();
+    registry.register(FakeBackend);
+    let config = PipelineConfig {
+        registry,
+        ..PipelineConfig::default()
+    };
+    let p = Pipeline::open(&Source::from(fixture("multi-audio.mkv")), config, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(p.audio_tracks().len(), 2);
+    assert!(matches!(p.open_audio_track(2), Err(PipelineError::NoAudio)));
+    // A registry without an AAC decoder: listed, but not supported.
+    let mut registry = Registry::new();
+    registry.register(FakeBackend);
+    let config = PipelineConfig {
+        registry,
+        ..PipelineConfig::default()
+    };
+    let p = Pipeline::open(&Source::from(fixture("multi-audio.mp4")), config, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.audio_tracks().iter().all(|t| !t.supported));
 }

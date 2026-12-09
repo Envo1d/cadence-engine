@@ -35,6 +35,8 @@ pub(super) struct Track {
     pub(super) info: StreamInfo,
     pub(super) samples: Vec<Sample>,
     timing: Timing,
+    /// The `tkhd` "track enabled" flag (see [`super::mark_defaults`]).
+    pub(super) enabled: bool,
 }
 
 /// What `Track::finish` needs to derive the stream information again after
@@ -69,7 +71,10 @@ pub(super) fn parse_trak(
     fragmented: bool,
 ) -> Result<Option<Track>> {
     let tkhd = find(trak, b"tkhd")?.ok_or_else(|| DemuxError::invalid(FMT, "trak without tkhd"))?;
-    let (v, _flags, mut r) = full_box(tkhd)?;
+    let (v, tkhd_flags, mut r) = full_box(tkhd)?;
+    // tkhd flag 1, "track enabled": FFmpeg and Apple set it on the track
+    // of each kind to play by default and clear it on the alternatives.
+    let enabled = tkhd_flags & 1 != 0;
     let track_id = if v == 1 {
         r.skip(16)?;
         r.u32_be()?
@@ -98,16 +103,26 @@ pub(super) fn parse_trak(
         return Ok(None);
     };
 
-    let handler = match find(mdia, b"hdlr")? {
+    let (handler, handler_name) = match find(mdia, b"hdlr")? {
         Some(h) => {
             let (_, _, mut r) = full_box(h)?;
             r.skip(4)?;
             let mut t = [0u8; 4];
             t.copy_from_slice(r.bytes(4)?);
-            t
+            // reserved, then the name; a truncated box just has no name.
+            let name = r.skip(12).ok().and_then(|()| handler_name(r.rest()));
+            (t, name)
         }
-        None => *b"\0\0\0\0",
+        None => (*b"\0\0\0\0", None),
     };
+    // A track title: `udta/name` (FFmpeg writes the `title` tag there),
+    // else a handler name that is not just the writer's default.
+    let title = find(trak, b"udta")?
+        .map(|udta| find(udta, b"name"))
+        .transpose()?
+        .flatten()
+        .and_then(text)
+        .or(handler_name);
 
     let stbl = find(mdia, b"minf")?
         .map(|minf| find(minf, b"stbl"))
@@ -157,10 +172,12 @@ pub(super) fn parse_trak(
     info.container_id = u64::from(track_id);
     info.media_type = media_type;
     info.language = language;
+    info.title = title;
     let mut track = Track {
         info,
         samples,
         timing,
+        enabled,
     };
     track.finish();
     Ok(Some(track))
@@ -276,6 +293,52 @@ fn matrix_rotation(r: &mut SliceReader<'_>) -> Result<Rotation> {
         (0, -1, 1, 0) => Rotation::Cw270,
         _ => Rotation::None,
     })
+}
+
+/// Names writers put in `hdlr` when the track has no name of its own.
+const GENERIC_HANDLER_NAMES: &[&str] = &[
+    "SoundHandler",
+    "VideoHandler",
+    "SubtitleHandler",
+    "TextHandler",
+    "DataHandler",
+    "Core Media Audio",
+    "Core Media Video",
+    "Core Media Text",
+    "Core Media Closed Caption",
+    "Core Media Metadata",
+    "Apple Sound Media Handler",
+    "Apple Video Media Handler",
+    "Apple Alias Data Handler",
+    "Apple Text Media Handler",
+    "GPAC ISO Audio Handler",
+    "GPAC ISO Video Handler",
+    "GPAC ISO Subtitle Handler",
+    "Mainconcept MP4 Sound Media Handler",
+    "Mainconcept MP4 Video Media Handler",
+    "Bento4 Sound Handler",
+    "Bento4 Video Handler",
+    "L-SMASH Audio Handler",
+    "L-SMASH Video Handler",
+    "ISO Media file produced by Google Inc.",
+];
+
+/// The `hdlr` name as a track title: ISO writes a null-terminated UTF-8
+/// string, QuickTime a Pascal string (length byte first). Writer defaults
+/// such as FFmpeg's "SoundHandler" are not titles.
+fn handler_name(raw: &[u8]) -> Option<String> {
+    let raw = match raw.split_first() {
+        Some((&len, rest)) if usize::from(len) == rest.len() && len > 0 => rest,
+        _ => raw,
+    };
+    text(raw).filter(|n| !GENERIC_HANDLER_NAMES.contains(&n.as_str()))
+}
+
+/// A string box body: UTF-8 up to the first NUL, trimmed; `None` if empty.
+fn text(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..end]).trim().to_owned();
+    (!s.is_empty()).then_some(s)
 }
 
 /// ISO-639-2/T code packed as three 5-bit letters offset by 0x60.
@@ -1054,6 +1117,17 @@ mod tests {
         // "eng" = e(5) n(14) g(7) -> 0b0_00101_01110_00111
         assert_eq!(decode_language(0x15C7), Some("eng".to_owned()));
         assert_eq!(decode_language(0x55C4), None); // "und"
+    }
+
+    #[test]
+    fn handler_names_as_titles() {
+        assert_eq!(handler_name(b"Commentary\0"), Some("Commentary".into()));
+        // QuickTime: Pascal string.
+        assert_eq!(handler_name(b"\x05Dub 2"), Some("Dub 2".into()));
+        assert_eq!(handler_name(b"SoundHandler\0"), None);
+        assert_eq!(handler_name(b"\x0cSoundHandler"), None);
+        assert_eq!(handler_name(b"\0"), None);
+        assert_eq!(handler_name(b""), None);
     }
 
     #[test]
