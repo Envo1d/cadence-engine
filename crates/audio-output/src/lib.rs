@@ -121,6 +121,15 @@ pub(crate) struct Control {
     /// Set with a flush when an idle output is handed to a new player: the
     /// callback also forgets the last speed and any pending change.
     pub(crate) reset_speed: AtomicBool,
+    /// Set by [`AudioOutput::silence`]: the callback plays silence and
+    /// leaves the ring alone.
+    pub(crate) muted: AtomicBool,
+    /// Set by the callback when it hands samples to the device; cleared
+    /// once, muted, it has written enough silence after them that the
+    /// device buffer holds nothing else. A stopped stream keeps what its
+    /// device buffer holds and plays it when started again, so only a clean
+    /// stream may be handed to another player.
+    pub(crate) dirty: AtomicBool,
 }
 
 impl Control {
@@ -139,12 +148,19 @@ impl Control {
             callbacks: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             reset_speed: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
         }
     }
 }
 
 /// The output [`AudioOutput::open_reusable`] left behind, if any.
 static IDLE: Mutex<Option<AudioOutput>> = Mutex::new(None);
+
+/// Longest a playing reusable output waits, when dropped, for its device
+/// buffer to fill with silence (a few callback periods, normally 10-30 ms).
+/// Past it the stream is closed instead of kept.
+const SILENCE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -240,7 +256,13 @@ impl AudioOutput {
         // `play`).
         let (producer, consumer) = sample_ring(ring_samples.saturating_mul(2));
         let control = Arc::new(Control::new());
-        let renderer = Renderer::new(consumer, writer, Arc::clone(&control), format.channels);
+        let renderer = Renderer::new(
+            consumer,
+            writer,
+            Arc::clone(&control),
+            format.channels,
+            format.sample_rate,
+        );
         let (err_tx, errors) = mpsc::channel();
 
         let stream = match sample_format {
@@ -291,9 +313,13 @@ impl AudioOutput {
     ///
     /// The idle output is the same paused stream, rewound: queued samples
     /// discarded, clock held at zero, speed 1, volume 1, counters at zero.
-    /// It is kept only if its [`AudioWriter`] was dropped first and the
+    /// It is kept only if its [`AudioWriter`] was dropped first, the
     /// device reported no error (for the system default device, a change of
-    /// default device is such an error). One output is kept per process;
+    /// default device is such an error) and none of its sound can still be
+    /// heard: the device buffer survives a stop, so a playing output is
+    /// muted until the device has played what it had queued (a few
+    /// milliseconds; dropping waits for it), and one paused with sound
+    /// still buffered is closed. One output is kept per process;
     /// [`release_idle`] closes it.
     pub fn open_reusable(config: &OutputConfig) -> Result<(Self, AudioWriter), OutputError> {
         let idle = lock(&IDLE).take();
@@ -324,6 +350,7 @@ impl AudioOutput {
         c.callbacks.store(0, Ordering::Relaxed);
         c.underruns.store(0, Ordering::Relaxed);
         c.speed_bits.store(Speed::ONE.to_bits(), Ordering::Relaxed);
+        c.muted.store(false, Ordering::Relaxed);
         // Published by the flush below (its generation store is Release).
         c.reset_speed.store(true, Ordering::Relaxed);
         let mut writer = self.writer(producer);
@@ -391,6 +418,16 @@ impl AudioOutput {
         Ok(())
     }
 
+    /// Stops the sound at once, for shutting down: from its next run the
+    /// callback plays silence and leaves the queued samples, the clock and
+    /// the counters alone. It lasts until the output is dropped. Call it
+    /// before stopping whatever writes into the output (a player's decoder
+    /// threads), so nothing more is heard while that winds down; dropping
+    /// a playing reusable output does it too.
+    pub fn silence(&self) {
+        self.control.muted.store(true, Ordering::Release);
+    }
+
     /// Linear gain applied in the callback, clamped to `0.0..=2.0`.
     pub fn set_volume(&self, volume: f32) {
         let v = if volume.is_finite() {
@@ -442,11 +479,25 @@ impl Drop for AudioOutput {
         };
         // Keep only a healthy stream whose writer is gone; otherwise it
         // closes here.
-        if stream.pause().is_err()
-            || lock(&self.returned).is_none()
+        if lock(&self.returned).is_none()
             || self.failed.load(Ordering::Relaxed)
             || self.errors.try_recv().is_ok()
         {
+            return;
+        }
+        // Stopping a stream does not empty the device buffer: whatever is
+        // in it would be the first thing the next player plays. A playing
+        // stream is muted until the device has taken everything queued
+        // before the silence; one stopped with sound in its buffer is
+        // closed.
+        if self.playing {
+            self.control.muted.store(true, Ordering::Release);
+            let start = Instant::now();
+            while self.control.dirty.load(Ordering::Acquire) && start.elapsed() < SILENCE_TIMEOUT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if stream.pause().is_err() || self.control.dirty.load(Ordering::Acquire) {
             return;
         }
         self.clock.freeze(Instant::now());

@@ -520,7 +520,7 @@ checksum = "1254ebf6529f3763c491acfb5ab6e960809e3c75a38584cc664f8c5667fb7107"
 
 [[package]]
 name = "audio-output"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "engine-audio",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "engine-player"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "audio-output",
  "engine-audio",

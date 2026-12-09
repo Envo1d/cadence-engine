@@ -24,6 +24,7 @@ pub(crate) struct Renderer {
     clock: ClockWriter,
     control: Arc<Control>,
     channels: usize,
+    sample_rate: u32,
     seen_gen: u64,
     /// Speed of the samples being played.
     speed: Speed,
@@ -31,6 +32,9 @@ pub(crate) struct Renderer {
     pending_speed: Option<(usize, Speed)>,
     seen_speed_gen: u64,
     scratch: Box<[f32]>,
+    /// While [`Control::muted`]: frames still to write before the device
+    /// buffer holds nothing but silence (`None` until the first muted run).
+    residue: Option<u64>,
 }
 
 impl Renderer {
@@ -39,6 +43,7 @@ impl Renderer {
         clock: ClockWriter,
         control: Arc<Control>,
         channels: u16,
+        sample_rate: u32,
     ) -> Self {
         let channels = usize::from(channels.max(1));
         // A whole number of frames, so a pass never splits one.
@@ -48,11 +53,13 @@ impl Renderer {
             clock,
             control,
             channels,
+            sample_rate,
             seen_gen: 0,
             speed: Speed::ONE,
             pending_speed: None,
             seen_speed_gen: 0,
             scratch: vec![0.0; scratch_len].into_boxed_slice(),
+            residue: None,
         }
     }
 
@@ -63,6 +70,11 @@ impl Renderer {
     {
         let c = Arc::clone(&self.control);
         c.callbacks.fetch_add(1, Ordering::Relaxed);
+        if c.muted.load(Ordering::Acquire) {
+            self.render_muted(out, latency);
+            return;
+        }
+        self.residue = None;
         self.apply_flush();
         self.take_speed_change();
 
@@ -106,6 +118,9 @@ impl Renderer {
         if filled < wanted && had_audio && !ended {
             c.underruns.fetch_add(1, Ordering::Relaxed);
         }
+        if filled > 0 {
+            c.dirty.store(true, Ordering::Release);
+        }
         match switched_at {
             Some(first) if first > 0 => {
                 let first = (first / self.channels) as u64;
@@ -119,6 +134,39 @@ impl Renderer {
                 );
             }
             _ => self.clock.advance(frames, self.speed, now, latency),
+        }
+    }
+
+    /// Muted (see `AudioOutput::silence`): plays silence and leaves the
+    /// ring, the clock and the counters alone. Once the silence written
+    /// since the first muted run covers what the device had buffered then
+    /// (`latency` is an upper bound of it), no sample of this output can be
+    /// heard any more, even after the stream is stopped and started again:
+    /// `dirty` is cleared.
+    fn render_muted<T>(&mut self, out: &mut [T], latency: Duration)
+    where
+        T: Sample,
+    {
+        for o in out.iter_mut() {
+            *o = T::EQUILIBRIUM;
+        }
+        let frames = (out.len() / self.channels) as u64;
+        match &mut self.residue {
+            None => {
+                let ns = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX);
+                let buffered = ns
+                    .saturating_mul(u64::from(self.sample_rate))
+                    .div_ceil(1_000_000_000);
+                self.residue = Some(buffered);
+            }
+            Some(left) => {
+                *left = left.saturating_sub(frames);
+                // At least one run after the first, whatever the backend
+                // reports as latency.
+                if *left == 0 {
+                    self.control.dirty.store(false, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -198,7 +246,7 @@ mod tests {
         let (producer, consumer) = sample_ring(64);
         let control = Arc::new(Control::new());
         Rig {
-            renderer: Renderer::new(consumer, writer, Arc::clone(&control), 2),
+            renderer: Renderer::new(consumer, writer, Arc::clone(&control), 2, 1000),
             producer,
             control,
             clock,
@@ -274,7 +322,7 @@ mod tests {
         };
         let (mut producer, consumer) = sample_ring(20_000);
         let control = Arc::new(Control::new());
-        let mut renderer = Renderer::new(consumer, writer, control, 2);
+        let mut renderer = Renderer::new(consumer, writer, control, 2, 48_000);
         let data: Vec<f32> = (0..10_000).map(|i| (i % 100) as f32 / 100.0).collect();
         assert_eq!(producer.push(&data), 10_000);
         let mut out = vec![0.0f32; 10_000];
@@ -371,5 +419,55 @@ mod tests {
         let mut out = [0.0f32; 3];
         r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
         assert_eq!(out, [0.1, 0.2, 0.0]);
+    }
+
+    #[test]
+    fn audible_output_is_dirty_until_silence_covers_the_device_buffer() {
+        let mut r = rig();
+        let dirty = |r: &Rig| r.control.dirty.load(Ordering::Acquire);
+        let mut out = [0.0f32; 8];
+        // Nothing played yet: the device holds no sample of ours.
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        assert!(!dirty(&r));
+        r.producer.push(&[0.5; 16]);
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        assert!(dirty(&r));
+
+        // Muted with 6 ms (6 frames at 1 kHz) buffered in the device.
+        r.control.muted.store(true, Ordering::Release);
+        let played = r.clock.frames_played();
+        let underruns = r.control.underruns.load(Ordering::Relaxed);
+        let mut out = [9.0f32; 8];
+        r.renderer
+            .render(&mut out, Instant::now(), Duration::from_millis(6));
+        assert_eq!(out, [0.0; 8], "muted: silence at once");
+        assert!(dirty(&r), "the device still holds 6 frames of sound");
+        // 4 more frames of silence: 2 frames of sound still ahead of them.
+        r.renderer
+            .render(&mut out, Instant::now(), Duration::from_millis(6));
+        assert!(dirty(&r));
+        r.renderer
+            .render(&mut out, Instant::now(), Duration::from_millis(6));
+        assert!(!dirty(&r), "only silence left in the device");
+        // The ring, the clock and the counters were left alone.
+        assert_eq!(r.clock.frames_played(), played);
+        assert_eq!(r.control.underruns.load(Ordering::Relaxed), underruns);
+        r.control.muted.store(false, Ordering::Release);
+        let mut out = [0.0f32; 8];
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        assert_eq!(out, [0.5; 8], "the queued samples play once unmuted");
+    }
+
+    #[test]
+    fn muted_without_reported_latency_still_waits_one_more_run() {
+        let mut r = rig();
+        r.producer.push(&[0.5; 4]);
+        let mut out = [0.0f32; 4];
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        r.control.muted.store(true, Ordering::Release);
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        assert!(r.control.dirty.load(Ordering::Acquire));
+        r.renderer.render(&mut out, Instant::now(), Duration::ZERO);
+        assert!(!r.control.dirty.load(Ordering::Acquire));
     }
 }

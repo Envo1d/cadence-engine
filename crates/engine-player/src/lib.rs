@@ -1050,6 +1050,18 @@ impl Player {
     }
 }
 
+impl Drop for Player {
+    /// Silences the device first: the decoder threads stop (and the
+    /// pipeline joins them) before the output closes, and nothing of this
+    /// file may be heard meanwhile, nor by the next player that takes the
+    /// output (see `AudioOutput::open_reusable`).
+    fn drop(&mut self) {
+        if let Some(o) = &self.output {
+            o.silence();
+        }
+    }
+}
+
 /// The track shown after opening: a subtitle file next to the video (the
 /// user put it there to see it), else a forced stream, else a stream the
 /// file marks as default.

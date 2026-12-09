@@ -1,7 +1,7 @@
 [package]
 name = "audio-output"
 description = "Audio device output for cadence-engine via cpal (WASAPI on Windows, CoreAudio on macOS, ALSA/PulseAudio on Linux)."
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
