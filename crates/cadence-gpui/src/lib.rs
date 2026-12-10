@@ -30,6 +30,17 @@
 //! frames, longer ones arm a timer, and a paused or stopped player draws
 //! nothing until something changes.
 //!
+//! # Subtitles
+//!
+//! `video_view` draws the selected subtitle track over the picture. How
+//! text subtitles look (font, size, colours, outline, background box,
+//! margins, whether the file's own styling counts) is a [`SubtitleStyle`],
+//! set with `VideoPlayer::set_subtitle_style`. An app that wants to draw
+//! subtitles itself turns the built-in drawing off with
+//! `VideoPlayer::set_draw_subtitles(false)` and reads the cues from
+//! `VideoPlayer::subtitles` and the picture's rectangle from
+//! `VideoPlayer::picture_bounds`.
+//!
 //! The crate builds on Windows and macOS; gpui 0.2.2 does not currently
 //! build on Linux, so there it contains nothing but this documentation.
 
@@ -40,5 +51,7 @@ mod subtitles;
 #[cfg(any(windows, target_os = "macos"))]
 mod view;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub use subtitles::SubtitleStyle;
 #[cfg(any(windows, target_os = "macos"))]
 pub use view::{VideoPlayer, VideoPlayerEvent, fit_in, video_view};

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use std::path::Path;
 
-use crate::subtitles::Placed;
+use crate::subtitles::{Placed, SubtitleStyle};
 use cadence::{
     AudioTrack, Cue, FrameConverter, Player, PlayerEvent, PlayerState, SubtitleTrack, Timestamp,
     TrackId,
@@ -75,6 +75,12 @@ pub struct VideoPlayer {
     retired: Vec<Arc<RenderImage>>,
     /// Subtitle pictures on screen, as gpui images.
     pictures: crate::subtitles::Pictures,
+    /// How text subtitles are drawn.
+    subtitle_style: SubtitleStyle,
+    /// Whether the view draws subtitles; `false` when the app does.
+    draw_subtitles: bool,
+    /// Where the picture was last drawn, in window coordinates.
+    picture_bounds: Option<Bounds<Pixels>>,
     /// Redraws when the next frame is due (dropping it cancels the timer).
     timer: Option<Task<()>>,
     /// Turns wake-ups from the decoder threads into redraws.
@@ -122,6 +128,9 @@ impl VideoPlayer {
             image: None,
             retired: Vec::new(),
             pictures: crate::subtitles::Pictures::default(),
+            subtitle_style: SubtitleStyle::default(),
+            draw_subtitles: true,
+            picture_bounds: None,
             timer: None,
             _wake: wake,
             last_state,
@@ -280,6 +289,51 @@ impl VideoPlayer {
         r
     }
 
+    /// How text subtitles are drawn.
+    pub fn subtitle_style(&self) -> &SubtitleStyle {
+        &self.subtitle_style
+    }
+
+    /// Changes how text subtitles are drawn, from the next frame on.
+    pub fn set_subtitle_style(&mut self, style: SubtitleStyle, cx: &mut Context<Self>) {
+        if style != self.subtitle_style {
+            self.subtitle_style = style;
+            cx.notify();
+        }
+    }
+
+    /// Whether [`video_view`] draws the subtitles (the default).
+    pub fn draws_subtitles(&self) -> bool {
+        self.draw_subtitles
+    }
+
+    /// With `false`, [`video_view`] draws no subtitles, text or bitmap,
+    /// and the app draws them itself: the selected track still runs, its
+    /// cues are in [`subtitles`](Self::subtitles), and
+    /// [`VideoPlayerEvent::SubtitlesChanged`] says when they change.
+    /// [`picture_bounds`](Self::picture_bounds) says where the picture is.
+    pub fn set_draw_subtitles(&mut self, draw: bool, cx: &mut Context<Self>) {
+        if draw != self.draw_subtitles {
+            self.draw_subtitles = draw;
+            cx.notify();
+        }
+    }
+
+    /// The cues on screen now, lowest layer first (empty with no track
+    /// selected). Text cues carry their spans, placement and size; bitmap
+    /// cues their picture (`Cue::image`) and its rectangle on the picture.
+    pub fn subtitles(&self) -> &[Cue] {
+        self.player.subtitles()
+    }
+
+    /// The rectangle the video picture occupied when [`video_view`] last
+    /// drew it, in window coordinates (inside the letterbox bars); `None`
+    /// before the first frame. Subtitle positions and sizes are fractions
+    /// of this rectangle. It is one frame late after a resize.
+    pub fn picture_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.picture_bounds
+    }
+
     /// Loads a subtitle file as a new track and shows it.
     pub fn add_subtitle_file(
         &mut self,
@@ -338,11 +392,7 @@ impl VideoPlayer {
 
     /// Advances the player and returns the image to draw in a box of
     /// `max` device pixels, plus whether the view should keep redrawing.
-    fn tick(
-        &mut self,
-        max: (u32, u32),
-        cx: &mut Context<Self>,
-    ) -> (Option<Arc<RenderImage>>, Vec<Cue>, Vec<Placed>, bool) {
+    fn tick(&mut self, max: (u32, u32), cx: &mut Context<Self>) -> Tick {
         self.player.update();
         self.report(cx);
         if let Some(frame) = self.player.current_frame() {
@@ -384,19 +434,37 @@ impl VideoPlayer {
             }
             None => false,
         };
-        let cues = self.player.subtitles().to_vec();
+        let cues = if self.draw_subtitles {
+            self.player.subtitles().to_vec()
+        } else {
+            Vec::new()
+        };
+        // Without cues this also releases the pictures on screen.
         let pictures = self.pictures.update(&cues, &mut self.retired);
-        (
-            self.image.as_ref().map(|(_, i)| i.clone()),
+        Tick {
+            image: self.image.as_ref().map(|(_, i)| i.clone()),
             cues,
             pictures,
+            style: self.subtitle_style.clone(),
             keep_drawing,
-        )
+            retired: Vec::new(),
+        }
     }
 
     fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.retired)
     }
+}
+
+/// What one paint of [`video_view`] draws.
+struct Tick {
+    image: Option<Arc<RenderImage>>,
+    cues: Vec<Cue>,
+    pictures: Vec<Placed>,
+    style: SubtitleStyle,
+    keep_drawing: bool,
+    /// Images to drop from the sprite atlas.
+    retired: Vec<Arc<RenderImage>>,
 }
 
 impl Render for VideoPlayer {
@@ -436,17 +504,27 @@ pub fn fit_in(bounds: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
 /// the space the layout gives it. Give it a size (`.size_full()`, `.w()`,
 /// `.h()`, ...) as you would a `div`.
 pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
+    let painted = player.clone();
     canvas(
         move |bounds, window, cx: &mut App| {
             let scale = window.scale_factor();
             let device = |v: Pixels| (f32::from(v) * scale).round().max(0.0) as u32;
             let max = (device(bounds.size.width), device(bounds.size.height));
             player.update(cx, |p, cx| {
-                let (image, cues, pictures, keep_drawing) = p.tick(max, cx);
-                (image, cues, pictures, keep_drawing, p.take_retired())
+                let mut tick = p.tick(max, cx);
+                tick.retired = p.take_retired();
+                tick
             })
         },
-        move |bounds, (image, cues, pictures, keep_drawing, retired), window, cx| {
+        move |bounds, tick, window, cx| {
+            let Tick {
+                image,
+                cues,
+                pictures,
+                style,
+                keep_drawing,
+                retired,
+            } = tick;
             for old in retired {
                 // Frees an old frame's or subtitle picture's space in the
                 // sprite atlas.
@@ -459,7 +537,8 @@ pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
                 let rect = fit_in(bounds, aspect_of(&image).unwrap_or(1.0));
                 let _ = window.paint_image(rect, Corners::default(), image, 0, false);
                 crate::subtitles::paint_pictures(rect, &pictures, window);
-                crate::subtitles::paint(rect, &cues, window, cx);
+                crate::subtitles::paint(rect, &cues, &style, window, cx);
+                painted.update(cx, |p, _| p.picture_bounds = Some(rect));
             }
             if keep_drawing {
                 window.request_animation_frame();

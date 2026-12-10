@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Space play/pause, Left/Right seek -/+5 s, Up/Down volume, `[` and `]` speed
-//! -/+0.25x, S next subtitle track (then none), A next audio track, Esc quit.
+//! -/+0.25x, S next subtitle track (then none), T subtitle look (default or
+//! boxed yellow), A next audio track, Esc quit.
 //! With several audio tracks a row of buttons picks one.
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -22,7 +23,7 @@ fn main() {
 mod app {
     use std::time::Duration;
 
-    use cadence_gpui::{VideoPlayer, VideoPlayerEvent, cadence, video_view};
+    use cadence_gpui::{SubtitleStyle, VideoPlayer, VideoPlayerEvent, cadence, video_view};
     use gpui::{
         App, Application, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding,
         SharedString, Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*,
@@ -40,10 +41,25 @@ mod app {
             SpeedDown,
             SpeedUp,
             CycleSubtitles,
+            ToggleSubtitleStyle,
             CycleAudio,
             Quit
         ]
     );
+
+    /// An app's own subtitle look: larger yellow text on a dark box, raised
+    /// off the bottom edge, ignoring the file's colours and placement.
+    fn boxed_subtitles() -> SubtitleStyle {
+        SubtitleStyle {
+            font_size: 0.065,
+            color: gpui::yellow(),
+            outline_width: 0.0,
+            background: Some(gpui::black().opacity(0.65)),
+            margin_vertical: 0.08,
+            file_styles: false,
+            ..Default::default()
+        }
+    }
 
     struct PlayerWindow {
         video: Entity<VideoPlayer>,
@@ -248,6 +264,16 @@ mod app {
                         v.cycle_subtitle_track(cx);
                     });
                 }))
+                .on_action(cx.listener(|this, _: &ToggleSubtitleStyle, _, cx| {
+                    this.with_video(cx, |v, cx| {
+                        let style = if *v.subtitle_style() == SubtitleStyle::default() {
+                            boxed_subtitles()
+                        } else {
+                            SubtitleStyle::default()
+                        };
+                        v.set_subtitle_style(style, cx);
+                    });
+                }))
                 .on_action(cx.listener(|this, _: &CycleAudio, _, cx| {
                     this.select_audio(None, cx);
                 }))
@@ -337,6 +363,7 @@ mod app {
                 KeyBinding::new("[", SpeedDown, None),
                 KeyBinding::new("]", SpeedUp, None),
                 KeyBinding::new("s", CycleSubtitles, None),
+                KeyBinding::new("t", ToggleSubtitleStyle, None),
                 KeyBinding::new("a", CycleAudio, None),
                 KeyBinding::new("escape", Quit, None),
             ]);

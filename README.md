@@ -25,7 +25,7 @@ What works today:
 | Audio | PCM, MP3, AAC, Vorbis, FLAC, Opus; resampling, channel mixing, WASAPI output through cpal; several audio tracks: listed with language/title/codec/channels, chosen by language at open, switched during playback (`A` in the example players) |
 | Playback | play/pause, frame-accurate seek, A/V sync on the audio clock, speed 0.25x–4x with pitch kept (WSOLA), FrameReady waker for on-demand redraw |
 | Picture | 10/12-bit and 4:2:2/4:4:4 formats, 4K, rotation from container metadata, colour metadata, HDR10 tone mapping to SDR |
-| Subtitles | SRT, ASS/SSA, WebVTT, mov_text from MKV/MP4 and sidecar files (UTF-8, UTF-16 or a detected legacy code page such as CP1251); track switching; drawing in `cadence-gpui` |
+| Subtitles | SRT, ASS/SSA, WebVTT, mov_text from MKV/MP4 and sidecar files (UTF-8, UTF-16 or a detected legacy code page such as CP1251); track switching; drawing in `cadence-gpui` with an app-set style (font, size, colours, outline, background box, margins) or by the app itself |
 | Metadata | tags and cover art (FLAC, Ogg, MP3 ID3v2, MP4, Matroska attachments) |
 | Integration | `cadence` facade, `cadence-gpui` element, command-line tools |
 
