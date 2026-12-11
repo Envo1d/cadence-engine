@@ -1,7 +1,7 @@
 [package]
 name = "cadence-player"
 description = "A minimal windowed video player on top of the cadence facade: A/V sync, seeking, zero-copy D3D11 presentation."
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,6 +12,10 @@ cadence.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winit.workspace = true
+
+[features]
+# FFmpeg software decoding (see the `ffmpeg` feature of cadence).
+ffmpeg = ["cadence/ffmpeg"]
 
 [lints]
 workspace = true

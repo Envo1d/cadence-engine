@@ -1,7 +1,7 @@
 [package]
 name = "cadence-decode"
 description = "Decodes a media file with cadence-engine and reports per-stream results; for testing decoder backends."
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 codec-av1.workspace = true
+codec-ffmpeg = { workspace = true, optional = true }
 codec-h264.workspace = true
+codec-rust-h264.workspace = true
 codec-prores.workspace = true
 codec-vp8.workspace = true
 codec-vp9.workspace = true
@@ -20,6 +22,11 @@ engine-media.workspace = true
 engine-video.workspace = true
 platform-windows.workspace = true
 video-renderer.workspace = true
+
+[features]
+# FFmpeg software decoders (`--backend ffmpeg`); needs FFmpeg and libclang
+# at build time (see the codec-ffmpeg crate).
+ffmpeg = ["dep:codec-ffmpeg"]
 
 [lints]
 workspace = true

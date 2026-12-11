@@ -1,0 +1,18 @@
+[package]
+name = "codec-rust-h264"
+description = "Software H.264 decoding for cadence-engine through the pure-Rust rust_h264 crate (Baseline to High 4:2:2, 8 and 10 bit). Experimental: registered only by cadence-decode, for comparison."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-codec.workspace = true
+engine-core.workspace = true
+engine-media.workspace = true
+engine-video.workspace = true
+rust_h264.workspace = true
+
+[lints]
+workspace = true

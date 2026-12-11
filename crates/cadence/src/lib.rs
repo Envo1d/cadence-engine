@@ -142,6 +142,10 @@ impl Player {
             codec_vp9::register(&mut registry);
             codec_vp8::register(&mut registry);
             codec_prores::register(&mut registry);
+            // Optional FFmpeg: before the platform, so it outranks Media
+            // Foundation's software decoder; hardware still comes first.
+            #[cfg(feature = "ffmpeg")]
+            codec_ffmpeg::register(&mut registry);
             #[cfg(windows)]
             {
                 gpu = want_gpu

@@ -2,13 +2,15 @@
 //! reports which backend was used, how many frames came out and how fast.
 //!
 //! ```text
-//! cadence-decode [--hw | --sw] [--threads N] [--hashes] [--wav OUT.wav]
+//! cadence-decode [--hw | --sw] [--threads N] [--backend NAME] [--hashes] [--wav OUT.wav]
 //!                [--convert WxH [--snapshot OUT.ppm]] <file>
 //! ```
 //!
 //! * `--hw` requires a hardware video decoder, `--sw` forbids one
 //!   (default: prefer hardware, fall back to software).
 //! * `--threads` sets the worker threads of software decoders (default: auto).
+//! * `--backend NAME` decodes video only with that backend (e.g.
+//!   `media-foundation`, `oxideav-h264`), to compare backends on one file.
 //! * `--hashes` prints a content hash per video frame in presentation order;
 //!   H.264, HEVC, VP8, VP9 and AV1 decoding is bit-exact, so the hashes must
 //!   match FFmpeg's.
@@ -35,18 +37,20 @@ use engine_video::VideoFrame;
 struct Args {
     options: DecoderOptions,
     hashes: bool,
+    backend: Option<String>,
     wav: Option<PathBuf>,
     convert: Option<(u32, u32)>,
     snapshot: Option<PathBuf>,
     file: PathBuf,
 }
 
-const USAGE: &str = "usage: cadence-decode [--hw | --sw] [--threads N] [--hashes] \
+const USAGE: &str = "usage: cadence-decode [--hw | --sw] [--threads N] [--backend NAME] [--hashes] \
                      [--wav OUT.wav] [--convert WxH [--snapshot OUT.ppm]] <file>";
 
 fn parse_args() -> Result<Args, String> {
     let mut options = DecoderOptions::default();
     let mut hashes = false;
+    let mut backend = None;
     let mut wav = None;
     let mut convert = None;
     let mut snapshot = None;
@@ -63,6 +67,10 @@ fn parse_args() -> Result<Args, String> {
                 options.threads = Some(n.ok_or("--threads needs a positive number")?);
             }
             Some("--hashes") => hashes = true,
+            Some("--backend") => {
+                let name = it.next().and_then(|n| n.into_string().ok());
+                backend = Some(name.ok_or("--backend needs a name")?);
+            }
             Some("--snapshot") => {
                 snapshot = Some(PathBuf::from(it.next().ok_or("--snapshot needs a path")?));
             }
@@ -82,6 +90,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         options,
         hashes,
+        backend,
         wav,
         convert,
         snapshot,
@@ -122,6 +131,10 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     codec_vp9::register(&mut registry);
     codec_vp8::register(&mut registry);
     codec_prores::register(&mut registry);
+    // Before the platform, as the facade does: FFmpeg outranks Media
+    // Foundation's software decoder (hardware decoders still come first).
+    #[cfg(feature = "ffmpeg")]
+    codec_ffmpeg::register(&mut registry);
     let mut converter = match args.convert {
         Some(max) => Some(Converter::new(&mut registry, max, args.snapshot.is_some())?),
         None => {
@@ -133,6 +146,8 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     // oxideav-h264 takes High 10, 4:2:2 and 4:4:4 (and everything when the
     // platform has no decoder).
     codec_h264::register(&mut registry);
+    // Experimental, for comparison only: `--backend rust-h264`.
+    codec_rust_h264::register(&mut registry);
 
     let mut demuxer = engine_demux::open_file(&args.file)?;
     let streams = demuxer.streams().to_vec();
@@ -161,7 +176,17 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut video: Option<(usize, Box<dyn VideoDecoder>)> = None;
     if let Some(s) = video_stream {
-        match registry.open_video(s, &args.options) {
+        let exclude: Vec<&str> = match &args.backend {
+            Some(only) => {
+                let names: Vec<&str> = registry.backends().map(|b| b.name()).collect();
+                if !names.contains(&only.as_str()) {
+                    return Err(format!("no backend {only}; have {}", names.join(", ")).into());
+                }
+                names.into_iter().filter(|n| n != only).collect()
+            }
+            None => Vec::new(),
+        };
+        match registry.open_video_excluding(s, &args.options, &exclude) {
             Ok(o) => {
                 println!(
                     "video #{}: {} via {} ({:?})",

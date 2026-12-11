@@ -1,7 +1,7 @@
 [package]
 name = "cadence-gpui"
 description = "gpui integration for cadence-engine: a VideoPlayer entity and a video_view element."
-version = "0.1.2"
+version = "0.1.3"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,6 +17,10 @@ cadence.workspace = true
 gpui.workspace = true
 image.workspace = true
 async-channel.workspace = true
+
+[features]
+# FFmpeg software decoding (see the `ffmpeg` feature of cadence).
+ffmpeg = ["cadence/ffmpeg"]
 
 [lints]
 workspace = true

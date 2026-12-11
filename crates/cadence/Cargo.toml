@@ -1,7 +1,7 @@
 [package]
 name = "cadence"
 description = "cadence-engine for applications: one dependency with the player, the platform decoders and the renderer."
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 codec-av1.workspace = true
+codec-ffmpeg = { workspace = true, optional = true }
 codec-h264.workspace = true
 codec-prores.workspace = true
 codec-vp8.workspace = true
@@ -21,6 +22,12 @@ engine-video.workspace = true
 engine-player.workspace = true
 platform-windows.workspace = true
 video-renderer.workspace = true
+
+[features]
+# FFmpeg (libavcodec) software decoding for H.264 and HEVC, ranked before
+# the platform's software decoders. Needs FFmpeg's shared libraries and
+# headers plus libclang to build (see codec-ffmpeg and ADR 0026).
+ffmpeg = ["dep:codec-ffmpeg"]
 
 [dev-dependencies]
 engine-audio.workspace = true
