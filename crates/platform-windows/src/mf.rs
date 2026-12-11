@@ -36,6 +36,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use engine_codec::bitstream::AnnexBConverter;
+use engine_codec::h264::SequenceParameters;
 use engine_codec::{
     BackendKind, DecodeError, DecoderBackend, DecoderOptions, Result, VideoDecoder,
 };
@@ -271,6 +272,9 @@ impl MfVideoDecoder {
         let converter = match codec {
             CodecId::H264 => {
                 check_h264_profile(extra)?;
+                if !matches!(device, Device::None) {
+                    check_h264_hardware_limits(extra)?;
+                }
                 AnnexBConverter::from_extra_data(extra, false)?
             }
             CodecId::Hevc => AnnexBConverter::from_extra_data(extra, true)?,
@@ -993,6 +997,37 @@ fn check_h264_profile(extra_data: Option<&[u8]>) -> Result<()> {
     };
     Err(DecodeError::Unsupported(format!(
         "H.264 {name} profile (only 8-bit 4:2:0 is supported)"
+    )))
+}
+
+/// Refuses H.264 streams whose frame size or decoded picture buffer exceeds
+/// level 5.2, so the registry hands them to a software decoder.
+///
+/// DXVA's H.264 profiles are specified up to level 5.1/5.2. The Microsoft
+/// decoder does not refuse a stream beyond that: a level 6 stream with 16
+/// reference frames at 3840x2160 (a DPB of 518 400 macroblocks, 2.8 times
+/// what level 5.2 allows) decodes on the GPU with corrupted pictures that
+/// differ from run to run, the same in the Windows player. LAV Filters
+/// refuses such streams for hardware decoding too. See ADR 0025.
+///
+/// Only the out-of-band SPS (`avcC`) is checked; an Annex B stream without
+/// extra data passes. An `avcC` whose SPS cannot be parsed passes as
+/// well: the decoder itself is the authority on what it cannot read.
+fn check_h264_hardware_limits(extra_data: Option<&[u8]>) -> Result<()> {
+    let Some(sps) = extra_data.and_then(|e| SequenceParameters::from_avcc(e).ok()) else {
+        return Ok(());
+    };
+    if sps.fits_level_5_2_memory() {
+        return Ok(());
+    }
+    Err(DecodeError::Unsupported(format!(
+        "H.264 level {}.{} {}x{} with a {}-frame picture buffer exceeds the \
+         level 5.2 limits of hardware decoders",
+        sps.level_idc / 10,
+        sps.level_idc % 10,
+        sps.width_mbs * 16,
+        sps.height_mbs * 16,
+        sps.dpb_frames(),
     )))
 }
 

@@ -392,3 +392,54 @@ fn shared_gpu_context_is_reused() {
     assert!(!a.is_lost());
     assert_eq!(a.device().as_raw(), b.device().as_raw());
 }
+
+/// A stream like `h264-aac.mp4` but whose `avcC` carries the SPS of a level
+/// 6.0, 16-reference 3840x2160 stream (x264; the same fields as the file of
+/// ADR 0025). Only opened, never decoded.
+fn uhd_level_6_stream() -> engine_media::StreamInfo {
+    const SPS: [u8; 28] = [
+        0x67, 0x64, 0x00, 0x3c, 0xac, 0x76, 0x11, 0x00, 0xf0, 0x01, 0x0f, 0xb0, 0x11, 0x00, 0x00,
+        0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x0f, 0x08, 0x04, 0x18, 0x46,
+    ];
+    let demuxer = open_file(fixture("h264-aac.mp4")).unwrap_or_else(|e| panic!("{e}"));
+    let mut stream = demuxer
+        .streams()
+        .iter()
+        .find(|s| s.media_type == MediaType::Video)
+        .cloned()
+        .unwrap_or_else(|| panic!("no video"));
+    let mut avcc = vec![1, 0x64, 0x00, 0x3c, 0xFF, 0xE1];
+    avcc.extend_from_slice(&(SPS.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&SPS);
+    avcc.extend_from_slice(&[1, 0, 4, 0x68, 0xeb, 0xe3, 0xcb]);
+    stream.codec.extra_data = Some(avcc.into());
+    if let engine_media::MediaParams::Video(v) = &mut stream.codec.params {
+        v.width = 3840;
+        v.height = 2160;
+    }
+    stream
+}
+
+/// The Microsoft decoder accepts such a stream on DXVA and decodes it with
+/// corrupted, run-to-run different pictures; it must go to the software
+/// decoder instead (ADR 0025).
+#[test]
+fn h264_beyond_level_5_2_picture_buffer_avoids_hardware() {
+    let stream = uhd_level_6_stream();
+    let mut registries = vec![("own device", registry())];
+    registries.extend(gpu_registry().map(|r| ("shared device", r)));
+    for (what, r) in registries {
+        match r.open_video(&stream, &options(HardwarePolicy::Require, None)) {
+            Ok(o) => panic!("{what}: opened on {} despite the DPB", o.backend),
+            Err(e) => assert!(
+                e.to_string().contains("level 5.2"),
+                "{what}: unexpected error {e}"
+            ),
+        }
+        let opened = r
+            .open_video(&stream, &options(HardwarePolicy::Prefer, None))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(opened.kind, BackendKind::Software, "{what}");
+        assert_eq!(opened.backend, "media-foundation", "{what}");
+    }
+}

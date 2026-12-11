@@ -176,7 +176,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut a_stats = Stats::default();
     let mut v_stats = Stats::default();
     let mut a_frames: Vec<AudioFrame> = Vec::new();
-    let mut v_frames: Vec<VideoFrame> = Vec::new();
+    let mut v_frames: Vec<FrameHash> = Vec::new();
     let keep_video = args.hashes;
 
     while let Some(p) = demuxer.read_packet()? {
@@ -266,8 +266,8 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 f.pts.map_or("-".into(), |p| p.to_string()),
                 f.width,
                 f.height,
-                f.format.name(),
-                f.content_hash().unwrap_or(0)
+                f.format,
+                f.hash
             );
         }
     }
@@ -285,7 +285,7 @@ fn receive_video(
     dec: &mut dyn VideoDecoder,
     stats: &mut Stats,
     converter: &mut Option<Converter>,
-    keep: &mut Vec<VideoFrame>,
+    keep: &mut Vec<FrameHash>,
     keep_video: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
@@ -299,10 +299,27 @@ fn receive_video(
             c.convert(&f)?;
         }
         if keep_video {
-            // A copy, so the GPU texture goes back to the decoder.
-            keep.push(if f.is_gpu() { f.to_cpu()? } else { f });
+            // Only the hash is kept: whole frames of a long 4K file would
+            // not fit in memory. GPU frames are read back for it.
+            let cpu = if f.is_gpu() { f.to_cpu()? } else { f };
+            keep.push(FrameHash {
+                pts: cpu.pts,
+                width: cpu.width,
+                height: cpu.height,
+                format: cpu.format.name(),
+                hash: cpu.content_hash().unwrap_or(0),
+            });
         }
     }
+}
+
+/// What `--hashes` prints for a decoded frame.
+struct FrameHash {
+    pts: Option<i64>,
+    width: u32,
+    height: u32,
+    format: &'static str,
+    hash: u64,
 }
 
 /// Times the GPU conversion of decoded frames to BGRA (`--convert`).

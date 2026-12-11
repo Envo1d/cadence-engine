@@ -37,6 +37,7 @@
 
 pub mod bitstream;
 mod error;
+pub mod h264;
 mod registry;
 
 pub mod aac;
