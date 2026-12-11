@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "engine-codec"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "claxon",
  "engine-audio",
@@ -1901,7 +1901,7 @@ version = "0.1.0"
 
 [[package]]
 name = "engine-demux"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "engine-core",
  "engine-io",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "engine-pipeline"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "engine-audio",
  "engine-codec",

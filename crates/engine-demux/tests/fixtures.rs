@@ -163,7 +163,9 @@ fn check_seek(name: &str) {
             s.time_base.ticks_to_duration(s.start_time?.max(0))
         })
         .map_or(0.0, |t| t.as_secs_f64());
-    for target_ms in [0u64, 500, 900, 300] {
+    // 780 ms: the keyframe at 0.8 s is decoded before the B-frame shown at
+    // 0.76 s (h264-aac.mp4), so it must not be chosen.
+    for target_ms in [0u64, 500, 900, 300, 780] {
         let target = Duration::from_millis(target_ms);
         if let Err(e) = d.seek(target) {
             panic!("{name}: seek to {target_ms} ms failed: {e}");

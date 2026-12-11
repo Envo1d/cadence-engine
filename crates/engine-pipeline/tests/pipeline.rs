@@ -85,8 +85,11 @@ impl AudioSink for MemorySink {
 
 /// Emits a tiny frame per packet, reordered into presentation order with a
 /// small delay, the way a real decoder handles B-frames.
-#[derive(Debug)]
-struct FakeBackend;
+#[derive(Debug, Default)]
+struct FakeBackend {
+    /// Presentation times of the packets sent since the last flush.
+    sent: Arc<Mutex<Vec<i64>>>,
+}
 
 impl DecoderBackend for FakeBackend {
     fn name(&self) -> &'static str {
@@ -104,6 +107,7 @@ impl DecoderBackend for FakeBackend {
         _: &DecoderOptions,
     ) -> engine_codec::Result<Box<dyn VideoDecoder>> {
         Ok(Box::new(FakeDecoder {
+            sent: Arc::clone(&self.sent),
             time_base: stream.time_base,
             heap: BinaryHeap::new(),
             draining: false,
@@ -113,6 +117,7 @@ impl DecoderBackend for FakeBackend {
 
 #[derive(Debug)]
 struct FakeDecoder {
+    sent: Arc<Mutex<Vec<i64>>>,
     time_base: Rational,
     heap: BinaryHeap<Reverse<i64>>,
     draining: bool,
@@ -121,6 +126,9 @@ struct FakeDecoder {
 impl VideoDecoder for FakeDecoder {
     fn send_packet(&mut self, packet: &Packet) -> engine_codec::Result<()> {
         if let Some(p) = packet.pts {
+            if let Ok(mut s) = self.sent.lock() {
+                s.push(p);
+            }
             self.heap.push(Reverse(p));
         }
         Ok(())
@@ -144,6 +152,9 @@ impl VideoDecoder for FakeDecoder {
         Ok(())
     }
     fn flush(&mut self) {
+        if let Ok(mut s) = self.sent.lock() {
+            s.clear();
+        }
         self.heap.clear();
         self.draining = false;
     }
@@ -154,7 +165,7 @@ impl VideoDecoder for FakeDecoder {
 fn open(name: &str, accept: bool) -> (Pipeline, Arc<Mutex<SinkState>>) {
     let state = Arc::new(Mutex::new(SinkState::default()));
     let mut registry = Registry::with_builtin();
-    registry.register(FakeBackend);
+    registry.register(FakeBackend::default());
     let config = PipelineConfig {
         registry,
         ..PipelineConfig::default()
@@ -273,6 +284,45 @@ fn seek_is_exact_for_audio_and_video() {
 }
 
 #[test]
+fn seek_skips_disposable_pictures_before_the_target() {
+    let backend = FakeBackend::default();
+    let sent = Arc::clone(&backend.sent);
+    let mut config = PipelineConfig::default();
+    config.registry.register(backend);
+    let (p, _state) = open_with("h264-aac.mp4", config);
+    std::thread::sleep(Duration::from_millis(20));
+    // Keyframe at 0.40 s. With x264's B-pyramid the first B-frame of each
+    // pair is a reference; the second (0.48 and 0.60) is not, and ends at
+    // least a frame before 0.78 s.
+    p.seek(Duration::from_millis(780));
+    let frames = drain_frames(&p);
+    // The picture is exactly as without skipping: 0.76 covers the target.
+    let expected = [0.76, 0.8, 0.84, 0.88, 0.92, 0.96];
+    assert_eq!(frames.len(), expected.len(), "{frames:?}");
+    assert!(
+        frames
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1e-6),
+        "{frames:?}"
+    );
+    // The file's time base is 1/12800.
+    let mut ms: Vec<i64> = sent
+        .lock()
+        .map(|s| s.iter().map(|&t| t * 1000 / 12_800).collect())
+        .unwrap_or_default();
+    ms.sort_unstable();
+    // The B-frame at 0.72 is not a reference either, but ends too close to
+    // the target to be left out.
+    assert_eq!(
+        ms,
+        [
+            400, 440, 520, 560, 640, 680, 720, 760, 800, 840, 880, 920, 960
+        ]
+    );
+}
+
+#[test]
 fn take_due_frame_drops_late_frames() {
     let (p, _state) = open("h264-aac.mp4", true);
     wait(|| p.queued_frames() >= 4);
@@ -360,7 +410,7 @@ fn prepared_audio_without_a_sink_is_dropped() {
     let probe =
         Probe::open(&Source::from(fixture("h264-aac.mp4"))).unwrap_or_else(|e| panic!("{e}"));
     let mut registry = Registry::with_builtin();
-    registry.register(FakeBackend);
+    registry.register(FakeBackend::default());
     let config = PipelineConfig {
         registry,
         ..PipelineConfig::default()
@@ -392,7 +442,7 @@ fn open_with(name: &str, config: PipelineConfig) -> (Pipeline, Arc<Mutex<SinkSta
         accept: true,
     };
     let mut config = config;
-    config.registry.register(FakeBackend);
+    config.registry.register(FakeBackend::default());
     match Pipeline::open(&Source::from(fixture(name)), config, Some(Box::new(sink))) {
         Ok(p) => (p, state),
         Err(e) => panic!("{name}: {e}"),
@@ -538,7 +588,7 @@ fn unknown_or_unplayable_audio_tracks_are_refused() {
     }
     // Without a sink nothing plays audio, so there is nothing to switch.
     let mut registry = Registry::with_builtin();
-    registry.register(FakeBackend);
+    registry.register(FakeBackend::default());
     let config = PipelineConfig {
         registry,
         ..PipelineConfig::default()
@@ -549,7 +599,7 @@ fn unknown_or_unplayable_audio_tracks_are_refused() {
     assert!(matches!(p.open_audio_track(2), Err(PipelineError::NoAudio)));
     // A registry without an AAC decoder: listed, but not supported.
     let mut registry = Registry::new();
-    registry.register(FakeBackend);
+    registry.register(FakeBackend::default());
     let config = PipelineConfig {
         registry,
         ..PipelineConfig::default()

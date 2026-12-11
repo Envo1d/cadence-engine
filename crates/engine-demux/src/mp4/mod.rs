@@ -290,8 +290,11 @@ impl Demuxer for Mp4Demuxer {
         let reference = &self.tracks[rt];
         let ticks = reference.info.time_base.duration_to_ticks(target);
 
-        // Last sample whose decode time is at or before the target, then back
-        // to the keyframe that starts its group of pictures.
+        // The last keyframe shown at or before the target. A keyframe is
+        // never decoded after it is shown, so all candidates are among the
+        // samples decoded by then. Picking by decode time instead could land
+        // on the next keyframe: with B-frames it is decoded before frames
+        // shown earlier, and the picture at the target was never decoded.
         let samples = &reference.samples;
         let at = samples.partition_point(|s| s.dts <= ticks);
         if at == samples.len()
@@ -303,7 +306,7 @@ impl Demuxer for Mp4Demuxer {
             return Ok(());
         }
         let mut k = at.saturating_sub(1);
-        while k > 0 && !samples[k].keyframe {
+        while k > 0 && !(samples[k].keyframe && samples[k].pts <= ticks) {
             k -= 1;
         }
         let anchor = samples[k].dts;

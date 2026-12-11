@@ -36,6 +36,7 @@
 //! with packets from the new position.
 
 pub mod bitstream;
+pub mod disposable;
 mod error;
 pub mod h264;
 mod registry;

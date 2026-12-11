@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use engine_audio::{AudioConverter, AudioSink, TimeStretch};
 use engine_codec::AudioDecoder;
+use engine_codec::disposable::DisposableFilter;
 use engine_core::{Rational, Speed, Timestamp};
 use engine_demux::Demuxer;
-use engine_media::MediaType;
+use engine_media::{MediaType, Packet};
 use engine_video::VideoFrame;
 
 use crate::fallback::{Output, VideoDecoding};
@@ -323,12 +324,18 @@ pub(crate) fn video(shared: &Shared, mut decoding: VideoDecoding, events: &Event
     };
     let mut seek = SeekFilter::new(Duration::ZERO);
     seek.active = false;
+    let disposable = DisposableFilter::for_stream(&decoding.stream().codec);
 
     while let Some(item) = queue.pop(shared) {
         let generation = item.generation();
         if generation < current(shared) {
             continue;
         }
+        // Before a seek target, pictures nothing refers to need not be
+        // decoded at all (ADR 0027).
+        let skip = matches!(&item, Item::Packet { packet, .. }
+            if seek.before_target(packet)
+                && disposable.is_some_and(|d| d.is_disposable(&packet.data)));
         // Frames of a superseded generation are refused by the queue; the
         // rest of the batch is then dropped too.
         let mut stale = false;
@@ -344,7 +351,11 @@ pub(crate) fn video(shared: &Shared, mut decoding: VideoDecoding, events: &Event
                 decoding.flush();
                 seek = SeekFilter::new(target);
             }
-            Item::Packet { packet, .. } => decoding.packet(packet, &out, &mut emit),
+            Item::Packet { packet, .. } => {
+                if !skip {
+                    decoding.packet(packet, &out, &mut emit);
+                }
+            }
             Item::Eof { .. } => {
                 decoding.eof(&out, &mut emit);
                 if let Some(f) = seek.finish() {
@@ -373,6 +384,23 @@ impl SeekFilter {
             active: true,
             pending: None,
         }
+    }
+
+    /// Whether `packet`'s picture ends at least one frame before the target,
+    /// so it cannot be the one on screen at the target even if the frame
+    /// after it comes late (variable frame rate). `false` without a
+    /// timestamp or duration.
+    pub(crate) fn before_target(&self, packet: &Packet) -> bool {
+        let (Some(pts), Some(duration)) = (packet.pts_timestamp(), packet.duration) else {
+            return false;
+        };
+        if duration <= 0 {
+            return false;
+        }
+        let ns = |t: Timestamp| t.rescale(Rational::NANOSECOND).ticks;
+        let pts = ns(pts);
+        let duration = ns(Timestamp::new(duration, packet.time_base));
+        self.active && pts.saturating_add(duration.saturating_mul(2)) <= self.target_ns
     }
 
     /// Returns the frames to queue (zero, one or two).

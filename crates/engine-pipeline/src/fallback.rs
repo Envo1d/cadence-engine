@@ -142,6 +142,11 @@ impl VideoDecoding {
         }
     }
 
+    /// The stream being decoded.
+    pub(crate) fn stream(&self) -> &StreamInfo {
+        &self.reopen.stream
+    }
+
     /// Discards all state before a seek.
     pub(crate) fn flush(&mut self) {
         self.decoder.flush();
