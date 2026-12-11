@@ -86,7 +86,7 @@ use engine_video::VideoFrame;
 
 pub use engine_io::Source;
 pub use engine_pipeline::{
-    AudioTrack, Cue, DecoderInfo, SubtitleSource, SubtitleTrack, TrackId, Waker,
+    AudioTrack, Cue, DecoderInfo, SeekMode, SubtitleSource, SubtitleTrack, TrackId, Waker,
 };
 pub use engine_subtitle::{HAlign, Placement, Rgba, Span, SpanStyle, SubtitleImage, Text, VAlign};
 
@@ -281,6 +281,9 @@ pub struct Player {
     /// Show the next frame regardless of the clock (after open and seek, so
     /// a paused player still displays the new position).
     want_preview: bool,
+    /// After a keyframe seek: the position becomes the time of the first
+    /// frame shown (the keyframe), not the requested target.
+    snap_to_frame: bool,
     stats: PlayerStats,
     events: VecDeque<PlayerEvent>,
     tolerance: Duration,
@@ -425,6 +428,7 @@ impl Player {
             state: PlayerState::Paused,
             current: None,
             want_preview: true,
+            snap_to_frame: false,
             stats: PlayerStats::default(),
             events,
             tolerance: config.frame_tolerance,
@@ -615,11 +619,19 @@ impl Player {
     /// milliseconds. While playing a file with video, the sound waits for
     /// the picture (see "Starting together" in the module docs).
     pub fn seek(&mut self, target: Duration) {
-        self.restart(target, None);
+        self.restart(target, SeekMode::Exact, None);
+    }
+
+    /// [`seek`](Self::seek) landing as `mode` says. With a keyframe mode
+    /// the position first shows `target`, then moves to the keyframe's
+    /// time when its picture arrives; it costs much less than an exact
+    /// seek in long groups of pictures (the arrow keys of a player).
+    pub fn seek_with(&mut self, target: Duration, mode: SeekMode) {
+        self.restart(target, mode, None);
     }
 
     /// [`seek`](Self::seek), switching the audio to `audio` on the way.
-    fn restart(&mut self, target: Duration, audio: Option<AudioSwitch>) {
+    fn restart(&mut self, target: Duration, mode: SeekMode, audio: Option<AudioSwitch>) {
         let target = self.duration().map_or(target, |d| target.min(d));
         if self.output.is_none()
             && let Clock::Audio(_) = self.clock
@@ -651,9 +663,10 @@ impl Player {
         }
         match audio {
             Some(switch) => self.pipeline.switch_audio(switch, target),
-            None => self.pipeline.seek(target),
+            None => self.pipeline.seek_with(target, mode),
         }
         self.want_preview = true;
+        self.snap_to_frame = mode != SeekMode::Exact;
         self.drained_at = None;
         if self.state == PlayerState::Ended {
             self.state = PlayerState::Paused;
@@ -694,7 +707,7 @@ impl Player {
         let switch = self.pipeline.open_audio_track(id)?;
         let ended = self.state == PlayerState::Ended;
         let position = self.position();
-        self.restart(position, Some(switch));
+        self.restart(position, SeekMode::Exact, Some(switch));
         if ended {
             // Nothing is left to play; `play` restarts from the beginning.
             self.state = PlayerState::Ended;
@@ -726,11 +739,18 @@ impl Player {
 
     /// Relative seek, e.g. `seek_by(5.0)` or `seek_by(-5.0)` seconds.
     pub fn seek_by(&mut self, seconds: f64) {
+        self.seek_by_with(seconds, SeekMode::Exact);
+    }
+
+    /// [`seek_by`](Self::seek_by) landing as `mode` says. For stepping
+    /// with keyframe seeks use [`SeekMode::NextKeyframe`] forward and
+    /// [`SeekMode::PreviousKeyframe`] back, so every step moves.
+    pub fn seek_by_with(&mut self, seconds: f64, mode: SeekMode) {
         let target = (self.position().as_secs_f64() + seconds).max(0.0);
         // Only an infinite offset fails to convert: go to the end.
         let target = Duration::try_from_secs_f64(target)
             .unwrap_or_else(|_| self.duration().unwrap_or_default());
-        self.seek(target);
+        self.seek_with(target, mode);
     }
 
     /// The media time being presented now.
@@ -934,6 +954,9 @@ impl Player {
         let mut changed = false;
         if self.want_preview {
             if let Some(f) = self.pipeline.take_next_frame() {
+                if std::mem::take(&mut self.snap_to_frame) {
+                    self.snap_clock(&f);
+                }
                 self.current = Some(f);
                 self.want_preview = false;
                 self.stats.frames_shown += 1;
@@ -974,6 +997,18 @@ impl Player {
             }
         }
         changed || subtitles_changed
+    }
+
+    /// After a keyframe seek: the position is the keyframe's time. The
+    /// audio clock gets it from the pipeline's flush (the sound starts at
+    /// the keyframe); the system clock is set here.
+    fn snap_clock(&mut self, frame: &VideoFrame) {
+        let Some(at) = frame.pts_timestamp().and_then(|t| t.to_duration()) else {
+            return;
+        };
+        if let Clock::System(c) = &mut self.clock {
+            c.set(ts(at), Instant::now());
+        }
     }
 
     /// The next event, if any. Poll after `update`.

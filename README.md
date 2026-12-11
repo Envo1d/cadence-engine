@@ -154,6 +154,22 @@ open, set `PlayerConfig::audio_language` (e.g. `Some("rus".into())`) and
 open with `Player::open_with`.
 
 
+## FFmpeg
+
+H.264 and HEVC are decoded in software by FFmpeg's libavcodec when the
+user has FFmpeg's shared libraries installed (`ffmpeg` feature, on by
+default; see ADR 0026). FFmpeg is not shipped and not needed to run:
+the libraries are loaded when the first video opens, and without them,
+or with a different major version than the build expects, the platform's
+decoders are used. `cadence::ffmpeg::load` reports what was found;
+`cadence::ffmpeg::load_from` takes a folder chosen by the application.
+
+Building with the feature needs FFmpeg's headers and import libraries
+(`FFMPEG_DIR` pointing at a "shared" build with `include/` and `lib/`)
+and libclang (`LIBCLANG_PATH`) for bindgen; `default-features = false`
+builds without FFmpeg. The engine's own licence is unaffected: no FFmpeg
+code is part of it or distributed with it.
+
 ## License
 
 Licensed under either of

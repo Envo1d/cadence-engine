@@ -12,7 +12,7 @@ use engine_codec::{BackendKind, DecoderBackend, DecoderOptions, Registry, VideoD
 use engine_core::{Rational, Speed, Timestamp};
 use engine_io::Source;
 use engine_media::{CodecId, Packet, StreamInfo};
-use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, Probe};
+use engine_pipeline::{Pipeline, PipelineConfig, PipelineError, Probe, SeekMode};
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
 fn fixture(name: &str) -> PathBuf {
@@ -320,6 +320,47 @@ fn seek_skips_disposable_pictures_before_the_target() {
             400, 440, 520, 560, 640, 680, 720, 760, 800, 840, 880, 920, 960
         ]
     );
+}
+
+#[test]
+fn keyframe_seeks_land_on_keyframes() {
+    // Keyframes at 0.0, 0.4 and 0.8 s; 25 fps, 1 s.
+    let (p, state) = open("h264-aac.mp4", true);
+    let flushed = || {
+        state
+            .lock()
+            .ok()
+            .and_then(|s| s.flushes.last().map(|t| t.as_secs_f64()))
+    };
+    let cases = [
+        (700, SeekMode::PreviousKeyframe, 0.4, 15),
+        (500, SeekMode::NextKeyframe, 0.8, 5),
+        (800, SeekMode::NextKeyframe, 0.8, 5),
+        // No keyframe after 0.9 s: exact, 0.88 is on screen at 0.9.
+        (900, SeekMode::NextKeyframe, 0.88, 3),
+        (700, SeekMode::Exact, 0.68, 8),
+    ];
+    for (ms, mode, first, count) in cases {
+        p.seek_with(Duration::from_millis(ms), mode);
+        let frames = drain_frames(&p);
+        assert!(
+            (frames[0] - first).abs() < 1e-6 && frames.len() == count,
+            "{ms} ms {mode:?}: {frames:?}"
+        );
+        // The sound starts where the picture does (the exact case keeps
+        // the target, between two frames).
+        wait(|| p.audio_finished());
+        let expected = if mode == SeekMode::Exact || ms == 900 {
+            ms as f64 / 1000.0
+        } else {
+            first
+        };
+        let at = flushed().unwrap_or(f64::NAN);
+        assert!(
+            (at - expected).abs() < 1e-6,
+            "{ms} ms {mode:?}: flushed at {at}"
+        );
+    }
 }
 
 #[test]

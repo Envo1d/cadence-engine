@@ -29,14 +29,28 @@ pub use engine_core::{Rational, Rotation, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
     AudioMode, AudioTrack, Cue, DecoderInfo, HAlign, Picture, PictureKind, PipelineError,
-    Placement, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, Source,
-    Span, SpanStyle, SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text, TrackId,
-    VAlign, Waker, release_audio_device,
+    Placement, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, SeekMode,
+    Source, Span, SpanStyle, SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text,
+    TrackId, VAlign, Waker, release_audio_device,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
 };
 pub use video_renderer::{Rect, RenderError, fit_rect, output_size};
+
+/// FFmpeg, when the user has it installed (`ffmpeg` feature, on by
+/// default).
+///
+/// The application does not ship FFmpeg: the H.264/HEVC decoder loads
+/// the user's FFmpeg shared libraries when the first video opens, and
+/// without them (or with an unsupported major version) the platform's
+/// decoders are used. [`ffmpeg::load`] tells up front whether FFmpeg is
+/// there; [`ffmpeg::load_from`] uses a folder of the application's
+/// choosing. See ADR 0026.
+#[cfg(feature = "ffmpeg")]
+pub mod ffmpeg {
+    pub use codec_ffmpeg::{FfmpegInfo, LoadError, load, load_from};
+}
 
 /// Windows: the D3D11 device, decoded-texture type, renderer, and the
 /// `windows` crate version they use.

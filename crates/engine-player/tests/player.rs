@@ -12,7 +12,7 @@ use engine_core::Rational;
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_player::{
     AudioMode, PipelineError, Player, PlayerConfig, PlayerError, PlayerEvent, PlayerState,
-    START_TIMEOUT, Source, SubtitleSource,
+    START_TIMEOUT, SeekMode, Source, SubtitleSource,
 };
 use engine_video::{FrameData, PixelFormat, VideoFrame};
 
@@ -180,6 +180,23 @@ fn seek_while_paused_shows_target_frame() {
     assert_eq!(p.position(), Duration::from_millis(500));
     run_until(&mut p, |p| (frame_secs(p) - 0.48).abs() < 1e-9);
     assert_eq!(p.state(), PlayerState::Paused);
+}
+
+#[test]
+fn keyframe_seeks_move_the_position_to_the_keyframe() {
+    // Keyframes at 0.0, 0.4 and 0.8 s.
+    let mut p = open("h264-aac.mp4");
+    run_until(&mut p, |p| p.current_frame().is_some());
+    p.seek_by_with(0.5, SeekMode::NextKeyframe);
+    run_until(&mut p, |p| (frame_secs(p) - 0.8).abs() < 1e-9);
+    assert_eq!(p.position(), Duration::from_millis(800));
+    p.seek_by_with(-0.1, SeekMode::PreviousKeyframe);
+    run_until(&mut p, |p| (frame_secs(p) - 0.4).abs() < 1e-9);
+    assert_eq!(p.position(), Duration::from_millis(400));
+    // Playing on from the keyframe.
+    assert!(p.play().is_ok());
+    run_until(&mut p, |p| frame_secs(p) > 0.5);
+    assert!(p.position() > Duration::from_millis(500));
 }
 
 #[test]

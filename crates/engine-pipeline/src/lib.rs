@@ -218,12 +218,28 @@ impl Shared {
     }
 }
 
+/// Where a seek lands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SeekMode {
+    /// Exactly at the target: the picture on screen at the target, and
+    /// the sound from there. Decodes from the keyframe before the target.
+    #[default]
+    Exact,
+    /// At the last keyframe at or before the target (for stepping back).
+    /// Nothing before the keyframe is decoded, so it costs least.
+    PreviousKeyframe,
+    /// At the first keyframe at or after the target (for stepping
+    /// forward), or exactly at the target if there is none.
+    NextKeyframe,
+}
+
 pub(crate) enum Command {
     /// Seek to `target`; with `audio`, also route that stream to the audio
     /// thread from now on (another audio track was selected).
     Seek {
         generation: u64,
         target: Duration,
+        mode: SeekMode,
         audio: Option<usize>,
     },
 }
@@ -237,12 +253,14 @@ impl Command {
             Self::Seek {
                 generation,
                 target,
+                mode,
                 audio,
             },
         ) = (self, newer);
         Self::Seek {
             generation,
             target,
+            mode,
             audio: audio.or(old),
         }
     }
@@ -737,8 +755,15 @@ impl Pipeline {
     /// Restarts decoding at `target`. Returns immediately; queued data from
     /// before the seek is discarded and new data arrives shortly.
     pub fn seek(&self, target: Duration) {
+        self.seek_with(target, SeekMode::Exact);
+    }
+
+    /// [`seek`](Self::seek) landing as `mode` says. With a keyframe mode
+    /// the first frame after the seek is the keyframe and the sound starts
+    /// at its time; without video every mode is exact.
+    pub fn seek_with(&self, target: Duration, mode: SeekMode) {
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.restart(generation, target, None);
+        self.restart(generation, target, mode, None);
     }
 
     /// The audio tracks of the file, in file order, whether or not they can
@@ -797,11 +822,11 @@ impl Pipeline {
         self.audio = Some(stream);
         // Only this thread bumps the generation, so `generation` is still next.
         self.shared.generation.store(generation, Ordering::Release);
-        self.restart(generation, target, Some(index));
+        self.restart(generation, target, SeekMode::Exact, Some(index));
     }
 
     /// Empties the queues for `generation` and sends the seek command.
-    fn restart(&self, generation: u64, target: Duration, audio: Option<usize>) {
+    fn restart(&self, generation: u64, target: Duration, mode: SeekMode, audio: Option<usize>) {
         if let Some(q) = &self.shared.audio_q {
             q.clear();
         }
@@ -814,6 +839,7 @@ impl Pipeline {
             let _ = tx.send(Command::Seek {
                 generation,
                 target,
+                mode,
                 audio,
             });
         }

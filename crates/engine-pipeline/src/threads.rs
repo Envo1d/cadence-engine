@@ -16,7 +16,7 @@ use crate::fallback::{Output, VideoDecoding};
 use crate::queue::Item;
 use crate::stats::DecoderStats;
 use crate::subtitles::StreamDecoders;
-use crate::{Command, Events, PipelineEvent, Shared};
+use crate::{Command, Events, PipelineEvent, SeekMode, Shared};
 
 /// How long the audio thread sleeps while the sink is full. A tenth of the
 /// sink's typical 200 ms buffer: frequent enough to keep it topped up,
@@ -112,6 +112,7 @@ pub(crate) fn demux(
         if let Some(Command::Seek {
             generation: g,
             target,
+            mode,
             audio,
         }) = command
         {
@@ -122,6 +123,14 @@ pub(crate) fn demux(
                 routes.audio = audio;
             }
             at_eof = false;
+            // A keyframe seek becomes an exact seek to the keyframe's time.
+            let target = match (mode, routes.video) {
+                (SeekMode::Exact, _) | (_, None) => target,
+                (mode, Some(video)) => {
+                    keyframe_near(&mut *demuxer, video, target, mode == SeekMode::NextKeyframe)
+                        .unwrap_or(target)
+                }
+            };
             if let Err(e) = demuxer.seek(target) {
                 let _ = events.send(PipelineEvent::ReadError(format!("seek: {e}")));
             }
@@ -165,6 +174,42 @@ pub(crate) fn demux(
             q.push(Item::Packet { generation, packet }, shared);
         }
     }
+}
+
+/// The longest run of video packets read looking for the next keyframe
+/// (beyond it the seek is exact): a few minutes of video at typical
+/// keyframe intervals.
+const KEYFRAME_SCAN_LIMIT: usize = 10_000;
+
+/// The presentation time of the keyframe a keyframe seek to `target` lands
+/// on: the last one at or before it, or with `forward` the first one at or
+/// after it. `None` (seek exactly) when there is none, on a read error, or
+/// when the demuxer's keyframe lies after the target. Leaves the demuxer
+/// at an arbitrary position: the caller seeks again.
+fn keyframe_near(
+    demuxer: &mut dyn Demuxer,
+    video: usize,
+    target: Duration,
+    forward: bool,
+) -> Option<Duration> {
+    demuxer.seek(target).ok()?;
+    let mut scanned = 0;
+    while scanned < KEYFRAME_SCAN_LIMIT {
+        let packet = demuxer.read_packet().ok()??;
+        if packet.stream_index != video {
+            continue;
+        }
+        scanned += 1;
+        let at = packet.pts_timestamp().and_then(|t| t.to_duration());
+        if scanned == 1 && !forward {
+            // The demuxer starts at the keyframe before the target.
+            return at.filter(|&t| packet.is_keyframe && t <= target);
+        }
+        if packet.is_keyframe && at.is_some_and(|t| t >= target) {
+            return at;
+        }
+    }
+    None
 }
 
 /// Decodes audio, converts it to the sink's format, stretches it to the

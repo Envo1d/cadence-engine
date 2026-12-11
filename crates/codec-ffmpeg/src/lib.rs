@@ -8,8 +8,9 @@
 //! Media Foundation's software decoder and a quarter of the pure-Rust
 //! decoders (ADR 0026). The engine does not depend on FFmpeg (ADR 0002,
 //! project rules): this crate is only built with the `ffmpeg` feature of
-//! the `cadence` facade, links FFmpeg's shared libraries (LGPL builds
-//! keep the engine's licence), and registers an ordinary
+//! the `cadence` facade (on by default, can be turned off), links
+//! FFmpeg's shared libraries (LGPL builds keep the engine's licence; see
+//! [`is_lgpl`]), and registers an ordinary
 //! [`DecoderBackend`] that the registry ranks before the platform's
 //! software decoders. Hardware decoders still come first.
 //!
@@ -32,6 +33,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_int};
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use engine_codec::{
@@ -41,6 +43,11 @@ use engine_core::{ColorPrimaries, ColorRange, MatrixCoefficients, Rational, Tran
 use engine_media::{CodecId, Packet, StreamInfo};
 use engine_video::{ColorInfo, FrameData, PixelFormat, Plane, VideoFrame};
 use ffmpeg_sys_next as ff;
+
+mod library;
+
+use library::Api;
+pub use library::LoadError;
 
 const NAME: &str = "ffmpeg";
 
@@ -56,12 +63,48 @@ pub fn register(registry: &mut Registry) {
     registry.register(FfmpegBackend);
 }
 
-/// The libavcodec version string (e.g. `"7.1"`), for diagnostics.
-pub fn version() -> String {
-    // SAFETY: av_version_info returns a static NUL-terminated string.
-    unsafe { CStr::from_ptr(ff::av_version_info()) }
-        .to_string_lossy()
-        .into_owned()
+/// The FFmpeg in use, as [`load`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegInfo {
+    /// The FFmpeg version string (e.g. `"7.1"`).
+    pub version: String,
+    /// The licence libavcodec was built under, as FFmpeg reports it: e.g.
+    /// `"LGPL version 2.1 or later"`, `"GPL version 2 or later"` (built
+    /// with `--enable-gpl`, as "full" builds with x264/x265 are) or
+    /// `"nonfree and unredistributable"`.
+    pub license: String,
+    /// The folder it was loaded from; `None`: the system's search path.
+    pub dir: Option<PathBuf>,
+}
+
+impl FfmpegInfo {
+    /// Whether this is an LGPL build (ADR 0026).
+    pub fn is_lgpl(&self) -> bool {
+        self.license.starts_with("LGPL")
+    }
+}
+
+fn info(api: &library::Api) -> FfmpegInfo {
+    FfmpegInfo {
+        version: api.version.clone(),
+        license: api.license.clone(),
+        dir: api.dir.clone(),
+    }
+}
+
+/// Loads FFmpeg from the system's library search path (Windows: the
+/// application's folder, the system folders, `PATH`). Decoders do this
+/// themselves when the first one opens; call it to find out up front
+/// whether FFmpeg is there. A failure is not remembered.
+pub fn load() -> std::result::Result<FfmpegInfo, LoadError> {
+    library::load(None).map(info)
+}
+
+/// Loads FFmpeg from `dir` (e.g. where the application lets the user put
+/// it). Call it before the first decoder opens: once FFmpeg is loaded,
+/// from anywhere, it stays loaded and this returns that one.
+pub fn load_from(dir: &Path) -> std::result::Result<FfmpegInfo, LoadError> {
+    library::load(Some(dir)).map(info)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -96,7 +139,8 @@ impl DecoderBackend for FfmpegBackend {
         let threads = options.threads_or(|| {
             std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_AUTO_THREADS))
         });
-        let ctx = Context::open(id, stream.codec.extra_data.as_deref(), threads)?;
+        let api = library::api().map_err(|e| DecodeError::Unsupported(format!("{NAME}: {e}")))?;
+        let ctx = Context::open(api, id, stream.codec.extra_data.as_deref(), threads)?;
         Ok(Box::new(FfmpegDecoder {
             ctx,
             time_base: stream.time_base,
@@ -108,6 +152,7 @@ impl DecoderBackend for FfmpegBackend {
 
 /// Owns the libavcodec objects of one decoder.
 struct Context {
+    api: &'static Api,
     codec: *mut ff::AVCodecContext,
     packet: *mut ff::AVPacket,
     frame: *mut ff::AVFrame,
@@ -124,18 +169,18 @@ impl Drop for Context {
         // accept null and reset the pointer. The codec context frees its
         // extradata (allocated with av_malloc).
         unsafe {
-            ff::av_frame_free(&mut self.frame);
-            ff::av_packet_free(&mut self.packet);
-            ff::avcodec_free_context(&mut self.codec);
+            (self.api.av_frame_free)(&mut self.frame);
+            (self.api.av_packet_free)(&mut self.packet);
+            (self.api.avcodec_free_context)(&mut self.codec);
         }
     }
 }
 
-fn av_error(context: &str, code: c_int) -> DecodeError {
+fn av_error(api: &Api, context: &str, code: c_int) -> DecodeError {
     let mut buf = [0 as std::ffi::c_char; 128];
     // SAFETY: av_strerror writes at most `buf.len()` bytes, NUL-terminated.
     let message = unsafe {
-        ff::av_strerror(code, buf.as_mut_ptr(), buf.len());
+        (api.av_strerror)(code, buf.as_mut_ptr(), buf.len());
         CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
     };
     DecodeError::Backend {
@@ -145,9 +190,14 @@ fn av_error(context: &str, code: c_int) -> DecodeError {
 }
 
 impl Context {
-    fn open(id: ff::AVCodecID, extra: Option<&[u8]>, threads: usize) -> Result<Self> {
+    fn open(
+        api: &'static Api,
+        id: ff::AVCodecID,
+        extra: Option<&[u8]>,
+        threads: usize,
+    ) -> Result<Self> {
         // SAFETY: plain lookup; the returned codec is static.
-        let decoder = unsafe { ff::avcodec_find_decoder(id) };
+        let decoder = unsafe { (api.avcodec_find_decoder)(id) };
         if decoder.is_null() {
             return Err(DecodeError::Unsupported(format!(
                 "{NAME}: this FFmpeg build has no decoder for {id:?}"
@@ -157,9 +207,10 @@ impl Context {
         // `ctx` frees whatever was allocated if a later step fails.
         let ctx = unsafe {
             Context {
-                codec: ff::avcodec_alloc_context3(decoder),
-                packet: ff::av_packet_alloc(),
-                frame: ff::av_frame_alloc(),
+                api,
+                codec: (api.avcodec_alloc_context3)(decoder),
+                packet: (api.av_packet_alloc)(),
+                frame: (api.av_frame_alloc)(),
             }
         };
         if ctx.codec.is_null() || ctx.packet.is_null() || ctx.frame.is_null() {
@@ -177,7 +228,7 @@ impl Context {
             // requires. The context takes ownership (freed by
             // avcodec_free_context).
             unsafe {
-                let buf = ff::av_malloc(extra.len() + padding).cast::<u8>();
+                let buf = (api.av_malloc)(extra.len() + padding).cast::<u8>();
                 if buf.is_null() {
                     return Err(DecodeError::Backend {
                         backend: NAME,
@@ -196,9 +247,9 @@ impl Context {
             (*ctx.codec).thread_type = ff::FF_THREAD_FRAME | ff::FF_THREAD_SLICE;
         }
         // SAFETY: `ctx.codec` was allocated for `decoder`; no options.
-        let r = unsafe { ff::avcodec_open2(ctx.codec, decoder, ptr::null_mut()) };
+        let r = unsafe { (api.avcodec_open2)(ctx.codec, decoder, ptr::null_mut()) };
         if r < 0 {
-            return Err(av_error("avcodec_open2", r));
+            return Err(av_error(api, "avcodec_open2", r));
         }
         Ok(ctx)
     }
@@ -209,7 +260,7 @@ impl Context {
         let r = match packet {
             None => {
                 // SAFETY: a null packet starts draining.
-                unsafe { ff::avcodec_send_packet(self.codec, ptr::null()) }
+                unsafe { (self.api.avcodec_send_packet)(self.codec, ptr::null()) }
             }
             Some(p) => {
                 let size = c_int::try_from(p.data.len())
@@ -219,9 +270,9 @@ impl Context {
                 // decoder takes its own reference, and the unref returns
                 // the packet to blank for the next call.
                 unsafe {
-                    let r = ff::av_new_packet(self.packet, size);
+                    let r = (self.api.av_new_packet)(self.packet, size);
                     if r < 0 {
-                        return Err(av_error("av_new_packet", r));
+                        return Err(av_error(self.api, "av_new_packet", r));
                     }
                     ptr::copy_nonoverlapping(p.data.as_ptr(), (*self.packet).data, p.data.len());
                     (*self.packet).pts = p.pts.unwrap_or(ff::AV_NOPTS_VALUE);
@@ -229,8 +280,8 @@ impl Context {
                     if p.is_keyframe {
                         (*self.packet).flags |= ff::AV_PKT_FLAG_KEY;
                     }
-                    let r = ff::avcodec_send_packet(self.codec, self.packet);
-                    ff::av_packet_unref(self.packet);
+                    let r = (self.api.avcodec_send_packet)(self.codec, self.packet);
+                    (self.api.av_packet_unref)(self.packet);
                     r
                 }
             }
@@ -241,7 +292,7 @@ impl Context {
             // Sending after the drain started: nothing more goes in.
             e if e == ff::AVERROR_EOF => Ok(true),
             // A damaged packet: report it, the decoder carries on.
-            e => Err(av_error("decode", e)),
+            e => Err(av_error(self.api, "decode", e)),
         }
     }
 
@@ -249,23 +300,23 @@ impl Context {
     fn receive(&mut self, time_base: Rational) -> Result<Option<VideoFrame>> {
         // SAFETY: our context and frame; the frame is unreffed after we
         // copied its planes.
-        let r = unsafe { ff::avcodec_receive_frame(self.codec, self.frame) };
+        let r = unsafe { (self.api.avcodec_receive_frame)(self.codec, self.frame) };
         if r == ff::AVERROR(ff::EAGAIN) || r == ff::AVERROR_EOF {
             return Ok(None);
         }
         if r < 0 {
-            return Err(av_error("decode", r));
+            return Err(av_error(self.api, "decode", r));
         }
         // SAFETY: the frame was just filled by the decoder.
         let frame = unsafe { copy_frame(&*self.frame, time_base) };
         // SAFETY: releases the decoder's buffers referenced by the frame.
-        unsafe { ff::av_frame_unref(self.frame) };
+        unsafe { (self.api.av_frame_unref)(self.frame) };
         frame.map(Some)
     }
 
     fn flush(&mut self) {
         // SAFETY: plain call on an open context.
-        unsafe { ff::avcodec_flush_buffers(self.codec) };
+        unsafe { (self.api.avcodec_flush_buffers)(self.codec) };
     }
 }
 
@@ -451,6 +502,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loads_with_version_and_license() {
+        let info = load().unwrap_or_else(|e| panic!("{e}"));
+        assert!(!info.version.is_empty());
+        let l = &info.license;
+        assert!(l.contains("GPL") || l.contains("nonfree"), "{l}");
+        assert_eq!(info.is_lgpl(), l.starts_with("LGPL"));
+        // Loaded once: asking for another folder returns the same one.
+        assert_eq!(load_from(Path::new("/nonexistent")).ok(), Some(info));
+    }
+
+    #[test]
     fn pixel_formats_map() {
         use ff::AVPixelFormat as F;
         assert_eq!(
@@ -463,10 +525,5 @@ mod tests {
         );
         assert_eq!(pixel_format(F::AV_PIX_FMT_NV12 as c_int), None);
         assert_eq!(pixel_format(-1), None);
-    }
-
-    #[test]
-    fn reports_a_version() {
-        assert!(!version().is_empty());
     }
 }

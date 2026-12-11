@@ -1,7 +1,7 @@
 [package]
 name = "codec-ffmpeg"
 description = "Optional software H.264 and HEVC decoding for cadence-engine through FFmpeg's libavcodec (dynamically linked, LGPL builds)."
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,8 @@ engine-core.workspace = true
 engine-media.workspace = true
 engine-video.workspace = true
 ffmpeg-sys-next.workspace = true
+libloading.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 engine-demux.workspace = true

@@ -1,7 +1,7 @@
 [package]
 name = "engine-pipeline"
 description = "Threaded playback pipeline for cadence-engine: demux and decode threads, bounded queues with backpressure, seeking."
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

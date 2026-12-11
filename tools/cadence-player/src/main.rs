@@ -4,7 +4,7 @@
 //! cadence-player [--start SECS] [--no-audio] [--device NAME] [--lang CODE] [--software] [--threads N] <file>
 //! ```
 //!
-//! Keys: Space play/pause, Left/Right seek -/+5 s, Up/Down volume,
+//! Keys: Space play/pause, Left/Right seek -/+5 s (to a keyframe), Up/Down volume,
 //! `[` and `]` speed -/+0.25x, S next subtitle track (then none), A next
 //! audio track, F fullscreen, Esc quit. The title bar shows the position.
 //! This host has no text renderer, so subtitles are printed to the console
@@ -103,7 +103,7 @@ mod app {
     use std::time::{Duration, Instant};
 
     use cadence::windows::{GpuContext, WindowSurface};
-    use cadence::{Player, PlayerEvent, PlayerState};
+    use cadence::{Player, PlayerEvent, PlayerState, SeekMode};
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalSize, PhysicalSize};
     use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -246,8 +246,10 @@ mod app {
             let (volume, speed) = (p.volume(), p.speed());
             match key {
                 Key::Named(NamedKey::Space) => p.toggle_pause().map_err(|e| e.to_string())?,
-                Key::Named(NamedKey::ArrowLeft) => p.seek_by(-5.0),
-                Key::Named(NamedKey::ArrowRight) => p.seek_by(5.0),
+                // Keyframe seeks, as most players step: far cheaper than
+                // exact ones in long groups of pictures.
+                Key::Named(NamedKey::ArrowLeft) => p.seek_by_with(-5.0, SeekMode::PreviousKeyframe),
+                Key::Named(NamedKey::ArrowRight) => p.seek_by_with(5.0, SeekMode::NextKeyframe),
                 Key::Named(NamedKey::ArrowUp) => p.set_volume((volume + 0.1).min(2.0)),
                 Key::Named(NamedKey::ArrowDown) => p.set_volume((volume - 0.1).max(0.0)),
                 Key::Character(c) if c.as_str() == "[" => p.set_speed(speed - 0.25),
@@ -376,6 +378,11 @@ mod app {
     }
 
     fn describe(player: &Player) {
+        #[cfg(feature = "ffmpeg")]
+        match cadence::ffmpeg::load() {
+            Ok(f) => println!("ffmpeg: {} ({})", f.version, f.license),
+            Err(e) => println!("ffmpeg: not used: {e}"),
+        }
         for info in [player.audio_decoder(), player.video_decoder()]
             .into_iter()
             .flatten()
