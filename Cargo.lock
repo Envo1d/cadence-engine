@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-player"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cadence",
  "winit",
@@ -4707,7 +4707,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-windows"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "engine-codec",
  "engine-core",
@@ -7010,7 +7010,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-renderer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "engine-codec",
  "engine-core",

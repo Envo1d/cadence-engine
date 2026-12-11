@@ -113,6 +113,36 @@ struct Upload {
     texture: ID3D11Texture2D,
     format: PixelFormat,
     size: (u32, u32),
+    /// The CPU frame whose pixels the texture holds.
+    source: Option<UploadedFrame>,
+}
+
+/// Where the pixels of an uploaded CPU frame lived, and its size and format.
+///
+/// Only a check on the host's word ([`VideoRenderer::draw_again`]): a new
+/// frame can be allocated where a dropped one was, with the same timestamp
+/// (a host building frames, a seek back), so this alone cannot tell that a
+/// frame is the same.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UploadedFrame {
+    luma: usize,
+    luma_len: usize,
+    pts: Option<i64>,
+    size: (u32, u32),
+    format: PixelFormat,
+}
+
+impl UploadedFrame {
+    fn of(frame: &VideoFrame) -> Option<Self> {
+        let luma = frame.planes()?.first()?;
+        Some(Self {
+            luma: luma.data.as_ptr() as usize,
+            luma_len: luma.data.len(),
+            pts: frame.pts,
+            size: (frame.width, frame.height),
+            format: frame.format,
+        })
+    }
 }
 
 /// Draws decoded frames into BGRA textures with the D3D11 video processor.
@@ -133,6 +163,8 @@ pub struct VideoRenderer {
     hdr_output: Option<HdrOutput>,
     processor: Option<Processor>,
     upload: Option<Upload>,
+    /// Inside [`VideoRenderer::draw_again`].
+    drawing_again: bool,
     /// GPU-to-GPU copy target for decoder slices the video processor
     /// does not accept directly.
     scratch: Option<ID3D11Texture2D>,
@@ -179,6 +211,7 @@ impl VideoRenderer {
             hdr_output: None,
             processor: None,
             upload: None,
+            drawing_again: false,
             scratch: None,
             copy_gpu_input: false,
             inputs: Vec::new(),
@@ -226,6 +259,33 @@ impl VideoRenderer {
     /// this renderer's device. With `None`, fills the target with the
     /// background colour. Does not present or wait for the GPU.
     pub fn draw(&mut self, frame: Option<&VideoFrame>, target: &ID3D11Texture2D) -> Result<()> {
+        self.drawing_again = false;
+        self.draw_inner(frame, target)
+    }
+
+    /// Like [`draw`](Self::draw), for the frame the previous call drew,
+    /// unchanged. A host shows one frame on every display refresh until
+    /// the next is due (at 144 Hz, almost five times per frame of 30 fps
+    /// video); for a frame in system memory, packing and uploading a 4K
+    /// picture costs two 12 MB copies on the CPU each time. This skips
+    /// them and draws from the texture already uploaded.
+    ///
+    /// The host knows when the frame changed (e.g. the player's
+    /// `frames_shown`); the renderer cannot tell reliably. If `frame` is
+    /// not at the address, size and format of the uploaded one, it is
+    /// uploaded as by `draw`.
+    pub fn draw_again(
+        &mut self,
+        frame: Option<&VideoFrame>,
+        target: &ID3D11Texture2D,
+    ) -> Result<()> {
+        self.drawing_again = true;
+        let r = self.draw_inner(frame, target);
+        self.drawing_again = false;
+        r
+    }
+
+    fn draw_inner(&mut self, frame: Option<&VideoFrame>, target: &ID3D11Texture2D) -> Result<()> {
         let out_size = texture_size(target);
         if out_size.0 == 0 || out_size.1 == 0 {
             return Ok(());
@@ -486,14 +546,24 @@ impl VideoRenderer {
                 return Ok((d3d.texture().clone(), d3d.subresource()));
             }
         }
+        // A CPU frame drawn again: its pixels are already uploaded.
+        if self.drawing_again
+            && let Some(upload) = &self.upload
+            && upload.source.is_some()
+            && upload.source == UploadedFrame::of(frame)
+        {
+            return Ok((upload.texture.clone(), 0));
+        }
         // System memory, a foreign GPU surface, or another device: upload.
-        let cpu;
-        let frame = if frame.is_gpu() {
-            cpu = frame.to_cpu().map_err(RenderError::Frame)?;
-            &cpu
-        } else {
-            frame
-        };
+        if frame.is_gpu() {
+            let cpu = frame.to_cpu().map_err(RenderError::Frame)?;
+            let uploaded = self.upload_frame(&cpu);
+            // The downloaded copy is dropped here, so it identifies nothing.
+            if let Some(upload) = &mut self.upload {
+                upload.source = None;
+            }
+            return uploaded;
+        }
         self.upload_frame(frame)
     }
 
@@ -520,9 +590,10 @@ impl VideoRenderer {
                 texture: create_input_texture(&self.device, dxgi, size)?,
                 format,
                 size,
+                source: None,
             });
         }
-        let Some(upload) = &self.upload else {
+        let Some(upload) = &mut self.upload else {
             return Err(RenderError::Api("upload texture missing".into()));
         };
         let pitch = packed.pitch;
@@ -539,6 +610,7 @@ impl VideoRenderer {
                 0,
             );
         }
+        upload.source = UploadedFrame::of(frame);
         Ok((upload.texture.clone(), 0))
     }
 
@@ -949,10 +1021,25 @@ impl WindowSurface {
     /// Draws `frame` (or the background with `None`) and presents it,
     /// waiting for vertical sync when `vsync` is set.
     pub fn render(&mut self, frame: Option<&VideoFrame>, vsync: bool) -> Result<()> {
+        self.present(frame, vsync, false)
+    }
+
+    /// Like [`render`](Self::render), for the frame the previous call
+    /// showed, unchanged: a frame in system memory is not uploaded again
+    /// (see [`VideoRenderer::draw_again`]).
+    pub fn render_again(&mut self, frame: Option<&VideoFrame>, vsync: bool) -> Result<()> {
+        self.present(frame, vsync, true)
+    }
+
+    fn present(&mut self, frame: Option<&VideoFrame>, vsync: bool, again: bool) -> Result<()> {
         self.follow_display()?;
         // SAFETY: GetBuffer returns an owned reference to the back buffer.
         let back: ID3D11Texture2D = unsafe { self.swapchain.GetBuffer(0)? };
-        self.renderer.draw(frame, &back)?;
+        if again {
+            self.renderer.draw_again(frame, &back)?;
+        } else {
+            self.renderer.draw(frame, &back)?;
+        }
         drop(back);
         // SAFETY: plain call on an owned swap chain.
         unsafe {

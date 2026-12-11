@@ -126,6 +126,9 @@ mod app {
         player: Player,
         name: String,
         title_at: Instant,
+        /// `frames_shown` at the last redraw: unchanged means the same
+        /// frame, which the renderer then does not upload again.
+        shown: Option<u64>,
     }
 
     impl App {
@@ -188,6 +191,7 @@ mod app {
                 player,
                 name,
                 title_at: Instant::now() - Duration::from_secs(1),
+                shown: None,
             })
         }
     }
@@ -317,9 +321,15 @@ mod app {
             // Present blocks until vsync, which paces this loop at the
             // display's refresh rate.
             let hdr_before = self.surface.hdr_output();
-            self.surface
-                .render(self.player.current_frame(), true)
-                .map_err(|e| e.to_string())?;
+            let shown = self.player.stats().frames_shown;
+            let frame = self.player.current_frame();
+            if self.shown == Some(shown) {
+                self.surface.render_again(frame, true)
+            } else {
+                self.surface.render(frame, true)
+            }
+            .map_err(|e| e.to_string())?;
+            self.shown = Some(shown);
             let hdr = self.surface.hdr_output();
             if hdr != hdr_before {
                 match hdr {

@@ -223,6 +223,11 @@ struct MfVideoDecoder {
     /// Input samples the decoder has refused so far (see `feed`).
     pending: VecDeque<IMFSample>,
     scratch: Vec<u8>,
+    /// The output sample of a decoder that wants samples from us (the
+    /// software decoders), kept for the next `ProcessOutput`. A 4K NV12
+    /// buffer is 12 MB; allocating one per call costs page faults on every
+    /// frame and on every call that finds no frame ready.
+    spare_output: Option<IMFSample>,
     /// `send_eof` was called: no more packets.
     draining: bool,
     /// The drain command went to the decoder (after the last pending sample).
@@ -325,6 +330,7 @@ impl MfVideoDecoder {
             output: None,
             pending: VecDeque::new(),
             scratch: Vec::new(),
+            spare_output: None,
             draining: false,
             drain_sent: false,
             container_size: (video.width, video.height),
@@ -536,8 +542,22 @@ impl MfVideoDecoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
                     as u32
                 != 0;
+            // Reused only if still large enough (the format may have
+            // changed), emptied of the last frame's flags and length. The
+            // decoder sets the sample time of every frame it writes.
+            let spare = self.spare_output.take().filter(|s| {
+                // SAFETY: plain calls on our own sample and its buffer.
+                unsafe {
+                    s.GetBufferByIndex(0).is_ok_and(|b| {
+                        b.GetMaxLength().is_ok_and(|len| len >= info.cbSize)
+                            && b.SetCurrentLength(0).is_ok()
+                    }) && s.DeleteAllItems().is_ok()
+                }
+            });
             let own_sample = if provides {
                 None
+            } else if spare.is_some() {
+                spare
             } else {
                 let alloc = || -> windows::core::Result<IMFSample> {
                     // SAFETY: creates an owned sample with a buffer of the size
@@ -567,9 +587,14 @@ impl MfVideoDecoder {
                 drop(ManuallyDrop::take(&mut buffers[0].pEvents));
                 (r, sample)
             };
+            // Our own sample comes back whatever the result; keep it for
+            // the next call. A frame made from it is a copy (`to_frame`).
+            if !provides {
+                self.spare_output.clone_from(&sample);
+            }
             match result {
                 Ok(()) => match sample {
-                    Some(s) => return self.to_frame(s).map(Some),
+                    Some(s) => return self.to_frame(&s).map(Some),
                     None => continue,
                 },
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
@@ -584,7 +609,7 @@ impl MfVideoDecoder {
 
     /// Turns a decoded sample into a frame: a GPU surface when frames stay
     /// on the GPU, otherwise a copy in system memory.
-    fn to_frame(&self, sample: IMFSample) -> Result<VideoFrame> {
+    fn to_frame(&self, sample: &IMFSample) -> Result<VideoFrame> {
         let backend = self.backend;
         let out = self.output.ok_or_else(|| DecodeError::Backend {
             backend,
@@ -593,9 +618,9 @@ impl MfVideoDecoder {
         // SAFETY: reads the sample time of an owned sample.
         let pts = unsafe { sample.GetSampleTime() }.ok();
         let data = if let Some(pool) = &self.gpu_pool {
-            FrameData::Gpu(Arc::new(surface_from_sample(&sample, pool, out, backend)?))
+            FrameData::Gpu(Arc::new(surface_from_sample(sample, pool, out, backend)?))
         } else {
-            FrameData::Cpu(read_sample_planes(&sample, &out, backend)?)
+            FrameData::Cpu(read_sample_planes(sample, &out, backend)?)
         };
         Ok(VideoFrame {
             pts: pts.map(|t| rescale(t, HNS, self.time_base)),

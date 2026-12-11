@@ -300,3 +300,38 @@ fn scrgb_output_for_an_hdr_display() {
     let got = draw(&mut r, &flat(64, 48, 235, 128, 128), (64, 48))[24 * 64 + 32];
     assert!(near(got, [80.0; 3]), "{got:?}");
 }
+
+/// `draw_again` reuses the uploaded picture only for the frame drawn last;
+/// `draw` always uploads, even a new frame allocated where the last was.
+#[test]
+fn draw_again_reuses_only_the_same_frame() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    let target = OffscreenTarget::new(&gpu, 64, 48).unwrap_or_else(|e| panic!("{e}"));
+    let centre = |r: &mut VideoRenderer, frame: &VideoFrame, again: bool| {
+        if again {
+            r.draw_again(Some(frame), target.texture())
+        } else {
+            r.draw(Some(frame), target.texture())
+        }
+        .unwrap_or_else(|e| panic!("draw: {e}"));
+        let bgra = target.read_bgra().unwrap_or_else(|e| panic!("read: {e}"));
+        px(&bgra, 64, 32, 24)
+    };
+    let white = flat(64, 48, 235, 128, 128);
+    assert!(near(centre(&mut r, &white, false), (255, 255, 255), 3));
+    assert!(near(centre(&mut r, &white, true), (255, 255, 255), 3));
+    // A different frame passed to draw_again (wrong host) is uploaded.
+    let black = flat(64, 48, 16, 128, 128);
+    assert!(near(centre(&mut r, &black, true), (0, 0, 0), 3));
+    drop(black);
+    drop(white);
+    // New frames, possibly at the dropped ones' addresses, same pts.
+    for (y, rgb) in [
+        (235, (255, 255, 255)),
+        (16, (0, 0, 0)),
+        (235, (255, 255, 255)),
+    ] {
+        let f = flat(64, 48, y, 128, 128);
+        assert!(near(centre(&mut r, &f, false), rgb, 3), "Y {y}");
+    }
+}
