@@ -917,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-gpui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel 2.5.0",
  "cadence",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-player"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cadence",
  "winit",
@@ -1903,7 +1903,7 @@ version = "0.1.0"
 
 [[package]]
 name = "engine-demux"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "engine-core",
  "engine-io",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "engine-io"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "engine-media"
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "engine-pipeline"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "engine-audio",
  "engine-codec",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "engine-player"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "audio-output",
  "engine-audio",

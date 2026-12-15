@@ -4,8 +4,9 @@
 //! width, in the [`SubtitleStyle`]'s colour unless a span says otherwise,
 //! with an outline so they stay readable on any picture. gpui has no
 //! stroked text, so the outline is the text painted eight times, offset
-//! around the glyphs, under the text itself. A handful of lines a frame
-//! makes that cheap.
+//! around the glyphs, under the text itself. A shadow is painted the same
+//! way below both, its blur being many faint copies spread over a disc. A
+//! handful of lines a frame makes that cheap.
 //!
 //! Bitmap subtitles (PGS, VobSub) are pictures: each is expanded to BGRA
 //! once, when its cue comes on screen, and drawn as a gpui image scaled
@@ -25,6 +26,91 @@ use gpui::{
 const MIN_FONT_SIZE: f32 = 10.0;
 /// Underline and strikeout thickness as a fraction of the font size.
 const DECORATION: f32 = 0.07;
+
+/// Copies of the text that make up a blurred shadow.
+const SHADOW_COPIES: u8 = 24;
+/// Strongest opacity of a blurred shadow: fully opaque copies would add up
+/// to a hard edge.
+const MAX_BLURRED_OPACITY: f32 = 0.98;
+
+/// A shadow under subtitle text ([`SubtitleStyle::shadow`]). Distances are
+/// fractions of the font size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubtitleShadow {
+    /// Its opacity also scales with the text's. Default black at 80%.
+    pub color: Hsla,
+    /// How far right of the text it falls; negative is left. Default `0.06`.
+    pub offset_x: f32,
+    /// How far below the text it falls; negative is above. Default `0.06`.
+    pub offset_y: f32,
+    /// How far its edge is softened; `0.0` for a hard shadow. Default
+    /// `0.05`.
+    pub blur: f32,
+}
+
+impl Default for SubtitleShadow {
+    fn default() -> Self {
+        Self {
+            color: black().opacity(0.8),
+            offset_x: 0.06,
+            offset_y: 0.06,
+            blur: 0.05,
+        }
+    }
+}
+
+impl SubtitleShadow {
+    /// Like [`SubtitleStyle::sanitized`]; offsets may be negative.
+    fn sanitized(self) -> Self {
+        let d = Self::default();
+        let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        Self {
+            color: self.color,
+            offset_x: finite(self.offset_x, d.offset_x),
+            offset_y: finite(self.offset_y, d.offset_y),
+            blur: if self.blur >= 0.0 {
+                finite(self.blur, d.blur)
+            } else {
+                d.blur
+            },
+        }
+    }
+
+    /// Where to paint copies of text of `font_size` to make this shadow,
+    /// relative to the text, when an outline `outline` pixels wide
+    /// surrounds it: the shadow is the outlined text's, or it would hide
+    /// under the outline.
+    fn copies(&self, font_size: f32, outline: f32) -> Offsets {
+        let (x, y) = (font_size * self.offset_x, font_size * self.offset_y);
+        let radius = font_size * self.blur + outline;
+        if radius <= 0.0 {
+            return vec![(x, y)];
+        }
+        // A sunflower spiral covers the disc evenly.
+        let golden_angle = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+        (0..SHADOW_COPIES)
+            .map(|i| {
+                let i = f32::from(i);
+                let r = radius * ((i + 0.5) / f32::from(SHADOW_COPIES)).sqrt();
+                let (sin, cos) = (i * golden_angle).sin_cos();
+                (x + r * cos, y + r * sin)
+            })
+            .collect()
+    }
+
+    /// The colour of each of `copies` copies, so that where all of them
+    /// overlap they add up to the shadow's opacity.
+    fn copy_color(&self, copies: usize) -> Hsla {
+        if copies <= 1 {
+            return self.color;
+        }
+        let a = self.color.a.clamp(0.0, MAX_BLURRED_OPACITY);
+        Hsla {
+            a: 1.0 - (1.0 - a).powf(1.0 / copies as f32),
+            ..self.color
+        }
+    }
+}
 
 /// How [`video_view`](crate::video_view) draws text subtitles (SRT, ASS,
 /// WebVTT, mov_text). Set it with
@@ -66,6 +152,10 @@ pub struct SubtitleStyle {
     /// Outline width as a fraction of the font size; `0.0` for none.
     /// Default `0.07`.
     pub outline_width: f32,
+    /// A shadow under the text and its outline. It combines with both the
+    /// outline and the background; for a shadow alone set `outline_width`
+    /// to `0.0`. Default `None`.
+    pub shadow: Option<SubtitleShadow>,
     /// A box drawn behind each cue. Default `None`.
     pub background: Option<Hsla>,
     /// Space between a cue's text and the edge of its background, as a
@@ -94,6 +184,7 @@ impl Default for SubtitleStyle {
             color: white(),
             outline_color: black(),
             outline_width: 0.07,
+            shadow: None,
             background: None,
             background_padding: 0.25,
             margin_horizontal: 0.05,
@@ -120,6 +211,7 @@ impl SubtitleStyle {
             scale: ok(self.scale, d.scale),
             line_spacing: ok(self.line_spacing, d.line_spacing),
             outline_width: ok(self.outline_width, d.outline_width),
+            shadow: self.shadow.map(SubtitleShadow::sanitized),
             background_padding: ok(self.background_padding, d.background_padding),
             margin_horizontal: ok(self.margin_horizontal, d.margin_horizontal),
             margin_vertical: ok(self.margin_vertical, d.margin_vertical),
@@ -176,7 +268,19 @@ pub(crate) fn paint(
             None => 0.0,
         };
         let wrap = px((width - 2.0 * (margin_x + pad)).max(font_size));
-        let Some(text) = Shaped::new(&cue.text.spans, px(font_size), wrap, &style, window) else {
+        let outline =
+            (style.outline_width > 0.0).then(|| (font_size * style.outline_width).max(1.0));
+        let shadow = style
+            .shadow
+            .map(|s| (s, s.copies(font_size, outline.unwrap_or(0.0))));
+        let under = Under {
+            outline: outline.map(|width| (style.outline_color, width)),
+            shadow: shadow
+                .as_ref()
+                .map(|(s, copies)| (s.copy_color(copies.len()), copies.as_slice())),
+        };
+        let Some(text) = Shaped::new(&cue.text.spans, px(font_size), wrap, &style, &under, window)
+        else {
             continue;
         };
         let inner = text.size(line_height);
@@ -215,9 +319,7 @@ pub(crate) fn paint(
             HAlign::Center => TextAlign::Center,
             HAlign::Right => TextAlign::Right,
         };
-        let outline =
-            (style.outline_width > 0.0).then(|| (font_size * style.outline_width).max(1.0));
-        text.paint(bounds, line_height, align, outline, window, cx);
+        text.paint(bounds, line_height, align, window, cx);
     }
 }
 
@@ -315,11 +417,47 @@ fn vanchor(v: VAlign, height: Pixels) -> Pixels {
     }
 }
 
-/// A cue's text shaped in its colours, and again in the outline colour
-/// when it has an outline.
+/// The eight directions the outline is painted in.
+const AROUND: [(f32, f32); 8] = [
+    (-1.0, -1.0),
+    (0.0, -1.0),
+    (1.0, -1.0),
+    (-1.0, 0.0),
+    (1.0, 0.0),
+    (-1.0, 1.0),
+    (0.0, 1.0),
+    (1.0, 1.0),
+];
+
+/// Where copies of a text are painted, in pixels relative to it.
+type Offsets = Vec<(f32, f32)>;
+
+/// What is painted under a cue's text.
+struct Under<'a> {
+    /// Colour and width in pixels.
+    outline: Option<(Hsla, f32)>,
+    /// Colour and offsets in pixels of each copy.
+    shadow: Option<(Hsla, &'a [(f32, f32)])>,
+}
+
+impl Under<'_> {
+    /// Colour and offsets of each layer, bottom first: the shadow, then
+    /// the outline.
+    fn layers(&self) -> Vec<(Hsla, Offsets)> {
+        let shadow = self.shadow.map(|(color, copies)| (color, copies.to_vec()));
+        let outline = self
+            .outline
+            .map(|(color, width)| (color, AROUND.map(|(x, y)| (x * width, y * width)).to_vec()));
+        shadow.into_iter().chain(outline).collect()
+    }
+}
+
+/// A cue's text shaped in its colours, and again in the colour of each
+/// layer under it.
 struct Shaped {
     text: Vec<WrappedLine>,
-    outline: Option<Vec<WrappedLine>>,
+    /// Bottom first, each with the offsets it is painted at.
+    under: Vec<(Vec<WrappedLine>, Offsets)>,
 }
 
 impl Shaped {
@@ -328,6 +466,7 @@ impl Shaped {
         font_size: Pixels,
         wrap: Pixels,
         style: &SubtitleStyle,
+        under: &Under<'_>,
         window: &Window,
     ) -> Option<Self> {
         let mut font = window.text_style().font();
@@ -374,22 +513,23 @@ impl Shaped {
                 .ok()
                 .map(|lines| lines.into_vec())
         };
-        let outline = if style.outline_width > 0.0 {
-            let outline_runs: Vec<TextRun> = runs
-                .iter()
-                .map(|r| TextRun {
-                    // The outline fades with the text it surrounds.
-                    color: outline_color(style.outline_color, r.color),
-                    ..r.clone()
-                })
-                .collect();
-            Some(shape(&outline_runs)?)
-        } else {
-            None
-        };
+        let under = under
+            .layers()
+            .into_iter()
+            .map(|(color, offsets)| {
+                let runs: Vec<TextRun> = runs
+                    .iter()
+                    .map(|r| TextRun {
+                        color: faded(color, r.color),
+                        ..r.clone()
+                    })
+                    .collect();
+                Some((shape(&runs)?, offsets))
+            })
+            .collect::<Option<_>>()?;
         Some(Self {
             text: shape(&runs)?,
-            outline,
+            under,
         })
     }
 
@@ -407,28 +547,14 @@ impl Shaped {
         bounds: Bounds<Pixels>,
         line_height: Pixels,
         align: TextAlign,
-        outline: Option<f32>,
         window: &mut Window,
         cx: &mut App,
     ) {
-        const AROUND: [(f32, f32); 8] = [
-            (-1.0, -1.0),
-            (0.0, -1.0),
-            (1.0, -1.0),
-            (-1.0, 0.0),
-            (1.0, 0.0),
-            (-1.0, 1.0),
-            (0.0, 1.0),
-            (1.0, 1.0),
-        ];
-        let around = match (&self.outline, outline) {
-            (Some(lines), Some(width)) => AROUND
-                .iter()
-                .map(|&(x, y)| (lines, x * width, y * width))
-                .collect(),
-            _ => Vec::new(),
-        };
-        for (lines, dx, dy) in around.into_iter().chain([(&self.text, 0.0, 0.0)]) {
+        let under = self
+            .under
+            .iter()
+            .flat_map(|(lines, offsets)| offsets.iter().map(move |&(x, y)| (lines, x, y)));
+        for (lines, dx, dy) in under.chain([(&self.text, 0.0, 0.0)]) {
             let mut y = bounds.origin.y + px(dy);
             for (line, measure) in lines.iter().zip(&self.text) {
                 let origin = point(bounds.origin.x + px(dx), y);
@@ -442,12 +568,12 @@ impl Shaped {
     }
 }
 
-/// The outline's colour around text of colour `text`: `outline` with its
-/// opacity scaled by the text's.
-fn outline_color(outline: Hsla, text: Hsla) -> Hsla {
+/// The colour of an outline or shadow under text of colour `text`: it fades
+/// with the text, so its opacity is scaled by the text's.
+fn faded(color: Hsla, text: Hsla) -> Hsla {
     Hsla {
-        a: outline.a * text.a,
-        ..outline
+        a: color.a * text.a,
+        ..color
     }
 }
 
@@ -479,10 +605,86 @@ mod tests {
 
     #[test]
     fn outline_fades_with_the_text() {
-        let c = outline_color(black(), white().opacity(0.5));
+        let c = faded(black(), white().opacity(0.5));
         assert!((c.a - 0.5).abs() < 1e-6);
-        let c = outline_color(black().opacity(0.5), white().opacity(0.5));
+        let c = faded(black().opacity(0.5), white().opacity(0.5));
         assert!((c.a - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_hard_shadow_is_one_offset_copy() {
+        let shadow = SubtitleShadow {
+            offset_x: 0.1,
+            offset_y: -0.2,
+            blur: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(shadow.copies(50.0, 0.0), [(5.0, -10.0)]);
+        assert_eq!(shadow.copy_color(1), shadow.color);
+    }
+
+    #[test]
+    fn a_blurred_shadow_spreads_around_its_offset() {
+        let shadow = SubtitleShadow {
+            offset_x: 0.1,
+            offset_y: 0.1,
+            blur: 0.04,
+            ..Default::default()
+        };
+        // Blur 2 px; an outline of 3 px widens the shadow to 5 px.
+        for (outline, radius) in [(0.0, 2.0), (3.0, 5.0)] {
+            let copies = shadow.copies(50.0, outline);
+            let n = copies.len() as f32;
+            let far = copies
+                .iter()
+                .map(|(x, y)| (x - 5.0).hypot(y - 5.0))
+                .fold(0.0, f32::max);
+            assert!(far <= radius && far > radius * 0.9, "{far}");
+            let (x, y) = copies
+                .iter()
+                .fold((0.0, 0.0), |(a, b), (x, y)| (a + x / n, b + y / n));
+            assert!((x - 5.0).hypot(y - 5.0) < 0.1 * radius, "{x} {y}");
+        }
+        // All copies on top of each other reach the shadow's opacity.
+        let n = shadow.copies(50.0, 0.0).len();
+        let through = (1.0 - shadow.copy_color(n).a).powi(n as i32);
+        assert!((1.0 - through - shadow.color.a).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_shadow_lies_under_the_outline() {
+        let copies = [(4.0, 4.0)];
+        let both = Under {
+            outline: Some((black(), 2.0)),
+            shadow: Some((white(), &copies)),
+        }
+        .layers();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], (white(), copies.to_vec()));
+        assert_eq!(both[1].0, black());
+        assert!(both[1].1.contains(&(-2.0, 2.0)));
+        let none = Under {
+            outline: None,
+            shadow: None,
+        };
+        assert!(none.layers().is_empty());
+    }
+
+    #[test]
+    fn bad_shadow_numbers_fall_back_to_defaults() {
+        let d = SubtitleShadow::default();
+        let style = SubtitleStyle {
+            shadow: Some(SubtitleShadow {
+                offset_x: f32::NAN,
+                offset_y: -0.1,
+                blur: -1.0,
+                ..d
+            }),
+            ..Default::default()
+        }
+        .sanitized();
+        let s = style.shadow.unwrap_or_default();
+        assert_eq!((s.offset_x, s.offset_y, s.blur), (d.offset_x, -0.1, d.blur));
     }
 
     #[test]

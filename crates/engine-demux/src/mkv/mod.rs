@@ -80,6 +80,8 @@ pub(crate) struct MkvDemuxer {
     /// While skipping: the last dropped packet of each audio stream, kept
     /// as decoder pre-roll (see `read_packet`).
     preroll: Vec<Option<Packet>>,
+    /// Read the data of this kind of stream only.
+    only: Option<MediaType>,
 }
 
 impl std::fmt::Debug for MkvDemuxer {
@@ -295,6 +297,7 @@ impl MkvDemuxer {
             pending: VecDeque::new(),
             skip_until: None,
             preroll: Vec::new(),
+            only: None,
         })
     }
 
@@ -369,23 +372,8 @@ impl MkvDemuxer {
         let rel = i64::from(i16::from_be_bytes([block[n], block[n + 1]]));
         let flags = block[n + 2];
         let payload = &block[n + 3..];
-        let cluster_ts = self
-            .cluster_ts
-            .ok_or_else(|| DemuxError::invalid(FMT, "block before cluster timestamp"))?;
+        let (pts, tb) = self.block_time(stream_index, rel)?;
         let track = &self.tracks[stream_index];
-        // Muxers store `pts + CodecDelay`, each rounded to whole ticks
-        // (usually 1 ms), so the rounded delay is subtracted to undo it. The
-        // stream's first block (stored at 0) starts exactly at -CodecDelay,
-        // which is what decoders anchor their sample count on to cut the
-        // encoder priming; that block alone is stamped in nanoseconds.
-        let ticks = cluster_ts + rel;
-        let delay_ns = i64::try_from(track.codec_delay_ns).unwrap_or(0);
-        let (pts, tb) = if ticks == 0 && delay_ns > 0 {
-            (-delay_ns, Rational::NANOSECOND)
-        } else {
-            let delay = engine_core::rescale(delay_ns, Rational::NANOSECOND, self.time_base);
-            (ticks - delay, self.time_base)
-        };
         let keyframe = keyframe_hint.unwrap_or(flags & 0x80 != 0);
 
         let default_dur = track
@@ -425,6 +413,72 @@ impl MkvDemuxer {
             });
         }
         Ok(())
+    }
+
+    /// Presentation time of a block of stream `stream_index` stored at
+    /// `rel` ticks into the current cluster.
+    fn block_time(&self, stream_index: usize, rel: i64) -> Result<(i64, Rational)> {
+        let cluster_ts = self
+            .cluster_ts
+            .ok_or_else(|| DemuxError::invalid(FMT, "block before cluster timestamp"))?;
+        let track = &self.tracks[stream_index];
+        // Muxers store `pts + CodecDelay`, each rounded to whole ticks
+        // (usually 1 ms), so the rounded delay is subtracted to undo it. The
+        // stream's first block (stored at 0) starts exactly at -CodecDelay,
+        // which is what decoders anchor their sample count on to cut the
+        // encoder priming; that block alone is stamped in nanoseconds.
+        let ticks = cluster_ts + rel;
+        let delay_ns = i64::try_from(track.codec_delay_ns).unwrap_or(0);
+        Ok(if ticks == 0 && delay_ns > 0 {
+            (-delay_ns, Rational::NANOSECOND)
+        } else {
+            let delay = engine_core::rescale(delay_ns, Rational::NANOSECOND, self.time_base);
+            (ticks - delay, self.time_base)
+        })
+    }
+
+    /// With [`Demuxer::read_data_of`]: if the block element `id` of `size`
+    /// bytes, whose body is next, belongs to another kind of stream, queues
+    /// a packet with its time only, skips the body and returns `true`.
+    /// Otherwise leaves the source at the body.
+    fn skip_unwanted_block(&mut self, id: u32, size: u64, byte_pos: u64) -> Result<bool> {
+        let Some(only) = self.only else {
+            return Ok(false);
+        };
+        let body = self.source.position()?;
+        // A group's Block comes first in practice; one that does not is
+        // read whole.
+        let is_block = id == SIMPLE_BLOCK
+            || (read_id(&mut *self.source)? == BLOCK && read_size(&mut *self.source)?.is_some());
+        let head_pos = self.source.position()?;
+        let left = size.saturating_sub(head_pos - body);
+        if is_block && left > 0 {
+            // Track number (up to 8 bytes), relative time, flags.
+            let head = self.source.read_vec(left.min(11))?;
+            let (number, n) = vint(&head)?;
+            if let (Some(&stream_index), Some(&[hi, lo, flags])) =
+                (self.by_number.get(&number), head[n..].first_chunk::<3>())
+                && self.tracks[stream_index].media_type != only
+            {
+                let rel = i64::from(i16::from_be_bytes([hi, lo]));
+                let (pts, time_base) = self.block_time(stream_index, rel)?;
+                self.source.skip(left - head.len() as u64)?;
+                self.pending.push_back(Packet {
+                    stream_index,
+                    pts: Some(pts),
+                    dts: None,
+                    duration: None,
+                    time_base,
+                    is_keyframe: id == SIMPLE_BLOCK && flags & 0x80 != 0,
+                    byte_pos: Some(byte_pos),
+                    discard_padding: Duration::ZERO,
+                    data: Vec::new(),
+                });
+                return Ok(true);
+            }
+        }
+        self.source.seek(SeekFrom::Start(body))?;
+        Ok(false)
     }
 
     fn reference_track(&self) -> Option<u64> {
@@ -824,6 +878,10 @@ impl Demuxer for MkvDemuxer {
     fn seek(&mut self, target: Duration) -> Result<()> {
         self.seek_impl(target)
     }
+
+    fn read_data_of(&mut self, only: Option<MediaType>) {
+        self.only = only;
+    }
 }
 
 impl MkvDemuxer {
@@ -878,6 +936,9 @@ impl MkvDemuxer {
                 (SIMPLE_BLOCK | BLOCK_GROUP, Some(n)) => {
                     if n > MAX_BLOCK_SIZE {
                         return Err(DemuxError::invalid(FMT, "block is implausibly large"));
+                    }
+                    if self.skip_unwanted_block(id, n, pos)? {
+                        continue;
                     }
                     let body = self.source.read_vec(n)?;
                     let body_pos = pos;
@@ -1026,7 +1087,10 @@ impl MkvDemuxer {
         let pos = match cue {
             Some(c) => {
                 // A cluster can hold many keyframes; skip to the indexed one.
-                if let Some(&i) = self.by_number.get(&c.track) {
+                // (With only some data read, keyframes are not known.)
+                if let Some(&i) = self.by_number.get(&c.track)
+                    && self.only.is_none()
+                {
                     self.skip_until = Some((i, i64::try_from(c.time).unwrap_or(i64::MAX)));
                 }
                 let target_ticks = self.time_base.duration_to_ticks(target);

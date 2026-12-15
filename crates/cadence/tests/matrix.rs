@@ -370,6 +370,19 @@ fn matrix() -> Vec<Expect> {
             video: Some(video_25(0, C::H264)),
             audio: None,
         },
+        // A minute with two subtitle tracks (engine-player: delays).
+        Expect {
+            file: "h264-long-subs.mkv",
+            container: F::Matroska,
+            video: Some(video(0, C::H264, (64, 48), 600, 0.0, 59.9)),
+            audio: None,
+        },
+        Expect {
+            file: "h264-long-subs.mp4",
+            container: F::Mp4,
+            video: Some(video(0, C::H264, (64, 48), 600, 0.0, 59.9)),
+            audio: None,
+        },
         Expect {
             file: "vp9-webvtt.webm",
             container: F::WebM,

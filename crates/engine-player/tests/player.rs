@@ -587,6 +587,261 @@ fn cues_follow_the_clock() {
     assert_eq!(seen, expected);
 }
 
+/// Seeks the paused player to `at` ms and returns the cues shown there.
+fn shown_at(p: &mut Player, at: u64) -> Vec<String> {
+    p.seek(Duration::from_millis(at));
+    p.update();
+    shown(p)
+}
+
+#[test]
+fn subtitle_delay_shifts_cues() {
+    // Cues at 100..400 ms and 500..900 ms, from a file (known at once).
+    let mut p = open("h264-aac.mp4");
+    assert_eq!(p.subtitle_delay_ms(), 0);
+    assert!(p.add_subtitle_file(fixture("subs.srt")).is_ok());
+    assert_eq!(shown_at(&mut p, 300), ["Hello there"]);
+
+    // Takes effect at the next update, without a seek and while paused.
+    p.set_subtitle_delay_ms(250);
+    assert_eq!(p.subtitle_delay_ms(), 250);
+    assert!(p.update());
+    assert!(shown(&p).is_empty());
+
+    // Later: 350..650 ms, start inclusive and end exclusive; seeks keep it.
+    assert!(shown_at(&mut p, 349).is_empty());
+    assert_eq!(shown_at(&mut p, 350), ["Hello there"]);
+    assert_eq!(shown_at(&mut p, 649), ["Hello there"]);
+    assert!(shown_at(&mut p, 650).is_empty());
+    // Nothing before the delay has passed.
+    assert!(shown_at(&mut p, 0).is_empty());
+
+    // Earlier: 0..200 ms and 300..700 ms.
+    p.set_subtitle_delay_ms(-200);
+    assert_eq!(shown_at(&mut p, 0), ["Hello there"]);
+    assert!(shown_at(&mut p, 200).is_empty());
+    assert_eq!(shown_at(&mut p, 300), ["Second line\nПривет"]);
+    assert!(shown_at(&mut p, 700).is_empty());
+
+    p.set_subtitle_delay_ms(0);
+    assert_eq!(shown_at(&mut p, 300), ["Hello there"]);
+}
+
+#[test]
+fn subtitle_delay_applies_to_streams() {
+    let mut p = open("h264-subs.mkv");
+    let srt = p.subtitle_tracks()[0].id;
+    p.select_subtitle_track(Some(srt));
+    p.seek(Duration::from_millis(600));
+    run_until(&mut p, |p| !p.subtitles().is_empty());
+    assert_eq!(shown(&p), ["Second line\nПривет"]);
+    p.set_subtitle_delay_ms(300);
+    p.update();
+    assert_eq!(shown(&p), ["Hello there"]);
+    // Another track keeps the delay.
+    p.set_subtitle_delay_ms(5000);
+    p.select_subtitle_track(Some(p.subtitle_tracks()[1].id));
+    p.update();
+    assert!(shown(&p).is_empty());
+}
+
+/// Runs the paused player until `text` is the cue shown.
+fn wait_shown(p: &mut Player, text: &str) {
+    run_until(p, |p| shown(p) == [text]);
+}
+
+/// Opens a copy of `h264-long-subs.mkv` changed by `edit`.
+fn open_edited(tag: &str, edit: impl FnOnce(&mut Vec<u8>)) -> (Player, PathBuf) {
+    let mut bytes = std::fs::read(fixture("h264-long-subs.mkv")).unwrap_or_else(|e| panic!("{e}"));
+    edit(&mut bytes);
+    let path = std::env::temp_dir().join(format!("cadence-{tag}-{}.mkv", std::process::id()));
+    std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("{e}"));
+    let p = Player::open_with_registry(&path, silent(), fake_registry())
+        .unwrap_or_else(|e| panic!("{e}"));
+    (p, path)
+}
+
+/// Where `needle` starts in `bytes`, from `from` on.
+fn find(bytes: &[u8], needle: &[u8], from: usize) -> usize {
+    bytes[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map_or_else(|| panic!("{needle:?} not found"), |i| from + i)
+}
+
+/// Any delay, in both directions and across seeks. In the fixture "one N"
+/// shows from 5N to 5N+1 s and "two N" from 5N+2 to 5N+3 s.
+fn check_any_delay(p: &mut Player) {
+    let tracks = p.subtitle_tracks().to_vec();
+    assert!(p.select_subtitle_track(Some(tracks[0].id)));
+
+    // Far ahead of what the demuxer reads while paused at the start.
+    p.set_subtitle_delay_ms(-50_500);
+    wait_shown(p, "one 10");
+    // The other track's cues were read along.
+    assert!(p.select_subtitle_track(Some(tracks[1].id)));
+    p.set_subtitle_delay_ms(-52_500);
+    p.update();
+    assert_eq!(shown(p), ["two 10"]);
+
+    // Late, after a seek into a part that was never played.
+    assert!(p.select_subtitle_track(Some(tracks[0].id)));
+    p.set_subtitle_delay_ms(20_000);
+    p.seek(Duration::from_millis(45_500));
+    wait_shown(p, "one 5");
+    // Back again, now before the subtitles start.
+    p.seek(Duration::from_millis(19_999));
+    p.update();
+    assert!(shown(p).is_empty());
+    p.seek(Duration::from_millis(20_000));
+    wait_shown(p, "one 0");
+
+    // Without a delay the same reader goes on supplying cues.
+    p.set_subtitle_delay_ms(0);
+    p.seek(Duration::from_millis(35_200));
+    wait_shown(p, "one 7");
+
+    // Beyond either end there is nothing, and nothing breaks.
+    for delay in [i64::MAX, i64::MIN, -3_600_000] {
+        p.set_subtitle_delay_ms(delay);
+        p.update();
+        assert!(shown(p).is_empty());
+    }
+    p.set_subtitle_delay_ms(-10_000);
+    p.seek(Duration::from_millis(5_500));
+    wait_shown(p, "one 3");
+}
+
+#[test]
+fn any_delay_works_for_streams_of_the_file() {
+    for name in ["h264-long-subs.mkv", "h264-long-subs.mp4"] {
+        check_any_delay(&mut open(name));
+    }
+}
+
+#[test]
+fn bitmap_streams_follow_the_delay() {
+    let mut p = open("h264-bitmap-subs.mkv");
+    let pgs = p.subtitle_tracks()[0].id;
+    assert!(p.select_subtitle_track(Some(pgs)));
+    // What is written for 3.0 s, 1.2 s and 2.2 s (nothing), shown early
+    // and late.
+    p.set_subtitle_delay_ms(-2_900);
+    p.seek(Duration::from_millis(100));
+    run_until(&mut p, |p| p.subtitles().len() == 2);
+    assert_eq!(pictures(&p), [[2, 2, 20, 8], [30, 36, 30, 10]]);
+    p.set_subtitle_delay_ms(2_000);
+    p.seek(Duration::from_millis(3_200));
+    run_until(&mut p, |p| pictures(p) == [[8, 30, 48, 12]]);
+    p.seek(Duration::from_millis(4_200));
+    run_until(&mut p, |p| p.subtitles().is_empty());
+}
+
+#[test]
+fn any_delay_works_without_an_index() {
+    let (mut p, path) = open_edited("no-cues", |b| {
+        // The Cues element becomes a Void of the same size (a 4-byte ID
+        // cannot be one, so an unknown ID, which readers skip as well).
+        let cues = [0x1C, 0x53, 0xBB, 0x6B];
+        let mut at = 0;
+        while let Some(i) = b[at..].windows(4).position(|w| w == cues) {
+            b[at + i + 3] = 0x6A;
+            at += i + 4;
+        }
+        assert!(at > 0);
+    });
+    check_any_delay(&mut p);
+    drop(p);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_damaged_spot_costs_only_the_subtitles_around_it() {
+    let (mut p, path) = open_edited("damaged", |b| {
+        // "one 4" (20 s): garbage where its block group starts.
+        let text = find(b, b"one 4", 0);
+        b[text - 16..text + 5].fill(0);
+    });
+    p.set_subtitle_delay_ms(-15_400);
+    run_until(&mut p, |p| shown(p) == ["one 3"]);
+    p.set_subtitle_delay_ms(-50_400);
+    wait_shown(&mut p, "one 10");
+    drop(p);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_file_gone_while_playing_is_reported() {
+    let (mut p, path) = open_edited("gone", |_| {});
+    run_until(&mut p, |p| p.current_frame().is_some());
+    // Windows keeps the open file readable under its new name.
+    let moved = path.with_extension("moved");
+    if std::fs::rename(&path, &moved).is_err() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    p.set_subtitle_delay_ms(-50_500);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline);
+        p.update();
+        if let Some(PlayerEvent::Warning(w)) = next_non_frame_event(&mut p) {
+            assert!(w.contains("reading subtitles"), "{w}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    // What the demux thread reads still shows.
+    p.set_subtitle_delay_ms(-5_500);
+    wait_shown(&mut p, "one 1");
+    drop(p);
+    let _ = std::fs::remove_file(moved);
+}
+
+#[test]
+fn closing_while_subtitles_are_read_does_not_hang() {
+    for delay in [-50_000, 30_000, -1] {
+        let mut p = open("h264-long-subs.mkv");
+        p.set_subtitle_delay_ms(delay);
+        p.seek(Duration::from_secs(30));
+        p.update();
+        let t = Instant::now();
+        drop(p);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn a_paused_host_is_woken_for_cues_read_for_a_delay() {
+    let mut p = open("h264-long-subs.mkv");
+    run_until(&mut p, |p| p.current_frame().is_some());
+    let (tx, rx) = std::sync::mpsc::channel();
+    p.set_waker(Some(Arc::new(move || {
+        let _ = tx.send(());
+    })));
+    p.set_subtitle_delay_ms(-50_500);
+    p.update();
+    // Updates only when woken, like an event-driven host.
+    while shown(&p) != ["one 10"] {
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        p.update();
+    }
+}
+
+#[test]
+fn delayed_subtitles_schedule_the_wakeup() {
+    let mut p = open("h264-aac.mp4");
+    assert!(p.add_subtitle_file(fixture("subs.srt")).is_ok());
+    run_until(&mut p, |p| p.current_frame().is_some());
+    assert!(p.play().is_ok());
+    // The first cue starts 1 ms after any position below; without the
+    // delay the next change would be up to 100 ms away.
+    let position = i64::try_from(p.position().as_millis()).unwrap_or(0);
+    p.set_subtitle_delay_ms(position - 99);
+    let wait = p.next_wakeup().unwrap_or(Duration::MAX);
+    assert!(wait <= Duration::from_millis(2), "{wait:?}");
+}
+
 /// The rectangles of the subtitle pictures shown.
 fn pictures(p: &Player) -> Vec<[u32; 4]> {
     p.subtitles()

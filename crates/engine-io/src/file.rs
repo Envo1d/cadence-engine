@@ -50,6 +50,12 @@ impl Seek for FileSource {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.reader.seek(pos)
     }
+
+    /// Keeps the read buffer; the default implementation seeks by zero,
+    /// which discards it.
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.reader.stream_position()
+    }
 }
 
 impl MediaSource for FileSource {
@@ -85,6 +91,10 @@ mod tests {
         assert_eq!(b, [0, 1]);
         src.skip(3)?;
         assert_eq!(src.position()?, 5);
+        assert!(
+            !src.reader.buffer().is_empty(),
+            "asking for the position keeps the buffer"
+        );
         src.read_exact(&mut b)?;
         assert_eq!(b, [5, 6]);
 

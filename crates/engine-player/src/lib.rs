@@ -296,7 +296,9 @@ pub struct Player {
     waiting_since: Option<Instant>,
     /// The subtitle track shown, if any.
     subtitle: Option<TrackId>,
-    /// Its cues at the last `update`.
+    /// How much later than written the cues are shown, in milliseconds.
+    subtitle_delay_ms: i64,
+    /// The cues shown at the last `update`.
     cues: Vec<Cue>,
 }
 
@@ -437,6 +439,7 @@ impl Player {
             drained_at: None,
             waiting_since: None,
             subtitle,
+            subtitle_delay_ms: 0,
             cues: Vec::new(),
         })
     }
@@ -866,6 +869,28 @@ impl Player {
         self.subtitle
     }
 
+    /// How much later than the file says subtitles are shown, in
+    /// milliseconds (see [`set_subtitle_delay_ms`](Self::set_subtitle_delay_ms)).
+    pub fn subtitle_delay_ms(&self) -> i64 {
+        self.subtitle_delay_ms
+    }
+
+    /// Shifts subtitles against the picture, for files whose timing is off:
+    /// a positive delay shows every cue that much later, a negative one
+    /// earlier. In media time, so it holds at any [`speed`](Self::speed).
+    /// It applies to every track, text and bitmap, until changed (seeks and
+    /// track switches keep it), and takes effect at the next
+    /// [`update`](Self::update), also while paused.
+    ///
+    /// Any delay works. For a subtitle stream of the media file the first
+    /// one starts a thread that reads the file's subtitles around the
+    /// shifted time, so right after a change or a seek the cues can take a
+    /// moment; the waker ([`set_waker`](Self::set_waker)) fires when they
+    /// arrive.
+    pub fn set_subtitle_delay_ms(&mut self, delay_ms: i64) {
+        self.subtitle_delay_ms = delay_ms;
+    }
+
     /// Loads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`, PGS `.sup`,
     /// VobSub `.idx` with its `.sub`) as new tracks and shows the first
     /// (a VobSub index can hold several languages).
@@ -920,11 +945,17 @@ impl Player {
             let ns = u64::try_from(due.saturating_sub(now).saturating_sub(tol)).unwrap_or(0);
             wait = wait.min(self.real_time(Duration::from_nanos(ns)));
         }
-        if let Some(track) = self.subtitle
-            && let Some(change) = self.pipeline.next_subtitle_change(track, self.position())
-        {
-            let left = change.saturating_sub(self.position());
-            wait = wait.min(self.real_time(left));
+        if let Some(track) = self.subtitle {
+            let left = match subtitle_time(self.position(), self.subtitle_delay_ms) {
+                Ok(t) => self
+                    .pipeline
+                    .next_subtitle_change(track, t)
+                    .map(|change| change.saturating_sub(t)),
+                Err(until_start) => Some(until_start),
+            };
+            if let Some(left) = left {
+                wait = wait.min(self.real_time(left));
+            }
         }
         // Near the end, wake when it is reached (not more often than every
         // 5 ms while the device drains its last samples).
@@ -976,9 +1007,17 @@ impl Player {
             }
             self.check_end();
         }
-        let cues = self
-            .subtitle
-            .map_or_else(Vec::new, |t| self.pipeline.subtitles_at(t, self.position()));
+        let subtitle_time = subtitle_time(self.position(), self.subtitle_delay_ms);
+        if self.pipeline.follows_subtitles()
+            || (self.subtitle_delay_ms != 0 && self.shows_subtitle_stream())
+        {
+            self.pipeline
+                .follow_subtitles(subtitle_time.unwrap_or_default());
+        }
+        let cues = match (self.subtitle, subtitle_time) {
+            (Some(track), Ok(t)) => self.pipeline.subtitles_at(track, t),
+            _ => Vec::new(),
+        };
         let subtitles_changed = cues != self.cues;
         if subtitles_changed {
             self.cues = cues;
@@ -997,6 +1036,13 @@ impl Player {
             }
         }
         changed || subtitles_changed
+    }
+
+    /// The subtitle track shown is a stream of the media file.
+    fn shows_subtitle_stream(&self) -> bool {
+        self.subtitle_tracks().iter().any(|t| {
+            Some(t.id) == self.subtitle && matches!(t.source, SubtitleSource::Stream { .. })
+        })
     }
 
     /// After a keyframe seek: the position is the keyframe's time. The
@@ -1097,6 +1143,18 @@ impl Drop for Player {
     }
 }
 
+/// The time to look subtitles up at when the picture is at `position` and
+/// they are `delay_ms` late. While that is before the start of the file
+/// nothing is shown; the error is how long until then.
+fn subtitle_time(position: Duration, delay_ms: i64) -> Result<Duration, Duration> {
+    let delay = Duration::from_millis(delay_ms.unsigned_abs());
+    if delay_ms < 0 {
+        Ok(position.saturating_add(delay))
+    } else {
+        position.checked_sub(delay).ok_or_else(|| delay - position)
+    }
+}
+
 /// The track shown after opening: a subtitle file next to the video (the
 /// user put it there to see it), else a forced stream, else a stream the
 /// file marks as default.
@@ -1107,4 +1165,24 @@ fn auto_subtitle(tracks: &[SubtitleTrack]) -> Option<TrackId> {
     file.or_else(|| tracks.iter().find(|t| t.is_forced))
         .or_else(|| tracks.iter().find(|t| t.is_default))
         .map(|t| t.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtitle_time;
+    use std::time::Duration;
+
+    #[test]
+    fn subtitle_time_is_shifted_by_the_delay() {
+        let ms = Duration::from_millis;
+        assert_eq!(subtitle_time(ms(1000), 0), Ok(ms(1000)));
+        assert_eq!(subtitle_time(ms(1000), 300), Ok(ms(700)));
+        assert_eq!(subtitle_time(ms(1000), -300), Ok(ms(1300)));
+        // Before the subtitles' own start there is nothing to look up.
+        assert_eq!(subtitle_time(ms(300), 300), Ok(ms(0)));
+        assert_eq!(subtitle_time(ms(299), 300), Err(ms(1)));
+        // The extremes do not overflow.
+        assert!(subtitle_time(Duration::MAX, i64::MIN).is_ok());
+        assert!(subtitle_time(Duration::ZERO, i64::MAX).is_err());
+    }
 }

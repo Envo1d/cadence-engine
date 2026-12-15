@@ -742,3 +742,49 @@ fn seek_keeps_one_audio_packet_of_preroll() {
         assert_eq!(first_audio(d.as_mut()), at_open, "{name}");
     }
 }
+
+#[test]
+fn reading_subtitle_data_only_skips_the_rest() {
+    use engine_media::MediaType::Subtitle;
+    for name in [
+        "h264-subs.mkv",
+        "h264-bitmap-subs.mkv",
+        "h264-movtext.mp4",
+        "h264-long-subs.mkv",
+        "h264-long-subs.mp4",
+        "vp9-webvtt.webm",
+        "multi-audio.mkv",
+    ] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name);
+        let read = |only, from: Option<u64>| {
+            let mut d = engine_demux::open_file(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            d.read_data_of(only);
+            if let Some(ms) = from {
+                d.seek(std::time::Duration::from_millis(ms))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+            let media: Vec<_> = d.streams().iter().map(|s| s.media_type).collect();
+            let packets = std::iter::from_fn(|| d.read_packet().transpose())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            packets
+                .into_iter()
+                .partition::<Vec<_>, _>(|p| media[p.stream_index] == Subtitle)
+        };
+        for from in [None, Some(600)] {
+            let (subtitles, others) = read(None, from);
+            let (only_subtitles, skipped) = read(Some(Subtitle), from);
+            assert_eq!(only_subtitles, subtitles, "{name} from {from:?}");
+            assert!(skipped.iter().all(|p| p.data.is_empty()), "{name}");
+            // They still tell how far the file has been read.
+            let last = |p: &[engine_media::Packet]| {
+                p.iter()
+                    .filter_map(|p| p.pts_timestamp()?.to_duration())
+                    .max()
+            };
+            assert_eq!(last(&skipped), last(&others), "{name} from {from:?}");
+        }
+    }
+}

@@ -254,6 +254,20 @@ impl VideoPlayer {
         track
     }
 
+    /// How much later than the file says subtitles are shown, in
+    /// milliseconds; negative is earlier.
+    pub fn subtitle_delay_ms(&self) -> i64 {
+        self.player.subtitle_delay_ms()
+    }
+
+    /// Shows subtitles `delay_ms` later (or, negative, earlier) than the
+    /// file says, on every track, also while paused (see
+    /// `cadence::Player::set_subtitle_delay_ms`).
+    pub fn set_subtitle_delay_ms(&mut self, delay_ms: i64, cx: &mut Context<Self>) {
+        self.player.set_subtitle_delay_ms(delay_ms);
+        self.changed(cx);
+    }
+
     /// The audio tracks of the file (see `cadence::Player::audio_tracks`);
     /// `AudioTrack::label` makes a menu entry.
     pub fn audio_tracks(&self) -> &[AudioTrack] {

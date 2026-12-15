@@ -5,8 +5,9 @@
 //! ```
 //!
 //! Space play/pause, Left/Right seek -/+5 s, Up/Down volume, `[` and `]` speed
-//! -/+0.25x, S next subtitle track (then none), T subtitle look (default or
-//! boxed yellow), A next audio track, Esc quit.
+//! -/+0.25x, S next subtitle track (then none), T next subtitle look
+//! (outline, shadow, outline and shadow, boxed yellow), Z and X subtitle
+//! delay -/+100 ms, A next audio track, Esc quit.
 //! With several audio tracks a row of buttons picks one.
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -23,7 +24,9 @@ fn main() {
 mod app {
     use std::time::Duration;
 
-    use cadence_gpui::{SubtitleStyle, VideoPlayer, VideoPlayerEvent, cadence, video_view};
+    use cadence_gpui::{
+        SubtitleShadow, SubtitleStyle, VideoPlayer, VideoPlayerEvent, cadence, video_view,
+    };
     use gpui::{
         App, Application, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding,
         SharedString, Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*,
@@ -41,7 +44,9 @@ mod app {
             SpeedDown,
             SpeedUp,
             CycleSubtitles,
-            ToggleSubtitleStyle,
+            CycleSubtitleStyle,
+            SubtitlesEarlier,
+            SubtitlesLater,
             CycleAudio,
             Quit
         ]
@@ -59,6 +64,30 @@ mod app {
             file_styles: false,
             ..Default::default()
         }
+    }
+
+    /// The subtitle looks T steps through, the default (outline) first.
+    fn subtitle_looks() -> [(&'static str, SubtitleStyle); 4] {
+        let shadow = Some(SubtitleShadow::default());
+        [
+            ("outline", SubtitleStyle::default()),
+            (
+                "shadow",
+                SubtitleStyle {
+                    outline_width: 0.0,
+                    shadow,
+                    ..Default::default()
+                },
+            ),
+            (
+                "outline and shadow",
+                SubtitleStyle {
+                    shadow,
+                    ..Default::default()
+                },
+            ),
+            ("box", boxed_subtitles()),
+        ]
     }
 
     struct PlayerWindow {
@@ -117,6 +146,25 @@ mod app {
             }
         }
 
+        /// Shows the next of [`subtitle_looks`], naming it in the status
+        /// line.
+        fn cycle_subtitle_style(&mut self, cx: &mut Context<Self>) {
+            let looks = subtitle_looks();
+            let current = self.video.read(cx).subtitle_style();
+            let shown = looks.iter().position(|(_, style)| style == current);
+            let next = shown.map_or(0, |i| (i + 1) % looks.len());
+            let (name, style) = looks[next].clone();
+            self.status = format!("subtitle look: {name}").into();
+            self.with_video(cx, |v, cx| v.set_subtitle_style(style, cx));
+        }
+
+        fn shift_subtitles(&mut self, by_ms: i64, cx: &mut Context<Self>) {
+            self.with_video(cx, |v, cx| {
+                let delay = v.subtitle_delay_ms();
+                v.set_subtitle_delay_ms(delay.saturating_add(by_ms), cx);
+            });
+        }
+
         fn with_video(
             &mut self,
             cx: &mut Context<Self>,
@@ -152,8 +200,8 @@ mod app {
             .on_click(on_click)
     }
 
-    /// "subs: eng" (language or title of the track shown), "subs: off", or
-    /// nothing for a file without subtitles.
+    /// "subs: eng" (language or title of the track shown) with the delay if
+    /// there is one, "subs: off", or nothing for a file without subtitles.
     fn subtitle_label(v: &VideoPlayer) -> String {
         if v.subtitle_tracks().is_empty() {
             return String::new();
@@ -162,10 +210,13 @@ mod app {
             .subtitle_track()
             .and_then(|id| v.subtitle_tracks().iter().find(|t| t.id == id));
         match shown {
-            Some(t) => format!(
-                "subs: {}",
-                t.language.as_deref().or(t.title.as_deref()).unwrap_or("on")
-            ),
+            Some(t) => {
+                let name = t.language.as_deref().or(t.title.as_deref()).unwrap_or("on");
+                match v.subtitle_delay_ms() {
+                    0 => format!("subs: {name}"),
+                    delay => format!("subs: {name} {delay:+} ms"),
+                }
+            }
             None => "subs: off".to_string(),
         }
     }
@@ -264,15 +315,14 @@ mod app {
                         v.cycle_subtitle_track(cx);
                     });
                 }))
-                .on_action(cx.listener(|this, _: &ToggleSubtitleStyle, _, cx| {
-                    this.with_video(cx, |v, cx| {
-                        let style = if *v.subtitle_style() == SubtitleStyle::default() {
-                            boxed_subtitles()
-                        } else {
-                            SubtitleStyle::default()
-                        };
-                        v.set_subtitle_style(style, cx);
-                    });
+                .on_action(cx.listener(|this, _: &CycleSubtitleStyle, _, cx| {
+                    this.cycle_subtitle_style(cx);
+                }))
+                .on_action(cx.listener(|this, _: &SubtitlesEarlier, _, cx| {
+                    this.shift_subtitles(-100, cx);
+                }))
+                .on_action(cx.listener(|this, _: &SubtitlesLater, _, cx| {
+                    this.shift_subtitles(100, cx);
                 }))
                 .on_action(cx.listener(|this, _: &CycleAudio, _, cx| {
                     this.select_audio(None, cx);
@@ -363,7 +413,9 @@ mod app {
                 KeyBinding::new("[", SpeedDown, None),
                 KeyBinding::new("]", SpeedUp, None),
                 KeyBinding::new("s", CycleSubtitles, None),
-                KeyBinding::new("t", ToggleSubtitleStyle, None),
+                KeyBinding::new("t", CycleSubtitleStyle, None),
+                KeyBinding::new("z", SubtitlesEarlier, None),
+                KeyBinding::new("x", SubtitlesLater, None),
                 KeyBinding::new("a", CycleAudio, None),
                 KeyBinding::new("escape", Quit, None),
             ]);

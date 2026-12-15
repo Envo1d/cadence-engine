@@ -113,6 +113,24 @@ $FF -f lavfi -i "$SRC_V" -i subs.srt -map 0 -map 1 -c:v libx264 -preset ultrafas
     -c:s mov_text -metadata:s:s:0 language=eng h264-movtext.mp4
 $FF -f lavfi -i "$SRC_V" -i subs.vtt -map 0 -map 1 -c:v libvpx-vp9 -g 10 -b:v 50k -c:s webvtt vp9-webvtt.webm
 
+# A minute of video with two subtitle streams, much longer than the packet
+# queues: for subtitle delays (ADR 0029). Cues last 1 s, every 5 s: "one N"
+# from 5N, "two N" from 5N + 2.
+for s in "one 0" "two 2"; do
+    set -- $s
+    for n in 0 1 2 3 4 5 6 7 8 9 10 11; do
+        printf '%d\n00:00:%02d,000 --> 00:00:%02d,000\n%s %d\n\n' \
+            $((n + 1)) $((n * 5 + $2)) $((n * 5 + $2 + 1)) "$1" "$n"
+    done > "long-$1.srt.tmp"
+done
+for ext in mkv mp4; do
+    [ $ext = mkv ] && codec=srt || codec=mov_text
+    $FF -f lavfi -i "testsrc2=size=64x48:rate=10:duration=60" -f srt -i long-one.srt.tmp -f srt -i long-two.srt.tmp \
+        -map 0 -map 1 -map 2 -c:v libx264 -preset veryslow -crf 45 -g 20 -pix_fmt yuv420p -c:s $codec \
+        -metadata:s:s:0 language=eng -metadata:s:s:1 language=deu -disposition:s:0 default h264-long-subs.$ext
+done
+rm long-one.srt.tmp long-two.srt.tmp
+
 # Raw elementary streams (step 13b).
 # VBR MP3 from LAME: a Xing header with the frame count, TOC and the LAME
 # tag (encoder delay and padding) for gapless playback; an ID3v2 tag first.

@@ -33,9 +33,9 @@
 //! # Subtitles
 //!
 //! `video_view` draws the selected subtitle track over the picture. How
-//! text subtitles look (font, size, colours, outline, background box,
-//! margins, whether the file's own styling counts) is a [`SubtitleStyle`],
-//! set with `VideoPlayer::set_subtitle_style`. An app that wants to draw
+//! text subtitles look (font, size, colours, outline, shadow, background
+//! box, margins, whether the file's own styling counts) is a
+//! [`SubtitleStyle`], set with `VideoPlayer::set_subtitle_style`. An app that wants to draw
 //! subtitles itself turns the built-in drawing off with
 //! `VideoPlayer::set_draw_subtitles(false)` and reads the cues from
 //! `VideoPlayer::subtitles` and the picture's rectangle from
@@ -52,6 +52,6 @@ mod subtitles;
 mod view;
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use subtitles::SubtitleStyle;
+pub use subtitles::{SubtitleShadow, SubtitleStyle};
 #[cfg(any(windows, target_os = "macos"))]
 pub use view::{VideoPlayer, VideoPlayerEvent, fit_in, video_view};

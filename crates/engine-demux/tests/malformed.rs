@@ -5,6 +5,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use engine_demux::{DemuxError, open};
+use engine_media::MediaType;
 
 fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
@@ -37,7 +38,13 @@ fn load(name: &str) -> Vec<u8> {
 
 /// Opens the bytes and drains all packets, with a packet cap to catch loops.
 fn exercise(bytes: Vec<u8>) -> Result<usize, DemuxError> {
+    let _ = exercise_reading(bytes.clone(), Some(MediaType::Subtitle));
+    exercise_reading(bytes, None)
+}
+
+fn exercise_reading(bytes: Vec<u8>, only: Option<MediaType>) -> Result<usize, DemuxError> {
     let mut d = open(Box::new(Cursor::new(bytes)))?;
+    d.read_data_of(only);
     let mut n = 0;
     while d.read_packet()?.is_some() {
         n += 1;

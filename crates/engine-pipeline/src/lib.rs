@@ -31,6 +31,7 @@ mod audio_tracks;
 mod fallback;
 mod queue;
 mod stats;
+mod subtitle_reader;
 mod subtitles;
 mod threads;
 
@@ -56,6 +57,7 @@ use engine_video::VideoFrame;
 
 use queue::{FrameQueue, PacketQueue};
 use stats::DecoderStats;
+use subtitle_reader::SubtitleReader;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PipelineError {
@@ -207,6 +209,9 @@ pub(crate) struct Shared {
     pub(crate) video_done: AtomicU64,
     /// Cues of every subtitle track (see the `subtitles` module).
     pub(crate) subtitles: Mutex<CueStore>,
+    /// The subtitle reader, not the demux thread, decodes the subtitle
+    /// streams. Written with `subtitles` locked.
+    pub(crate) subtitle_reader: AtomicBool,
     /// The decoder of a newly selected audio track, until the audio thread
     /// takes it over (see the `audio_tracks` module).
     pub(crate) new_audio: Mutex<Option<audio_tracks::NewAudio>>,
@@ -275,6 +280,11 @@ pub struct Pipeline {
     audio: Option<StreamInfo>,
     video: Option<StreamInfo>,
     subtitles: Vec<SubtitleTrack>,
+    /// Reads subtitles apart from playback, once something asked for it.
+    subtitle_reader: Option<SubtitleReader>,
+    source: Source,
+    /// For the subtitle reader.
+    events_tx: Events,
     audio_tracks: Vec<AudioTrack>,
     /// Every audio stream of the file, to open another track's decoder.
     audio_streams: Vec<StreamInfo>,
@@ -426,6 +436,7 @@ impl Probe {
             }
         }
         let prepared = Prepared {
+            source: self.source,
             demuxer: self.demuxer,
             config,
             events,
@@ -451,6 +462,7 @@ type OpenedVideo = (StreamInfo, Opened<Box<dyn VideoDecoder>>);
 /// A file with its decoders open, ready to [`start`](Self::start); see
 /// [`Probe`].
 pub struct Prepared {
+    source: Source,
     demuxer: Box<dyn Demuxer>,
     config: PipelineConfig,
     events: mpsc::Receiver<PipelineEvent>,
@@ -513,6 +525,7 @@ impl Prepared {
         let has_audio = self.audio.is_some() && audio.is_some();
         self.check_playable(has_audio)?;
         let Self {
+            source,
             demuxer,
             config,
             events,
@@ -552,6 +565,7 @@ impl Prepared {
             audio_done: AtomicU64::new(u64::MAX),
             video_done: AtomicU64::new(u64::MAX),
             subtitles: Mutex::new(cues),
+            subtitle_reader: AtomicBool::new(false),
             new_audio: Mutex::new(None),
             wake,
         });
@@ -564,6 +578,9 @@ impl Prepared {
             audio: audio.as_ref().map(|(s, _, _)| s.clone()),
             video: video.as_ref().map(|(s, _)| s.clone()),
             subtitles: subtitle_tracks,
+            subtitle_reader: None,
+            source,
+            events_tx: events_tx.clone(),
             audio_tracks: audio_streams
                 .iter()
                 .map(|s| AudioTrack::new(s, &config.registry))
@@ -690,6 +707,47 @@ impl Pipeline {
             .into_iter()
             .cloned()
             .collect()
+    }
+
+    /// Reads the file's subtitle streams around `t`, wherever the picture
+    /// is: for showing them with a delay. Call it with every step of
+    /// playback; it only notes the time and returns at once, and the waker
+    /// fires when cues arrive.
+    ///
+    /// The first call starts a thread that reads the file a second time
+    /// (subtitle data only) and from then on supplies these streams' cues,
+    /// so keep calling it ([`follows_subtitles`](Self::follows_subtitles)).
+    /// Does nothing for a file without subtitle streams.
+    pub fn follow_subtitles(&mut self, t: Duration) {
+        // Past the end there is nothing to look for.
+        let t = self.duration.map_or(t, |d| t.min(d));
+        if let Some(reader) = &self.subtitle_reader {
+            reader.follow(t);
+            return;
+        }
+        let tracks: Vec<(usize, TrackId)> = self
+            .subtitles
+            .iter()
+            .filter_map(|s| match s.source {
+                SubtitleSource::Stream { index } => Some((index, s.id)),
+                SubtitleSource::File(_) => None,
+            })
+            .collect();
+        if !tracks.is_empty() {
+            self.subtitle_reader = Some(SubtitleReader::start(
+                self.source.clone(),
+                tracks,
+                t,
+                Arc::clone(&self.shared),
+                self.events_tx.clone(),
+            ));
+        }
+    }
+
+    /// Whether [`follow_subtitles`](Self::follow_subtitles) has taken over
+    /// reading the subtitle streams.
+    pub fn follows_subtitles(&self) -> bool {
+        self.subtitle_reader.is_some()
     }
 
     /// When the cues of `track` change next after `t`, as far as known.

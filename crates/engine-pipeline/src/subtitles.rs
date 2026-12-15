@@ -8,16 +8,20 @@
 //! the cues of every track around the current position are already there,
 //! and the consumer only chooses which track to show.
 //!
+//! While a subtitle delay needs cues from elsewhere in the file, the
+//! [`subtitle_reader`](crate::subtitle_reader) decodes them instead.
+//!
 //! Subtitle files (next to the video, or added by the application) are
 //! parsed whole when added and become tracks of the same store.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard};
 
 use engine_media::{CodecId, MediaType, Packet, StreamInfo};
 use engine_subtitle::{CueStore, Decoder, SidecarFile, TrackId};
 
-use crate::{Events, PipelineEvent};
+use crate::{Events, PipelineEvent, Shared};
 
 /// Where a subtitle track comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,20 +48,49 @@ pub struct SubtitleTrack {
     pub is_forced: bool,
 }
 
-/// The decoders the demux thread runs, by stream index.
+/// The decoders of the file's subtitle streams, by stream index: one set
+/// for the demux thread, one for the subtitle reader. Only one of them
+/// writes to the store at a time (`Shared::subtitle_reader`), as each
+/// drops the cues still open when it jumps.
 pub(crate) struct StreamDecoders {
     decoders: Vec<(usize, TrackId, Decoder)>,
+    /// These are the subtitle reader's.
+    reader: bool,
 }
 
 impl StreamDecoders {
+    /// New decoders for `tracks` (stream index, track), for the subtitle
+    /// reader.
+    pub(crate) fn for_reader(streams: &[StreamInfo], tracks: &[(usize, TrackId)]) -> Self {
+        Self {
+            decoders: tracks
+                .iter()
+                .filter_map(|&(index, track)| {
+                    let decoder = Decoder::new(streams.get(index)?).ok()?;
+                    Some((index, track, decoder))
+                })
+                .collect(),
+            reader: true,
+        }
+    }
+
+    /// Makes the subtitle reader the one that writes to the store.
+    pub(crate) fn take_over(&self, shared: &Shared) {
+        // Under the lock, so the demux thread is not in the middle of it.
+        let _store = lock(&shared.subtitles);
+        shared.subtitle_reader.store(true, Ordering::Relaxed);
+    }
+
+    /// The store, if it is this set's turn to write to it.
+    fn store<'a>(&self, shared: &'a Shared) -> Option<MutexGuard<'a, CueStore>> {
+        let store = lock(&shared.subtitles);
+        (shared.subtitle_reader.load(Ordering::Relaxed) == self.reader).then_some(store)
+    }
+
     /// Decodes a subtitle packet into the store; `false` if `packet` is
     /// not from a subtitle stream.
-    pub(crate) fn decode(
-        &mut self,
-        packet: &Packet,
-        store: &Mutex<CueStore>,
-        events: &Events,
-    ) -> bool {
+    pub(crate) fn decode(&mut self, packet: &Packet, shared: &Shared, events: &Events) -> bool {
+        let writes = shared.subtitle_reader.load(Ordering::Relaxed) == self.reader;
         let Some((_, track, decoder)) = self
             .decoders
             .iter_mut()
@@ -65,15 +98,20 @@ impl StreamDecoders {
         else {
             return false;
         };
+        if !writes {
+            return true;
+        }
+        let track = *track;
         match decoder.decode(packet) {
             Ok(cues) => {
                 // Bitmap subtitles that wait for their end are shown
                 // meanwhile; the ended cues replace them in the store.
-                let open = decoder.open_cues();
-                if !cues.is_empty() || !open.is_empty() {
-                    let mut store = lock(store);
-                    store.insert(*track, cues);
-                    store.insert(*track, open.iter().cloned());
+                let open = decoder.open_cues().to_vec();
+                if (!cues.is_empty() || !open.is_empty())
+                    && let Some(mut store) = self.store(shared)
+                {
+                    store.insert(track, cues);
+                    store.insert(track, open);
                 }
             }
             Err(e) => {
@@ -89,25 +127,29 @@ impl StreamDecoders {
     /// The demuxer jumped: packets no longer follow the ones decoded, so
     /// cues waiting for their end are dropped (the store's too, as the
     /// packet that would end them may not be read again).
-    pub(crate) fn reset(&mut self, store: &Mutex<CueStore>) {
-        let mut store = lock(store);
+    pub(crate) fn reset(&mut self, shared: &Shared) {
+        let mut store = self.store(shared);
         for (_, track, decoder) in &mut self.decoders {
             decoder.reset();
-            store.drop_open(*track);
+            if let Some(store) = &mut store {
+                store.drop_open(*track);
+            }
         }
     }
 
     /// The end of the file: cues waiting for their end get the default
     /// length.
-    pub(crate) fn finish(&mut self, store: &Mutex<CueStore>) {
-        let mut store = lock(store);
+    pub(crate) fn finish(&mut self, shared: &Shared) {
+        let Some(mut store) = self.store(shared) else {
+            return;
+        };
         for (_, track, decoder) in &mut self.decoders {
             store.insert(*track, decoder.finish());
         }
     }
 }
 
-pub(crate) fn lock(store: &Mutex<CueStore>) -> std::sync::MutexGuard<'_, CueStore> {
+pub(crate) fn lock(store: &Mutex<CueStore>) -> MutexGuard<'_, CueStore> {
     // A panic elsewhere cannot leave the store half-updated in a way that
     // matters: at worst some cues of one packet are missing.
     store
@@ -150,7 +192,11 @@ pub(crate) fn open_streams(
             }
         }
     }
-    (tracks, StreamDecoders { decoders })
+    let decoders = StreamDecoders {
+        decoders,
+        reader: false,
+    };
+    (tracks, decoders)
 }
 
 /// Parses a subtitle file into new tracks: one, or one per language of a

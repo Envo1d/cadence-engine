@@ -67,6 +67,8 @@ pub(crate) struct Mp4Demuxer {
     duration: Option<Duration>,
     /// Next sample index per track.
     cursors: Vec<usize>,
+    /// Read the data of this kind of stream only.
+    only: Option<MediaType>,
 }
 
 impl std::fmt::Debug for Mp4Demuxer {
@@ -199,6 +201,7 @@ impl Mp4Demuxer {
             tags,
             duration,
             cursors,
+            only: None,
         })
     }
 
@@ -268,9 +271,13 @@ impl Demuxer for Mp4Demuxer {
         let sample = self.tracks[ti].samples[self.cursors[ti]];
         self.cursors[ti] += 1;
 
-        self.source.seek(SeekFrom::Start(sample.offset))?;
-        let data = self.source.read_vec(u64::from(sample.size))?;
         let info = &self.tracks[ti].info;
+        let data = if self.only.is_some_and(|m| m != info.media_type) {
+            Vec::new()
+        } else {
+            self.source.seek(SeekFrom::Start(sample.offset))?;
+            self.source.read_vec(u64::from(sample.size))?
+        };
         Ok(Some(Packet {
             stream_index: ti,
             pts: Some(sample.pts),
@@ -283,6 +290,10 @@ impl Demuxer for Mp4Demuxer {
             discard_padding: Duration::ZERO,
             data,
         }))
+    }
+
+    fn read_data_of(&mut self, only: Option<MediaType>) {
+        self.only = only;
     }
 
     fn seek(&mut self, target: Duration) -> Result<()> {

@@ -38,7 +38,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use engine_io::{FileSource, MediaSource, ReadBytesExt, Source};
-use engine_media::{ContainerFormat, Packet, StreamInfo, Tags};
+use engine_media::{ContainerFormat, MediaType, Packet, StreamInfo, Tags};
 
 pub use detect::detect_format;
 pub use error::{DemuxError, Result};
@@ -78,6 +78,19 @@ pub trait Demuxer: Send + std::fmt::Debug {
     /// discard frames that precede `target` if it needs an exact position.
     /// Seeking past the end leaves the demuxer at end of file.
     fn seek(&mut self, target: Duration) -> Result<()>;
+
+    /// Asks for the data of `only` one kind of stream, or of all with
+    /// `None` (the default): for reading something sparse, such as
+    /// subtitles, without reading the picture and sound around it.
+    ///
+    /// Packets of the other streams still arrive and tell how far the file
+    /// has been read, but their `data` may be empty, their `is_keyframe`
+    /// and `duration` unset and the frames of one block merged; do not
+    /// decode them. After a seek they may start before the keyframe.
+    /// Demuxers of formats without subtitles ignore this.
+    fn read_data_of(&mut self, only: Option<MediaType>) {
+        let _ = only;
+    }
 }
 
 /// Opens a local file and returns a demuxer for its detected format.

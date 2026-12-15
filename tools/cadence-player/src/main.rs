@@ -5,8 +5,9 @@
 //! ```
 //!
 //! Keys: Space play/pause, Left/Right seek -/+5 s (to a keyframe), Up/Down volume,
-//! `[` and `]` speed -/+0.25x, S next subtitle track (then none), A next
-//! audio track, F fullscreen, Esc quit. The title bar shows the position.
+//! `[` and `]` speed -/+0.25x, S next subtitle track (then none), Z and X
+//! subtitle delay -/+100 ms, A next audio track, F fullscreen, Esc quit. The
+//! title bar shows the position.
 //! This host has no text renderer, so subtitles are printed to the console
 //! as they change (bitmap subtitles as their size and place). `--lang`
 //! picks the audio track in that language (e.g. `rus`) at open.
@@ -266,6 +267,16 @@ mod app {
                         ),
                         None => println!("subtitles: off"),
                     }
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("z") || c.eq_ignore_ascii_case("x") => {
+                    let step = if c.eq_ignore_ascii_case("z") {
+                        -100
+                    } else {
+                        100
+                    };
+                    let delay = p.subtitle_delay_ms().saturating_add(step);
+                    p.set_subtitle_delay_ms(delay);
+                    println!("subtitle delay: {delay:+} ms");
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("a") => {
                     match p.cycle_audio_track() {
