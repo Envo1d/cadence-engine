@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::subtitles::{Placed, SubtitleStyle};
 use cadence::{
-    AudioTrack, Cue, FrameConverter, Player, PlayerEvent, PlayerState, SubtitleTrack, Timestamp,
-    TrackId,
+    AudioTrack, Cue, FrameConverter, PipelineError, Player, PlayerEvent, PlayerState,
+    SubtitleTrack, Timestamp, TrackId,
 };
 use gpui::{
     App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
@@ -47,6 +47,13 @@ pub enum VideoPlayerEvent {
     SubtitlesChanged,
     /// Another audio track plays; the value is its `AudioTrack::id`.
     AudioTrackChanged(usize),
+    /// The file stopped answering (see `cadence::PlayerConfig::io_timeout`)
+    /// and playback ends; open it anew to go on.
+    ReadTimedOut,
+    /// [`VideoPlayer::load_subtitle_file`] added the file and shows it.
+    SubtitleFileLoaded { path: PathBuf, track: TrackId },
+    /// [`VideoPlayer::load_subtitle_file`] could not read or parse it.
+    SubtitleFileFailed { path: PathBuf, error: String },
 }
 
 /// Which frame an image was made from, and at what size.
@@ -66,8 +73,26 @@ struct ImageKey {
 /// wake it (a frame after a seek, an event, the end). A paused player costs
 /// nothing. Control methods (`play`, `seek`, ...) notify the entity so views
 /// that observe it re-render.
+///
+/// # Closing
+///
+/// Dropping the entity drops the player, on the UI thread: that takes
+/// milliseconds (the decoder threads are joined), also while the disk does
+/// not answer. To spare the UI thread even that, take the player out with
+/// [`take_player`](Self::take_player) and drop it on a background thread:
+///
+/// ```ignore
+/// if let Some(player) = video.update(cx, |v, _| v.take_player()) {
+///     cx.background_executor().spawn(async move { drop(player) }).detach();
+/// }
+/// ```
+///
+/// Without its player the entity stays usable but empty: the view is
+/// black, queries return what an empty player would (paused at zero, no
+/// tracks), and controls do nothing.
 pub struct VideoPlayer {
-    player: Player,
+    /// `None` once taken.
+    player: Option<Player>,
     converter: FrameConverter,
     image: Option<(ImageKey, Arc<RenderImage>)>,
     /// Images replaced since the last paint; the element removes them from
@@ -85,6 +110,8 @@ pub struct VideoPlayer {
     timer: Option<Task<()>>,
     /// Turns wake-ups from the decoder threads into redraws.
     _wake: Task<()>,
+    /// Wakes it from this side.
+    redraw: async_channel::Sender<()>,
     last_state: PlayerState,
     last_second: u64,
     last_error: Option<String>,
@@ -112,6 +139,7 @@ impl VideoPlayer {
         // gpui's foreground executor, which notifies the entity. A full
         // channel means a redraw is already on its way.
         let (tx, rx) = async_channel::bounded::<()>(1);
+        let redraw = tx.clone();
         player.set_waker(Some(Arc::new(move || {
             let _ = tx.try_send(());
         })));
@@ -123,7 +151,7 @@ impl VideoPlayer {
             }
         });
         Self {
-            player,
+            player: Some(player),
             converter,
             image: None,
             retired: Vec::new(),
@@ -133,50 +161,79 @@ impl VideoPlayer {
             picture_bounds: None,
             timer: None,
             _wake: wake,
+            redraw,
             last_state,
             last_second: u64::MAX,
             last_error: None,
         }
     }
 
-    /// The underlying player, for everything this wrapper does not expose.
-    pub fn player(&self) -> &Player {
-        &self.player
+    /// The underlying player, for everything this wrapper does not expose;
+    /// `None` once [taken](Self::take_player).
+    pub fn player(&self) -> Option<&Player> {
+        self.player.as_ref()
     }
 
-    pub fn player_mut(&mut self) -> &mut Player {
-        &mut self.player
+    pub fn player_mut(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+
+    /// Takes the player out, for example to drop it on another thread (see
+    /// "Closing" in the type's docs). It goes on as it was, so a playing
+    /// one is still heard until it is paused or dropped. The view turns
+    /// black; `None` if it was taken before.
+    pub fn take_player(&mut self) -> Option<Player> {
+        let player = self.player.take()?;
+        player.set_waker(None);
+        // The old picture leaves the sprite atlas at the next paint.
+        self.retired.extend(self.image.take().map(|(_, i)| i));
+        self.picture_bounds = None;
+        self.timer = None;
+        self.last_error = None;
+        // Full means a redraw is on its way already.
+        let _ = self.redraw.try_send(());
+        Some(player)
+    }
+
+    /// [`take_player`](Self::take_player) for a `VideoPlayer` that is not
+    /// (or no longer) in a gpui entity.
+    pub fn into_player(mut self) -> Option<Player> {
+        self.take_player()
     }
 
     pub fn state(&self) -> PlayerState {
-        self.player.state()
+        self.player
+            .as_ref()
+            .map_or(PlayerState::Paused, |p| p.state())
     }
 
     pub fn is_playing(&self) -> bool {
-        self.player.is_playing()
+        self.state() == PlayerState::Playing
     }
 
     pub fn position(&self) -> Duration {
-        self.player.position()
+        self.player
+            .as_ref()
+            .map_or(Duration::ZERO, |p| p.position())
     }
 
     pub fn duration(&self) -> Option<Duration> {
-        self.player.duration()
+        self.player.as_ref()?.duration()
     }
 
     pub fn volume(&self) -> f32 {
-        self.player.volume()
+        self.player.as_ref().map_or(1.0, |p| p.volume())
     }
 
     /// The playback speed (1.0 is normal).
     pub fn speed(&self) -> f64 {
-        self.player.speed()
+        self.player.as_ref().map_or(1.0, |p| p.speed())
     }
 
     /// Which backend decodes the video, with counters; its `Display` is a
     /// log line.
     pub fn video_decoder(&self) -> Option<cadence::DecoderInfo> {
-        self.player.video_decoder()
+        self.player.as_ref()?.video_decoder()
     }
 
     /// The last frame conversion error, if converting failed (the view
@@ -186,54 +243,47 @@ impl VideoPlayer {
     }
 
     pub fn play(&mut self, cx: &mut Context<Self>) -> Result<(), cadence::PlayerError> {
-        let r = self.player.play();
-        self.changed(cx);
-        r
+        self.control(cx, Ok(()), |p| p.play())
     }
 
     pub fn pause(&mut self, cx: &mut Context<Self>) -> Result<(), cadence::PlayerError> {
-        let r = self.player.pause();
-        self.changed(cx);
-        r
+        self.control(cx, Ok(()), |p| p.pause())
     }
 
     pub fn toggle_pause(&mut self, cx: &mut Context<Self>) -> Result<(), cadence::PlayerError> {
-        let r = self.player.toggle_pause();
-        self.changed(cx);
-        r
+        self.control(cx, Ok(()), |p| p.toggle_pause())
     }
 
     pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
-        self.player.seek(to);
-        self.changed(cx);
+        self.control(cx, (), |p| p.seek(to));
     }
 
     pub fn seek_by(&mut self, seconds: f64, cx: &mut Context<Self>) {
-        self.player.seek_by(seconds);
-        self.changed(cx);
+        self.control(cx, (), |p| p.seek_by(seconds));
     }
 
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
-        self.player.set_volume(volume);
-        cx.notify();
+        if let Some(p) = &mut self.player {
+            p.set_volume(volume);
+            cx.notify();
+        }
     }
 
     /// Plays faster or slower without changing the pitch, 0.25 to 4.0 (see
     /// `cadence::Player::set_speed`).
     pub fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
-        self.player.set_speed(speed);
-        // Redraw, so the next wake-up is scheduled for the new speed.
-        self.changed(cx);
+        // Redraws, so the next wake-up is scheduled for the new speed.
+        self.control(cx, (), |p| p.set_speed(speed));
     }
 
     /// The subtitle tracks (see `cadence::Player::subtitle_tracks`).
     pub fn subtitle_tracks(&self) -> &[SubtitleTrack] {
-        self.player.subtitle_tracks()
+        self.player.as_ref().map_or(&[], |p| p.subtitle_tracks())
     }
 
     /// The subtitle track shown, if any.
     pub fn subtitle_track(&self) -> Option<TrackId> {
-        self.player.subtitle_track()
+        self.player.as_ref()?.subtitle_track()
     }
 
     /// Shows `track`'s subtitles, or none; `false` for an unknown track.
@@ -242,54 +292,49 @@ impl VideoPlayer {
         track: Option<TrackId>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let known = self.player.select_subtitle_track(track);
-        self.changed(cx);
-        known
+        self.control(cx, false, |p| p.select_subtitle_track(track))
     }
 
     /// Shows the next subtitle track, then none, then the first again.
     pub fn cycle_subtitle_track(&mut self, cx: &mut Context<Self>) -> Option<TrackId> {
-        let track = self.player.cycle_subtitle_track();
-        self.changed(cx);
-        track
+        self.control(cx, None, |p| p.cycle_subtitle_track())
     }
 
     /// How much later than the file says subtitles are shown, in
     /// milliseconds; negative is earlier.
     pub fn subtitle_delay_ms(&self) -> i64 {
-        self.player.subtitle_delay_ms()
+        self.player.as_ref().map_or(0, |p| p.subtitle_delay_ms())
     }
 
     /// Shows subtitles `delay_ms` later (or, negative, earlier) than the
     /// file says, on every track, also while paused (see
     /// `cadence::Player::set_subtitle_delay_ms`).
     pub fn set_subtitle_delay_ms(&mut self, delay_ms: i64, cx: &mut Context<Self>) {
-        self.player.set_subtitle_delay_ms(delay_ms);
-        self.changed(cx);
+        self.control(cx, (), |p| p.set_subtitle_delay_ms(delay_ms));
     }
 
     /// The audio tracks of the file (see `cadence::Player::audio_tracks`);
     /// `AudioTrack::label` makes a menu entry.
     pub fn audio_tracks(&self) -> &[AudioTrack] {
-        self.player.audio_tracks()
+        self.player.as_ref().map_or(&[], |p| p.audio_tracks())
     }
 
     /// The id of the audio track playing, `None` without sound.
     pub fn audio_track(&self) -> Option<usize> {
-        self.player.audio_track()
+        self.player.as_ref()?.audio_track()
     }
 
     /// Plays the audio track `id` from the current position, keeping play
     /// or pause (see `cadence::Player::select_audio_track`). Emits
-    /// [`VideoPlayerEvent::AudioTrackChanged`] when it changed.
+    /// [`VideoPlayerEvent::AudioTrackChanged`] when it changed. Does not
+    /// wait for the disk.
     pub fn select_audio_track(
         &mut self,
         id: usize,
         cx: &mut Context<Self>,
     ) -> Result<(), cadence::PlayerError> {
-        let r = self.player.select_audio_track(id);
-        self.changed(cx);
-        r
+        let gone = Err(PipelineError::NoAudio.into());
+        self.control(cx, gone, |p| p.select_audio_track(id))
     }
 
     /// Plays the next audio track that can be decoded, after the last the
@@ -298,9 +343,7 @@ impl VideoPlayer {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<Option<usize>, cadence::PlayerError> {
-        let r = self.player.cycle_audio_track();
-        self.changed(cx);
-        r
+        self.control(cx, Ok(None), |p| p.cycle_audio_track())
     }
 
     /// How text subtitles are drawn.
@@ -337,7 +380,7 @@ impl VideoPlayer {
     /// selected). Text cues carry their spans, placement and size; bitmap
     /// cues their picture (`Cue::image`) and its rectangle on the picture.
     pub fn subtitles(&self) -> &[Cue] {
-        self.player.subtitles()
+        self.player.as_ref().map_or(&[], |p| p.subtitles())
     }
 
     /// The rectangle the video picture occupied when [`video_view`] last
@@ -348,15 +391,43 @@ impl VideoPlayer {
         self.picture_bounds
     }
 
-    /// Loads a subtitle file as a new track and shows it.
+    /// Loads a subtitle file as a new track and shows it. Reads the file on
+    /// this thread and so blocks for as long as the disk takes: prefer
+    /// [`load_subtitle_file`](Self::load_subtitle_file).
     pub fn add_subtitle_file(
         &mut self,
         path: impl AsRef<Path>,
         cx: &mut Context<Self>,
     ) -> Result<TrackId, cadence::PlayerError> {
-        let track = self.player.add_subtitle_file(path)?;
+        // Without a player there is nothing playing to add it to.
+        let gone = Err(PipelineError::NothingToPlay("the player was taken".into()).into());
+        self.control(cx, gone, |p| p.add_subtitle_file(path))
+    }
+
+    /// Loads a subtitle file on a thread of its own and then shows it.
+    /// Emits [`VideoPlayerEvent::SubtitleFileLoaded`] or
+    /// [`VideoPlayerEvent::SubtitleFileFailed`] when that is done (neither
+    /// without a player).
+    pub fn load_subtitle_file(&mut self, path: impl Into<PathBuf>) {
+        if let Some(p) = &mut self.player {
+            p.load_subtitle_file(path);
+        }
+    }
+
+    /// Runs a control call, then reports and redraws; `gone` is the result
+    /// once the player was taken.
+    fn control<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        gone: T,
+        call: impl FnOnce(&mut Player) -> T,
+    ) -> T {
+        let Some(player) = &mut self.player else {
+            return gone;
+        };
+        let result = call(player);
         self.changed(cx);
-        Ok(track)
+        result
     }
 
     /// After any control call: report state and position and redraw.
@@ -368,7 +439,7 @@ impl VideoPlayer {
 
     /// Emits state and position changes, and the player's own events.
     fn report(&mut self, cx: &mut Context<Self>) {
-        while let Some(event) = self.player.poll_event() {
+        while let Some(event) = self.player.as_mut().and_then(|p| p.poll_event()) {
             cx.emit(match event {
                 PlayerEvent::Ended => VideoPlayerEvent::Ended,
                 PlayerEvent::Warning(w) => VideoPlayerEvent::Warning(w),
@@ -376,6 +447,13 @@ impl VideoPlayer {
                 PlayerEvent::FrameReady { pts } => VideoPlayerEvent::FrameReady(pts),
                 PlayerEvent::SubtitlesChanged => VideoPlayerEvent::SubtitlesChanged,
                 PlayerEvent::AudioTrackChanged(id) => VideoPlayerEvent::AudioTrackChanged(id),
+                PlayerEvent::ReadTimedOut => VideoPlayerEvent::ReadTimedOut,
+                PlayerEvent::SubtitleFileLoaded { path, track } => {
+                    VideoPlayerEvent::SubtitleFileLoaded { path, track }
+                }
+                PlayerEvent::SubtitleFileFailed { path, error } => {
+                    VideoPlayerEvent::SubtitleFileFailed { path, error }
+                }
                 PlayerEvent::DecoderChanged {
                     media,
                     from,
@@ -390,13 +468,15 @@ impl VideoPlayer {
                 other => VideoPlayerEvent::Warning(format!("{other:?}")),
             });
         }
-        let state = self.player.state();
+        let state = self.state();
         if state != self.last_state {
             self.last_state = state;
             cx.emit(VideoPlayerEvent::StateChanged(state));
             cx.notify();
         }
-        let position = self.player.position();
+        let Some(position) = self.player.as_ref().map(|p| p.position()) else {
+            return;
+        };
         if position.as_secs() != self.last_second {
             self.last_second = position.as_secs();
             cx.emit(VideoPlayerEvent::PositionChanged(position));
@@ -407,15 +487,19 @@ impl VideoPlayer {
     /// Advances the player and returns the image to draw in a box of
     /// `max` device pixels, plus whether the view should keep redrawing.
     fn tick(&mut self, max: (u32, u32), cx: &mut Context<Self>) -> Tick {
-        self.player.update();
+        if let Some(player) = &mut self.player {
+            player.update();
+        }
         self.report(cx);
-        if let Some(frame) = self.player.current_frame() {
-            let aspect = self.player.display_aspect();
-            let rotation = self.player.video_rotation();
+        if let Some(player) = &self.player
+            && let Some(frame) = player.current_frame()
+        {
+            let aspect = player.display_aspect();
+            let rotation = player.video_rotation();
             if let Some(out) = FrameConverter::output_size(frame, aspect, rotation, max) {
                 let key = ImageKey {
                     pts: frame.pts_timestamp(),
-                    shown: self.player.stats().frames_shown,
+                    shown: player.stats().frames_shown,
                     size: out,
                 };
                 if self.image.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -437,7 +521,7 @@ impl VideoPlayer {
         // within a display refresh or two, a timer when it is further off,
         // nothing while paused (the waker covers that).
         self.timer = None;
-        let keep_drawing = match self.player.next_wakeup() {
+        let keep_drawing = match self.player.as_ref().and_then(|p| p.next_wakeup()) {
             Some(wait) if wait <= ANIMATION_FRAME_WINDOW => true,
             Some(wait) => {
                 self.timer = Some(cx.spawn(async move |this, cx| {
@@ -449,7 +533,7 @@ impl VideoPlayer {
             None => false,
         };
         let cues = if self.draw_subtitles {
-            self.player.subtitles().to_vec()
+            self.subtitles().to_vec()
         } else {
             Vec::new()
         };

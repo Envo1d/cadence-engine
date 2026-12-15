@@ -30,6 +30,12 @@
 //! frames, longer ones arm a timer, and a paused or stopped player draws
 //! nothing until something changes.
 //!
+//! # Closing a video
+//!
+//! Dropping a `VideoPlayer` never waits for the disk. To move even the
+//! joining of its decoder threads off the UI thread, take the engine out
+//! with `VideoPlayer::take_player` and drop it elsewhere.
+//!
 //! # Subtitles
 //!
 //! `video_view` draws the selected subtitle track over the picture. How

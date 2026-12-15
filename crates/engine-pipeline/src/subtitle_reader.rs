@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use engine_demux::Demuxer;
-use engine_io::Source;
+use engine_io::{IoOptions, Source};
 use engine_media::MediaType;
 
 use crate::subtitles::StreamDecoders;
@@ -115,7 +115,9 @@ impl Control {
     }
 }
 
-/// The reader's handle; dropping it stops and joins the thread.
+/// The reader's handle; dropping it stops and joins the thread. A read
+/// that blocks ends only when the [`IoOptions`] given at the start are
+/// cancelled, so do that first.
 #[derive(Debug)]
 pub(crate) struct SubtitleReader {
     control: Arc<Control>,
@@ -129,6 +131,7 @@ impl SubtitleReader {
     /// the demux thread.
     pub(crate) fn start(
         source: Source,
+        io: IoOptions,
         tracks: Vec<(usize, TrackId)>,
         target: Duration,
         shared: Arc<Shared>,
@@ -145,7 +148,7 @@ impl SubtitleReader {
         let (c, ev) = (Arc::clone(&control), events.clone());
         let thread = std::thread::Builder::new()
             .name("cadence-subtitles".into())
-            .spawn(move || run(&source, &tracks, &c, &shared, &ev))
+            .spawn(move || run(&source, &io, &tracks, &c, &shared, &ev))
             .map_err(|e| report(&events, &e.to_string()))
             .ok();
         Self { control, thread }
@@ -182,13 +185,19 @@ fn report(events: &Events, error: &str) {
 
 fn run(
     source: &Source,
+    io: &IoOptions,
     tracks: &[(usize, TrackId)],
     control: &Control,
     shared: &Shared,
     events: &Events,
 ) {
-    let mut demuxer = match engine_demux::open_source(source) {
-        Ok(d) => d,
+    let opened = source
+        .open_cancellable(io)
+        .map_err(engine_demux::DemuxError::from)
+        .and_then(|s| Ok((s.status(), engine_demux::open(Box::new(s))?)));
+    let (status, mut demuxer) = match opened {
+        Ok(opened) => opened,
+        Err(_) if io.cancel.is_cancelled() => return,
         Err(e) => return report(events, &e.to_string()),
     };
     demuxer.read_data_of(Some(MediaType::Subtitle));
@@ -205,6 +214,13 @@ fn run(
             }
             _ => jump(&mut *demuxer, target, &mut decoders, shared),
         };
+        // Neither is an end of the file, which demuxers may take it for.
+        if io.cancel.is_cancelled() {
+            return;
+        }
+        if status.timed_out() {
+            return report(events, "the file did not answer in time");
+        }
         let covered = done.unwrap_or_else(|e| {
             if !std::mem::replace(&mut reported, true) {
                 report(events, &e.to_string());

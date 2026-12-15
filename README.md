@@ -37,7 +37,7 @@ are skipped, and ProRes alpha is dropped.
 ```text
 crates/
   engine-core       time bases, timestamps, playback speed, display rotation (no dependencies)
-  engine-io         local seekable sources, binary read helpers
+  engine-io         local seekable sources, cancellable reads, binary read helpers
   engine-media      data model: streams, codec parameters, packets, tags and cover art
   engine-demux      WAV/RF64, MP4/MOV (also fragmented), Matroska/WebM, Ogg, FLAC, raw MP3/MP2 and ADTS AAC demuxers
   engine-metadata   media inspection (probe_file)
@@ -112,6 +112,20 @@ let config = PlayerConfig {
 let player = cadence::Player::open_with(Source::file("movie.mkv"), config)?;
 ```
 
+Dropping a player never waits for the disk, even one that stopped answering
+in the middle of a read. Opening does, unless `PlayerConfig::io_timeout` is
+set; it then fails with `PlayerError::TimedOut`, and a read that takes longer
+during playback ends it with `PlayerEvent::ReadTimedOut`. On a UI thread load
+subtitle files with `player.load_subtitle_file(path)`, which does not block.
+
+Local data that is not a file of its own (in memory, inside an archive) plays
+through your own `cadence::MediaSource`:
+
+```rust
+let bytes: std::sync::Arc<[u8]> = load()?;
+let source = Source::custom(move || Ok(Box::new(std::io::Cursor::new(bytes.clone()))));
+```
+
 The file's metadata, including cover art, is available as `player.tags()`
 (`tags.cover()` gives the encoded image bytes and MIME type).
 
@@ -152,6 +166,16 @@ switches at the current position, keeping play or pause.
 `VideoPlayerEvent::AudioTrackChanged(id)` follows. To prefer a language at
 open, set `PlayerConfig::audio_language` (e.g. `Some("rus".into())`) and
 open with `Player::open_with`.
+
+Closing: dropping the entity takes milliseconds, also with a disk that does
+not answer. To keep even that off the UI thread, take the player out and drop
+it elsewhere:
+
+```rust
+if let Some(player) = video.update(cx, |v, _| v.take_player()) {
+    cx.background_executor().spawn(async move { drop(player) }).detach();
+}
+```
 
 
 ## FFmpeg

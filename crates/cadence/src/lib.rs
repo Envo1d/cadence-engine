@@ -28,10 +28,10 @@ pub use engine_codec::{BackendKind, HardwarePolicy, Registry};
 pub use engine_core::{Rational, Rotation, Timestamp};
 pub use engine_media::{CodecId, MediaType, StreamInfo};
 pub use engine_player::{
-    AudioMode, AudioTrack, Cue, DecoderInfo, HAlign, Picture, PictureKind, PipelineError,
-    Placement, PlayerConfig, PlayerError, PlayerEvent, PlayerState, PlayerStats, Rgba, SeekMode,
-    Source, Span, SpanStyle, SubtitleImage, SubtitleSource, SubtitleTrack, TagKey, Tags, Text,
-    TrackId, VAlign, Waker, release_audio_device,
+    AudioMode, AudioTrack, Cue, CustomSource, DecoderInfo, HAlign, MediaSource, Picture,
+    PictureKind, PipelineError, Placement, PlayerConfig, PlayerError, PlayerEvent, PlayerState,
+    PlayerStats, Rgba, SeekMode, Source, Span, SpanStyle, SubtitleImage, SubtitleSource,
+    SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker, release_audio_device,
 };
 pub use engine_video::{
     ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
@@ -129,6 +129,10 @@ impl Player {
     /// Opens a source with an explicit configuration: hardware policy,
     /// decoder threads, GPU frames, audio device, queue sizes.
     ///
+    /// Waits for the disk to read the file's headers;
+    /// [`PlayerConfig::io_timeout`] limits that, and then this fails with
+    /// [`PlayerError::TimedOut`].
+    ///
     /// With [`PlayerConfig::gpu_frames`] on (the default) and hardware
     /// decoding allowed, hardware decoders share one GPU device and frames
     /// stay on it. When it is off, or no GPU device can be created, frames
@@ -139,7 +143,7 @@ impl Player {
     /// reused by every later open; the audio device is opened only for a
     /// file with sound, while the decoders open.
     pub fn open_with(source: impl Into<Source>, config: PlayerConfig) -> Result<Self, PlayerError> {
-        let probe = engine_player::Probe::open(&source.into())?;
+        let probe = engine_player::Probe::open_with(&source.into(), config.io_options())?;
         #[cfg(windows)]
         let want_gpu = config.gpu_frames
             && config.hardware != HardwarePolicy::Disable

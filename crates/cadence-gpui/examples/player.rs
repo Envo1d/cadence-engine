@@ -120,6 +120,9 @@ mod app {
                         VideoPlayerEvent::AudioTrackChanged(id) => {
                             this.status = format!("audio track {id}").into();
                         }
+                        VideoPlayerEvent::ReadTimedOut => {
+                            this.status = "the disk does not answer".into();
+                        }
                         _ => return,
                     }
                     cx.notify();

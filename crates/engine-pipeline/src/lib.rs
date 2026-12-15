@@ -25,7 +25,10 @@
 //!   The audio thread drops samples before the target; the video thread
 //!   keeps only the last frame at or before the target and everything after.
 //! * **Shutdown** is deterministic: dropping the [`Pipeline`] raises a stop
-//!   flag, wakes every waiting thread and joins them.
+//!   flag, wakes every waiting thread and joins them. The flag is the
+//!   [`CancelToken`] the file is read with, so this holds even while the
+//!   disk does not answer: only the source's own helper thread, which is
+//!   never joined, stays behind in the read (ADR 0030).
 
 mod audio_tracks;
 mod fallback;
@@ -40,7 +43,7 @@ pub use engine_subtitle::{Cue, TrackId};
 pub use stats::DecoderInfo;
 pub use subtitles::{SubtitleSource, SubtitleTrack};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
@@ -50,9 +53,9 @@ use engine_audio::AudioSink;
 use engine_codec::{AudioDecoder, BackendKind, DecoderOptions, Opened, Registry, VideoDecoder};
 use engine_core::{Rational, Speed, Timestamp};
 use engine_demux::Demuxer;
-use engine_io::Source;
+use engine_io::{CancelToken, IoOptions, Source, SourceStatus};
 use engine_media::{MediaType, StreamInfo, Tags};
-use engine_subtitle::{CueStore, SidecarFile, SubtitleError};
+use engine_subtitle::{CueStore, FileTrack, SidecarFile, SubtitleError};
 use engine_video::VideoFrame;
 
 use queue::{FrameQueue, PacketQueue};
@@ -77,6 +80,10 @@ pub enum PipelineError {
     /// audio stream could be decoded at open), so there is no track to switch.
     #[error("no audio is playing")]
     NoAudio,
+    /// The file did not answer within [`IoOptions::timeout`] while it was
+    /// opened.
+    #[error("the file did not answer in time")]
+    TimedOut,
 }
 
 /// How to build a pipeline.
@@ -134,6 +141,10 @@ pub enum PipelineEvent {
     },
     /// Reading the file failed; treated as end of file.
     ReadError(String),
+    /// A read took longer than [`IoOptions::timeout`]; treated as end of
+    /// file. The file cannot be read any more, so a seek only brings this
+    /// event again: open it anew.
+    ReadTimedOut,
 }
 
 /// A callback the pipeline threads run when the consumer has something new
@@ -194,7 +205,8 @@ impl Events {
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) wake: Arc<Wake>,
-    pub(crate) stop: AtomicBool,
+    /// Cancelled to shut down, which also ends any read of the file.
+    pub(crate) stop: CancelToken,
     pub(crate) generation: AtomicU64,
     /// Playback speed ([`Speed::to_bits`]), applied by the audio thread.
     pub(crate) speed: AtomicU32,
@@ -271,7 +283,8 @@ impl Command {
     }
 }
 
-/// A running pipeline. Dropping it stops and joins every thread.
+/// A running pipeline. Dropping it stops and joins every thread; it does
+/// not wait for a disk that stopped answering.
 pub struct Pipeline {
     shared: Arc<Shared>,
     commands: Option<mpsc::Sender<Command>>,
@@ -283,6 +296,11 @@ pub struct Pipeline {
     /// Reads subtitles apart from playback, once something asked for it.
     subtitle_reader: Option<SubtitleReader>,
     source: Source,
+    /// How everything of this file is read; `cancel` is `Shared::stop`.
+    io: IoOptions,
+    /// Subtitle files read by [`load_subtitle_file`](Self::load_subtitle_file).
+    loaded_tx: mpsc::Sender<LoadedFile>,
+    loaded: mpsc::Receiver<LoadedFile>,
     /// For the subtitle reader.
     events_tx: Events,
     audio_tracks: Vec<AudioTrack>,
@@ -292,6 +310,11 @@ pub struct Pipeline {
     decoder_options: DecoderOptions,
     duration: Option<Duration>,
     tags: Tags,
+}
+
+struct LoadedFile {
+    path: PathBuf,
+    tracks: Result<Vec<FileTrack>, SubtitleError>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -314,6 +337,8 @@ impl std::fmt::Debug for Pipeline {
 /// opening the audio device on another thread while the decoders open.
 pub struct Probe {
     source: Source,
+    io: IoOptions,
+    status: SourceStatus,
     demuxer: Box<dyn Demuxer>,
     streams: Vec<StreamInfo>,
     audio: Option<StreamInfo>,
@@ -334,9 +359,35 @@ impl std::fmt::Debug for Probe {
 
 impl Probe {
     /// Opens `source` and reads its headers. Picks the first (or default)
-    /// audio and video stream.
+    /// audio and video stream. Waits for the disk without a limit.
     pub fn open(source: &Source) -> Result<Self, PipelineError> {
-        let demuxer = engine_demux::open_source(source)?;
+        Self::open_with(source, IoOptions::default())
+    }
+
+    /// [`open`](Self::open), giving up with [`PipelineError::TimedOut`] when
+    /// one read takes longer than `io.timeout`, or with a
+    /// [`Cancelled`](engine_io::Cancelled) I/O error when `io.cancel` is
+    /// cancelled.
+    ///
+    /// The pipeline made from the probe goes on reading with `io`, and
+    /// cancels it when dropped: pass a new value for each file. Cancelling
+    /// it earlier stops playback for good.
+    pub fn open_with(source: &Source, io: IoOptions) -> Result<Self, PipelineError> {
+        let input = source.open_cancellable(&io).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                PipelineError::TimedOut
+            } else {
+                PipelineError::Demux(e.into())
+            }
+        })?;
+        let status = input.status();
+        let demuxer = engine_demux::open(Box::new(input));
+        // Whatever the demuxer made of it: some parts of a file it can do
+        // without.
+        if status.timed_out() {
+            return Err(PipelineError::TimedOut);
+        }
+        let demuxer = demuxer?;
         let streams = demuxer.streams().to_vec();
         let pick = |media: MediaType| {
             let mut of_type = streams.iter().filter(|s| s.media_type == media);
@@ -345,6 +396,8 @@ impl Probe {
         };
         Ok(Self {
             source: source.clone(),
+            io,
+            status,
             audio: pick(MediaType::Audio),
             video: pick(MediaType::Video),
             duration: demuxer.duration(),
@@ -437,6 +490,8 @@ impl Probe {
         }
         let prepared = Prepared {
             source: self.source,
+            io: self.io,
+            status: self.status,
             demuxer: self.demuxer,
             config,
             events,
@@ -463,6 +518,8 @@ type OpenedVideo = (StreamInfo, Opened<Box<dyn VideoDecoder>>);
 /// [`Probe`].
 pub struct Prepared {
     source: Source,
+    io: IoOptions,
+    status: SourceStatus,
     demuxer: Box<dyn Demuxer>,
     config: PipelineConfig,
     events: mpsc::Receiver<PipelineEvent>,
@@ -526,6 +583,8 @@ impl Prepared {
         self.check_playable(has_audio)?;
         let Self {
             source,
+            io,
+            status,
             demuxer,
             config,
             events,
@@ -546,7 +605,7 @@ impl Prepared {
         };
 
         let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
+            stop: io.cancel.clone(),
             generation: AtomicU64::new(0),
             speed: AtomicU32::new(Speed::ONE.to_bits()),
             audio_q: audio
@@ -570,6 +629,7 @@ impl Prepared {
             wake,
         });
         let (commands, command_rx) = mpsc::channel();
+        let (loaded_tx, loaded) = mpsc::channel();
         let mut pipeline = Pipeline {
             shared: Arc::clone(&shared),
             commands: Some(commands),
@@ -580,6 +640,9 @@ impl Prepared {
             subtitles: subtitle_tracks,
             subtitle_reader: None,
             source,
+            io,
+            loaded_tx,
+            loaded,
             events_tx: events_tx.clone(),
             audio_tracks: audio_streams
                 .iter()
@@ -634,7 +697,9 @@ impl Prepared {
         let sh = Arc::clone(&shared);
         let t = spawn(
             "cadence-demux",
-            Box::new(move || threads::demux(&sh, demuxer, routes, &command_rx, &events_tx)),
+            Box::new(move || {
+                threads::demux(&sh, demuxer, &status, routes, &command_rx, &events_tx);
+            }),
         )?;
         pipeline.threads.push(t);
         Ok(pipeline)
@@ -682,21 +747,83 @@ impl Pipeline {
     /// VobSub index can hold several languages. `sidecar` carries what the
     /// file's name says (language, forced), when it was found next to the
     /// video. Returns the tracks added.
+    ///
+    /// Reads the file on the calling thread, so this takes as long as the
+    /// disk does, up to the timeout of the [`IoOptions`] the pipeline was
+    /// opened with ([`load_subtitle_file`](Self::load_subtitle_file) does
+    /// not wait).
     pub fn add_subtitle_file(
         &mut self,
         path: &Path,
         sidecar: Option<&SidecarFile>,
     ) -> Result<&[SubtitleTrack], SubtitleError> {
-        let tracks = subtitles::add_file(path, sidecar, &self.shared.subtitles)?;
-        if tracks.is_empty() {
-            return Err(SubtitleError::Invalid(format!(
-                "{}: no subtitle track",
-                path.display()
-            )));
-        }
+        let tracks = subtitles::read_file(path, &self.io)?;
+        Ok(self.add_tracks(path, sidecar, tracks))
+    }
+
+    fn add_tracks(
+        &mut self,
+        path: &Path,
+        sidecar: Option<&SidecarFile>,
+        tracks: Vec<FileTrack>,
+    ) -> &[SubtitleTrack] {
         let first = self.subtitles.len();
-        self.subtitles.extend(tracks);
-        Ok(&self.subtitles[first..])
+        self.subtitles.extend(subtitles::add_file(
+            path,
+            sidecar,
+            tracks,
+            &self.shared.subtitles,
+        ));
+        &self.subtitles[first..]
+    }
+
+    /// [`add_subtitle_file`](Self::add_subtitle_file) without waiting: the
+    /// file is read and parsed on a thread of its own. The waker fires when
+    /// that is done and
+    /// [`take_loaded_subtitles`](Self::take_loaded_subtitles) then adds the
+    /// tracks.
+    pub fn load_subtitle_file(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let (io, wake) = (self.io.clone(), Arc::clone(&self.shared.wake));
+        let (tx, file) = (self.loaded_tx.clone(), path.clone());
+        // Not joined at shutdown: the reads are cancelled then, but parsing
+        // a large file is not. It holds nothing of the pipeline's threads.
+        let thread = std::thread::Builder::new()
+            .name("cadence-subtitle-file".into())
+            .spawn(move || {
+                let tracks = subtitles::read_file(&file, &io);
+                if !io.cancel.is_cancelled() && tx.send(LoadedFile { path: file, tracks }).is_ok() {
+                    wake.wake();
+                }
+            });
+        if let Err(e) = thread {
+            let _ = self.loaded_tx.send(LoadedFile {
+                path,
+                tracks: Err(e.into()),
+            });
+            self.shared.wake.wake();
+        }
+    }
+
+    /// Adds the tracks of the next file that
+    /// [`load_subtitle_file`](Self::load_subtitle_file) has finished with,
+    /// if any. Returns the path given and the first of the tracks added, or
+    /// why there are none.
+    pub fn take_loaded_subtitles(&mut self) -> Option<(PathBuf, Result<TrackId, SubtitleError>)> {
+        let LoadedFile { path, tracks } = self.loaded.try_recv().ok()?;
+        let track = tracks.and_then(|tracks| {
+            self.add_tracks(&path, None, tracks)
+                .first()
+                .map(|t| t.id)
+                .ok_or_else(|| SubtitleError::Invalid("no subtitle track".into()))
+        });
+        Some((path, track))
+    }
+
+    /// How this pipeline reads its file. For reading something that goes
+    /// with it: that ends, too, when the pipeline is dropped.
+    pub fn io_options(&self) -> &IoOptions {
+        &self.io
     }
 
     /// The cues of `track` shown at `t`, in drawing order. Cues of
@@ -736,6 +863,7 @@ impl Pipeline {
         if !tracks.is_empty() {
             self.subtitle_reader = Some(SubtitleReader::start(
                 self.source.clone(),
+                self.io.clone(),
                 tracks,
                 t,
                 Arc::clone(&self.shared),
@@ -834,6 +962,11 @@ impl Pipeline {
     /// first half of switching to it: fails, with nothing changed, for an
     /// unknown track, one that cannot be decoded, or when no audio plays.
     /// Hand the result to [`switch_audio`](Self::switch_audio).
+    ///
+    /// The decoder is opened on the calling thread, from the stream's
+    /// headers read when the file was opened. The file itself is not read
+    /// (the demux thread does that after the switch), so this does not wait
+    /// for the disk.
     pub fn open_audio_track(&self, id: usize) -> Result<AudioSwitch, PipelineError> {
         let stream = self
             .audio_streams
@@ -969,7 +1102,11 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        // Stops the threads and ends every read of the file they wait for;
+        // the subtitle reader, dropped after this, too.
+        self.io.cancel.cancel();
+        // A subtitle file still being parsed has nobody to wake any more.
+        self.set_waker(None);
         // Closing the command channel wakes a demuxer waiting at EOF.
         self.commands = None;
         if let Some(q) = &self.shared.audio_q {

@@ -431,25 +431,40 @@ pub struct FileTrack {
 /// index (`.idx`), which has one per language and reads its pictures from
 /// the `.sub` file of the same name.
 pub fn load_file_tracks(path: &std::path::Path) -> Result<Vec<FileTrack>> {
+    load_file_tracks_with(path, |p| std::fs::read(p))
+}
+
+/// [`load_file_tracks`] with the file contents coming from `read`, for a
+/// caller that does not want to wait for the disk without end.
+pub fn load_file_tracks_with(
+    path: &std::path::Path,
+    mut read: impl FnMut(&std::path::Path) -> std::io::Result<Vec<u8>>,
+) -> Result<Vec<FileTrack>> {
     let format = path
         .extension()
         .and_then(|e| e.to_str())
         .and_then(FileFormat::from_extension);
-    let bytes = std::fs::read(path)?;
+    let bytes = read(path)?;
     if format != Some(FileFormat::VobSub) {
         return Ok(vec![FileTrack {
             language: None,
             cues: parse_file(&bytes, format)?,
         }]);
     }
-    let sub = ["sub", "SUB"]
-        .iter()
-        .map(|e| path.with_extension(e))
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            SubtitleError::Invalid(format!("{}: no .sub file beside it", path.display()))
-        })?;
-    let sub = std::fs::read(sub)?;
+    let mut sub = None;
+    for extension in ["sub", "SUB"] {
+        match read(&path.with_extension(extension)) {
+            Ok(bytes) => {
+                sub = Some(bytes);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let sub = sub.ok_or_else(|| {
+        SubtitleError::Invalid(format!("{}: no .sub file beside it", path.display()))
+    })?;
     Ok(vobsub::parse_files(&decode_file_text(&bytes), &sub)
         .into_iter()
         .map(|(language, mut cues)| {

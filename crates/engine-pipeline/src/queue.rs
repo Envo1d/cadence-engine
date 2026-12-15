@@ -80,7 +80,7 @@ impl PacketQueue {
     pub(crate) fn push(&self, item: Item, shared: &Shared) -> bool {
         let mut q = lock(&self.items);
         loop {
-            if shared.stop.load(Ordering::Acquire)
+            if shared.stop.is_cancelled()
                 || item.generation() < shared.generation.load(Ordering::Acquire)
             {
                 return false;
@@ -102,7 +102,7 @@ impl PacketQueue {
     pub(crate) fn pop(&self, shared: &Shared) -> Option<Item> {
         let mut q = lock(&self.items);
         loop {
-            if shared.stop.load(Ordering::Acquire) {
+            if shared.stop.is_cancelled() {
                 return None;
             }
             if let Some(item) = q.pop_front() {
@@ -147,8 +147,7 @@ impl FrameQueue {
     pub(crate) fn push(&self, generation: u64, frame: VideoFrame, shared: &Shared) -> bool {
         let mut q = lock(&self.frames);
         loop {
-            if shared.stop.load(Ordering::Acquire)
-                || generation < shared.generation.load(Ordering::Acquire)
+            if shared.stop.is_cancelled() || generation < shared.generation.load(Ordering::Acquire)
             {
                 return false;
             }

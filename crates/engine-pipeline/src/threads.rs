@@ -9,6 +9,7 @@ use engine_codec::AudioDecoder;
 use engine_codec::disposable::DisposableFilter;
 use engine_core::{Rational, Speed, Timestamp};
 use engine_demux::Demuxer;
+use engine_io::SourceStatus;
 use engine_media::{MediaType, Packet};
 use engine_video::VideoFrame;
 
@@ -34,7 +35,7 @@ fn current(shared: &Shared) -> u64 {
 }
 
 fn stopped(shared: &Shared) -> bool {
-    shared.stop.load(Ordering::Acquire)
+    shared.stop.is_cancelled()
 }
 
 /// Feeds a stream's [`DecoderStats`], if the pipeline keeps them.
@@ -78,9 +79,14 @@ fn ns(d: Duration) -> Timestamp {
 
 /// Reads packets and routes them to the decode threads. At end of file it
 /// waits for a seek (or shutdown).
+///
+/// Shutdown cancels the source, so a read or seek that blocks returns at
+/// once with an error (or what the demuxer makes of one: the end of the
+/// file), which is not reported. `source` tells a timeout from both.
 pub(crate) fn demux(
     shared: &Shared,
     mut demuxer: Box<dyn Demuxer>,
+    source: &SourceStatus,
     mut routes: Routes,
     commands: &mpsc::Receiver<Command>,
     events: &Events,
@@ -131,7 +137,14 @@ pub(crate) fn demux(
                         .unwrap_or(target)
                 }
             };
-            if let Err(e) = demuxer.seek(target) {
+            let sought = demuxer.seek(target);
+            if stopped(shared) {
+                return;
+            }
+            // After a timeout the next read fails too and reports it.
+            if let Err(e) = sought
+                && !source.timed_out()
+            {
                 let _ = events.send(PipelineEvent::ReadError(format!("seek: {e}")));
             }
             routes.subtitles.reset(shared);
@@ -148,14 +161,17 @@ pub(crate) fn demux(
         }
         let packet = match demuxer.read_packet() {
             Ok(Some(p)) => p,
-            Ok(None) => {
-                routes.subtitles.finish(shared);
-                broadcast(&|| Item::Eof { generation });
-                at_eof = true;
-                continue;
-            }
-            Err(e) => {
-                let _ = events.send(PipelineEvent::ReadError(e.to_string()));
+            end => {
+                if stopped(shared) {
+                    return;
+                }
+                if source.timed_out() {
+                    let _ = events.send(PipelineEvent::ReadTimedOut);
+                } else if let Err(e) = end {
+                    let _ = events.send(PipelineEvent::ReadError(e.to_string()));
+                } else {
+                    routes.subtitles.finish(shared);
+                }
                 broadcast(&|| Item::Eof { generation });
                 at_eof = true;
                 continue;

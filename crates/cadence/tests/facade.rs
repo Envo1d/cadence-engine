@@ -374,3 +374,81 @@ fn audio_tracks_switch_through_the_facade() {
     assert_eq!(changed, [1]);
     assert_eq!(p.audio_track(), Some(1));
 }
+
+/// So that an application can drop a player on a thread of its choosing.
+#[test]
+fn players_can_move_to_another_thread() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Player>();
+}
+
+/// Bytes of a file, 512 at a time, until the test stops the disk: from then
+/// on reads block until `gate`'s sender is gone.
+struct Stalling {
+    data: std::io::Cursor<Vec<u8>>,
+    stalled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    blocked: std::sync::mpsc::Sender<()>,
+    gate: std::sync::mpsc::Receiver<()>,
+}
+
+impl std::io::Read for Stalling {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stalled.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = self.blocked.send(());
+            let _ = self.gate.recv();
+        }
+        let n = buf.len().min(512);
+        self.data.read(&mut buf[..n])
+    }
+}
+
+impl std::io::Seek for Stalling {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(to)
+    }
+}
+
+impl cadence::MediaSource for Stalling {
+    fn byte_len(&self) -> Option<u64> {
+        self.data.byte_len()
+    }
+}
+
+/// The whole engine with the platform's decoders: a blocked read does not
+/// hold up dropping the player.
+#[cfg(windows)]
+#[test]
+fn drops_at_once_while_the_disk_does_not_answer() {
+    let data = std::fs::read(fixture("h264-long-subs.mkv")).unwrap_or_else(|e| panic!("{e}"));
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (blocked_tx, blocked) = std::sync::mpsc::channel();
+    let (gate, gate_rx) = std::sync::mpsc::channel::<()>();
+    let source = cadence::Source::once(Box::new(Stalling {
+        data: std::io::Cursor::new(data),
+        stalled: stalled.clone(),
+        blocked: blocked_tx,
+        gate: gate_rx,
+    }));
+    let config = PlayerConfig {
+        packet_queue: 2,
+        ..silent()
+    };
+    let mut p = Player::open_with(source, config).unwrap_or_else(|e| panic!("{e}"));
+    assert!(p.play().is_ok());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while p.position() < Duration::from_millis(200) || blocked.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "no read was blocked");
+        p.update();
+        if p.position() >= Duration::from_millis(200) {
+            stalled.store(true, std::sync::atomic::Ordering::Release);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(p.current_frame().is_some());
+    let start = Instant::now();
+    drop(p);
+    let took = start.elapsed();
+    println!("dropped in {took:?}");
+    assert!(took < Duration::from_millis(300), "{took:?}");
+    drop(gate);
+}

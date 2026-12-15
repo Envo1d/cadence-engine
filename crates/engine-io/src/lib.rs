@@ -5,6 +5,11 @@
 //! (`std::io::Cursor`) and lets the engine add other *local* sources later
 //! (a memory-mapped file, for instance) without touching any parser.
 //!
+//! Reading a disk that stopped answering blocks the thread for as long as it
+//! likes. [`CancellableSource`] wraps any source so that its user never
+//! waits longer than it wants to: until a [`CancelToken`] or a timeout says
+//! so. Playback reads everything through it.
+//!
 //! This crate is intentionally limited to the local filesystem. It does not
 //! and must not provide network transports.
 //!
@@ -13,13 +18,17 @@
 //! pre-allocates more memory than the input actually holds. That matters
 //! because a malformed file can claim a 4 GiB box size in four bytes.
 
+mod cancel;
 mod file;
 mod read_ext;
 mod source;
 
+pub use cancel::{
+    CancelToken, CancellableSource, Cancelled, IoOptions, SourceStatus, run_cancellable,
+};
 pub use file::FileSource;
 pub use read_ext::ReadBytesExt;
-pub use source::Source;
+pub use source::{CustomSource, Source};
 
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 

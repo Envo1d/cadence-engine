@@ -14,12 +14,14 @@
 //! Subtitle files (next to the video, or added by the application) are
 //! parsed whole when added and become tracks of the same store.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
+use engine_io::{CancellableSource, IoOptions};
 use engine_media::{CodecId, MediaType, Packet, StreamInfo};
-use engine_subtitle::{CueStore, Decoder, SidecarFile, TrackId};
+use engine_subtitle::{CueStore, Decoder, FileTrack, SidecarFile, SubtitleError, TrackId};
 
 use crate::{Events, PipelineEvent, Shared};
 
@@ -199,20 +201,36 @@ pub(crate) fn open_streams(
     (tracks, decoders)
 }
 
-/// Parses a subtitle file into new tracks: one, or one per language of a
-/// VobSub index.
+/// Reads and parses a subtitle file: one track, or one per language of a
+/// VobSub index, but never none.
+pub(crate) fn read_file(path: &Path, io: &IoOptions) -> Result<Vec<FileTrack>, SubtitleError> {
+    let tracks = engine_subtitle::load_file_tracks_with(path, |p| {
+        let mut bytes = Vec::new();
+        CancellableSource::open_file(p, io)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })?;
+    if tracks.is_empty() {
+        return Err(SubtitleError::Invalid(format!(
+            "{}: no subtitle track",
+            path.display()
+        )));
+    }
+    Ok(tracks)
+}
+
+/// Adds the tracks read from the file at `path` to the store.
 pub(crate) fn add_file(
     path: &Path,
     sidecar: Option<&SidecarFile>,
+    tracks: Vec<FileTrack>,
     store: &Mutex<CueStore>,
-) -> Result<Vec<SubtitleTrack>, engine_subtitle::SubtitleError> {
-    let tracks = engine_subtitle::load_file_tracks(path)?;
+) -> Vec<SubtitleTrack> {
     let format = path
         .extension()
         .and_then(|e| e.to_str())
         .and_then(engine_subtitle::FileFormat::from_extension);
     let mut store = lock(store);
-    Ok(tracks
+    tracks
         .into_iter()
         .map(|t| {
             let id = store.add_track();
@@ -230,5 +248,5 @@ pub(crate) fn add_file(
                 is_forced: sidecar.is_some_and(|s| s.is_forced),
             }
         })
-        .collect())
+        .collect()
 }

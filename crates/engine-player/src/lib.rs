@@ -63,9 +63,26 @@
 //! position, then both start together. The wait ends after at most
 //! [`START_TIMEOUT`] even without a picture, so a stuck video decoder never
 //! silences the sound. Files without video start at once.
+//!
+//! # Disks that stop answering
+//!
+//! A read from a failing disk or a lost network drive can block for minutes
+//! and cannot be interrupted. The player therefore never waits for one
+//! unless asked to (ADR 0030):
+//!
+//! * Dropping a player takes milliseconds even while its reads are blocked.
+//!   The thread in the read is left behind and ends when the disk answers.
+//! * `open` waits for the disk, because it returns what it read. Set
+//!   [`PlayerConfig::io_timeout`] to get [`PlayerError::TimedOut`] instead.
+//! * With that timeout a read that blocks during playback ends it with
+//!   [`PlayerEvent::ReadTimedOut`]; without it playback waits, paused in
+//!   effect, until the disk answers, and everything else keeps working.
+//! * Of the other methods only [`Player::add_subtitle_file`] reads on the
+//!   calling thread; [`Player::load_subtitle_file`] does not.
 
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Closes the audio device stream kept for the next player (see
@@ -84,7 +101,7 @@ use engine_subtitle::SubtitleError;
 use engine_sync::{AudioClock, SystemClock};
 use engine_video::VideoFrame;
 
-pub use engine_io::Source;
+pub use engine_io::{CancelToken, CustomSource, IoOptions, MediaSource, Source};
 pub use engine_pipeline::{
     AudioTrack, Cue, DecoderInfo, SeekMode, SubtitleSource, SubtitleTrack, TrackId, Waker,
 };
@@ -108,11 +125,34 @@ pub fn prewarm_audio(config: &PlayerConfig) -> Result<(), PlayerError> {
 #[derive(Debug, thiserror::Error)]
 pub enum PlayerError {
     #[error(transparent)]
-    Pipeline(#[from] PipelineError),
+    Pipeline(PipelineError),
     #[error(transparent)]
     Output(#[from] OutputError),
     #[error(transparent)]
-    Subtitle(#[from] SubtitleError),
+    Subtitle(SubtitleError),
+    /// The file did not answer within [`PlayerConfig::io_timeout`]. Every
+    /// operation that hits the timeout returns this, never one of the
+    /// errors above.
+    #[error("the file did not answer in time")]
+    TimedOut,
+}
+
+impl From<PipelineError> for PlayerError {
+    fn from(e: PipelineError) -> Self {
+        match e {
+            PipelineError::TimedOut => Self::TimedOut,
+            e => Self::Pipeline(e),
+        }
+    }
+}
+
+impl From<SubtitleError> for PlayerError {
+    fn from(e: SubtitleError) -> Self {
+        match e {
+            SubtitleError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => Self::TimedOut,
+            e => Self::Subtitle(e),
+        }
+    }
 }
 
 /// Which audio device to play on.
@@ -161,6 +201,17 @@ pub struct PlayerConfig {
     /// as default, else the first. A track that cannot be decoded is
     /// passed over. [`Player::select_audio_track`] switches later.
     pub audio_language: Option<String>,
+    /// The longest the file may take to answer: to be opened, or for one
+    /// read (of up to 64 KiB). Opening then fails with
+    /// [`PlayerError::TimedOut`] and playback ends with
+    /// [`PlayerEvent::ReadTimedOut`]. Subtitle files are read with it too.
+    /// `None` (the default) waits as long as it takes; dropping the player
+    /// never does. Leave time for a sleeping hard disk to spin up (up to
+    /// about 10 s).
+    ///
+    /// [`Player::open_probed`] takes it from the probe instead
+    /// ([`Probe::open_with`]).
+    pub io_timeout: Option<Duration>,
 }
 
 impl Default for PlayerConfig {
@@ -176,6 +227,7 @@ impl Default for PlayerConfig {
             frame_tolerance: Duration::from_millis(4),
             subtitle_files: true,
             audio_language: None,
+            io_timeout: None,
         }
     }
 }
@@ -187,6 +239,13 @@ impl PlayerConfig {
             hardware: self.hardware,
             threads: self.decoder_threads,
         }
+    }
+
+    /// How to read one file with this configuration, for
+    /// [`Probe::open_with`]. Each call returns a new [`CancelToken`]; use
+    /// one per file.
+    pub fn io_options(&self) -> IoOptions {
+        IoOptions::with_timeout(self.io_timeout)
     }
 
     /// The audio output this configuration selects; `None` with
@@ -244,6 +303,15 @@ pub enum PlayerEvent {
     /// Another audio track plays ([`Player::select_audio_track`]); the
     /// value is its [`AudioTrack::id`].
     AudioTrackChanged(usize),
+    /// A read took longer than [`PlayerConfig::io_timeout`]. What was read
+    /// before still plays, then playback ends. The player cannot read the
+    /// file any more (a seek brings this event again): open it anew.
+    ReadTimedOut,
+    /// [`Player::load_subtitle_file`] has added the file at `path` and
+    /// shows it; `track` is its first track.
+    SubtitleFileLoaded { path: PathBuf, track: TrackId },
+    /// [`Player::load_subtitle_file`] could not read or parse `path`.
+    SubtitleFileFailed { path: PathBuf, error: String },
 }
 
 /// Longest time [`Player::next_wakeup`] asks for while playing, so the end
@@ -336,7 +404,8 @@ impl Player {
         config: PlayerConfig,
         registry: Registry,
     ) -> Result<Self, PlayerError> {
-        Self::open_probed(Probe::open(&source.into())?, config, || registry)
+        let probe = Probe::open_with(&source.into(), config.io_options())?;
+        Self::open_probed(probe, config, || registry)
     }
 
     /// Like [`open_with_registry`](Self::open_with_registry), for a file
@@ -409,12 +478,22 @@ impl Player {
         if config.subtitle_files
             && let Some(path) = source.path()
         {
-            for file in engine_subtitle::find_sidecar_files(path) {
-                if let Err(e) = pipeline.add_subtitle_file(&file.path, Some(&file)) {
-                    events.push_back(PlayerEvent::Warning(format!(
+            let path = path.to_path_buf();
+            // Listing the folder can block like any read.
+            let found = engine_io::run_cancellable(pipeline.io_options(), move || {
+                engine_subtitle::find_sidecar_files(&path)
+            })
+            .map_err(SubtitleError::Io)?;
+            for file in found {
+                let added = pipeline.add_subtitle_file(&file.path, Some(&file));
+                match added.err().map(PlayerError::from) {
+                    None => {}
+                    // The disk is gone, and with it the video.
+                    Some(PlayerError::TimedOut) => return Err(PlayerError::TimedOut),
+                    Some(e) => events.push_back(PlayerEvent::Warning(format!(
                         "subtitle file {} skipped: {e}",
                         file.path.display()
-                    )));
+                    ))),
                 }
             }
         }
@@ -703,6 +782,9 @@ impl Player {
     /// decoded ([`PipelineError::AudioTrackUnsupported`]), or when no
     /// sound plays ([`PipelineError::NoAudio`]). On success
     /// [`PlayerEvent::AudioTrackChanged`] follows.
+    ///
+    /// Does not wait for the disk: the decoder is opened here, from headers
+    /// already read (milliseconds), and the demux thread reads the track.
     pub fn select_audio_track(&mut self, id: usize) -> Result<(), PlayerError> {
         if self.audio_track() == Some(id) {
             return Ok(());
@@ -894,6 +976,10 @@ impl Player {
     /// Loads a subtitle file (`.srt`, `.ass`/`.ssa`, `.vtt`, PGS `.sup`,
     /// VobSub `.idx` with its `.sub`) as new tracks and shows the first
     /// (a VobSub index can hold several languages).
+    ///
+    /// Reads and parses the file on the calling thread, so it blocks for as
+    /// long as the disk takes, up to [`PlayerConfig::io_timeout`]. On a UI
+    /// thread use [`load_subtitle_file`](Self::load_subtitle_file).
     pub fn add_subtitle_file(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -906,6 +992,15 @@ impl Player {
         };
         self.subtitle = Some(id);
         Ok(id)
+    }
+
+    /// [`add_subtitle_file`](Self::add_subtitle_file) without waiting: a
+    /// thread of its own reads and parses the file. When it is done the
+    /// waker fires and the next [`update`](Self::update) adds the tracks,
+    /// shows the first and reports [`PlayerEvent::SubtitleFileLoaded`], or
+    /// [`PlayerEvent::SubtitleFileFailed`].
+    pub fn load_subtitle_file(&mut self, path: impl Into<PathBuf>) {
+        self.pipeline.load_subtitle_file(path);
     }
 
     /// The cues to draw over the current frame, lowest layer first. Updated
@@ -1086,8 +1181,24 @@ impl Player {
                     format!("{media:?} decode error: {message}")
                 }
                 PipelineEvent::ReadError(m) => format!("read error: {m}"),
+                PipelineEvent::ReadTimedOut => {
+                    self.events.push_back(PlayerEvent::ReadTimedOut);
+                    continue;
+                }
             };
             self.events.push_back(PlayerEvent::Warning(text));
+        }
+        while let Some((path, loaded)) = self.pipeline.take_loaded_subtitles() {
+            self.events.push_back(match loaded {
+                Ok(track) => {
+                    self.subtitle = Some(track);
+                    PlayerEvent::SubtitleFileLoaded { path, track }
+                }
+                Err(e) => PlayerEvent::SubtitleFileFailed {
+                    path,
+                    error: e.to_string(),
+                },
+            });
         }
         let lost = self.output.as_ref().and_then(AudioOutput::poll_error);
         if let Some(e) = lost {
@@ -1135,7 +1246,8 @@ impl Drop for Player {
     /// Silences the device first: the decoder threads stop (and the
     /// pipeline joins them) before the output closes, and nothing of this
     /// file may be heard meanwhile, nor by the next player that takes the
-    /// output (see `AudioOutput::open_reusable`).
+    /// output (see `AudioOutput::open_reusable`). The pipeline's drop
+    /// cancels reads that are under way, so this does not wait for the disk.
     fn drop(&mut self) {
         if let Some(o) = &self.output {
             o.silence();
