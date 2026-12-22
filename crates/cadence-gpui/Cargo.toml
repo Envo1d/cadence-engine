@@ -1,7 +1,7 @@
 [package]
 name = "cadence-gpui"
 description = "gpui integration for cadence-engine: a VideoPlayer entity and a video_view element."
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,13 +10,18 @@ publish.workspace = true
 [dependencies]
 cadence.workspace = true
 
-# gpui 0.2.2 does not build on Linux today (its dependency xattr 0.2.3 uses
-# a constant that current libc no longer has), so the gpui part is compiled
-# on Windows and macOS only. On Linux the crate is empty.
+# The gpui part is compiled on Windows and macOS only; on Linux the crate is
+# empty. gpui 0.2 did not build there, and 0.3 has not been tried: the engine
+# targets Windows for now.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 gpui.workspace = true
 image.workspace = true
 async-channel.workspace = true
+
+# Only the example opens a window. The library leaves the choice of the platform
+# backend to the application.
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
+gpui_platform.workspace = true
 
 [features]
 default = ["ffmpeg"]

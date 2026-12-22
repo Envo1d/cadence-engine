@@ -47,8 +47,15 @@
 //! `VideoPlayer::subtitles` and the picture's rectangle from
 //! `VideoPlayer::picture_bounds`.
 //!
-//! The crate builds on Windows and macOS; gpui 0.2.2 does not currently
-//! build on Linux, so there it contains nothing but this documentation.
+//! The crate is for Windows and macOS; on Linux it contains nothing but this
+//! documentation (gpui 0.3 has not been tried there).
+//!
+//! # gpui version
+//!
+//! The crate uses gpui 0.3, and the application must use the same 0.3 line:
+//! types of another gpui version do not fit. Since 0.3 the platform backend
+//! is a crate of its own, so an application also depends on `gpui_platform`
+//! and starts with `gpui_platform::application()`.
 
 pub use cadence;
 

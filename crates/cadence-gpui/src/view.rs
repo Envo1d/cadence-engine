@@ -633,7 +633,7 @@ pub fn video_view(player: Entity<VideoPlayer>) -> impl IntoElement + Styled {
                 // The image already has the display aspect (anamorphic
                 // video was stretched when it was converted).
                 let rect = fit_in(bounds, aspect_of(&image).unwrap_or(1.0));
-                let _ = window.paint_image(rect, Corners::default(), image, 0, false);
+                let _ = window.paint_image(rect, rect, Corners::default(), image, 0, false);
                 crate::subtitles::paint_pictures(rect, &pictures, window);
                 crate::subtitles::paint(rect, &cues, &style, window, cx);
                 painted.update(cx, |p, _| p.picture_bounds = Some(rect));

@@ -389,7 +389,14 @@ pub(crate) fn paint_pictures(picture: Bounds<Pixels>, placed: &[Placed], window:
             size(width * w, height * h),
         );
         // Fails only when the atlas is full; the next frame tries again.
-        let _ = window.paint_image(bounds, Corners::default(), p.image.clone(), 0, false);
+        let _ = window.paint_image(
+            bounds,
+            bounds,
+            Corners::default(),
+            p.image.clone(),
+            0,
+            false,
+        );
     }
 }
 

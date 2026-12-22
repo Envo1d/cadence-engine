@@ -31,16 +31,10 @@ allow = [
     "BSL-1.0",
 ]
 
-# Exceptions. All of them come in through gpui, which only `cadence-gpui`
-# depends on; no engine crate pulls them.
+# Exceptions, each scoped to the one crate that needs it.
 exceptions = [
-    # MPL-2.0 is file-level copyleft: using the unmodified crate as a
-    # dependency puts no obligation on our own code.
-    { crate = "dwrote", allow = ["MPL-2.0"] },      # DirectWrite bindings (gpui text)
-    { crate = "option-ext", allow = ["MPL-2.0"] },  # via dirs-sys
-    { crate = "cbindgen", allow = ["MPL-2.0"] },    # build-time tool, not linked
-    # NCSA is a permissive BSD-style license (via image -> ravif -> rav1e).
-    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+    # WTFPL is permissive. Bindings of the FFmpeg backend (codec-ffmpeg).
+    { crate = "ffmpeg-sys-next", allow = ["WTFPL"] },
 ]
 
 [licenses.private]

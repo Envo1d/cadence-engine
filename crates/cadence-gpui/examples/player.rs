@@ -12,7 +12,7 @@
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn main() {
-    eprintln!("this example needs Windows or macOS (gpui does not build on Linux yet)");
+    eprintln!("this example needs Windows or macOS (its gpui part is not built on Linux)");
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -28,9 +28,8 @@ mod app {
         SubtitleShadow, SubtitleStyle, VideoPlayer, VideoPlayerEvent, cadence, video_view,
     };
     use gpui::{
-        App, Application, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding,
-        SharedString, Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*,
-        px, rgb, size,
+        App, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding, SharedString,
+        Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
     };
 
     actions!(
@@ -100,7 +99,7 @@ mod app {
     impl PlayerWindow {
         fn new(video: Entity<VideoPlayer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
             let focus = cx.focus_handle();
-            focus.focus(window);
+            focus.focus(window, cx);
             let subscriptions = vec![
                 // Re-render the controls when the player notifies (state or
                 // second changed).
@@ -336,7 +335,7 @@ mod app {
                 .flex_col()
                 .bg(rgb(0x101010))
                 .text_color(rgb(0xe0e0e0))
-                .child(video_view(self.video.clone()).flex_grow().w_full())
+                .child(video_view(self.video.clone()).flex_grow(1.0).w_full())
                 .child(
                     div()
                         .flex()
@@ -406,7 +405,7 @@ mod app {
             wh
         };
 
-        Application::new().run(move |cx: &mut App| {
+        gpui_platform::application().run(move |cx: &mut App| {
             cx.bind_keys([
                 KeyBinding::new("space", TogglePlay, None),
                 KeyBinding::new("left", SeekBack, None),
@@ -422,7 +421,7 @@ mod app {
                 KeyBinding::new("a", CycleAudio, None),
                 KeyBinding::new("escape", Quit, None),
             ]);
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -444,10 +443,14 @@ mod app {
                     cx.new(|cx| PlayerWindow::new(video, window, cx))
                 },
             );
-            if let Err(e) = opened {
-                eprintln!("window: {e}");
-                cx.quit();
-            }
+            // The window opens once this closure has returned.
+            cx.spawn(async move |cx| {
+                if let Err(e) = opened.await {
+                    eprintln!("window: {e}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
             cx.activate(true);
         });
     }

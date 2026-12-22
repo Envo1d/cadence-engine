@@ -150,6 +150,8 @@ exceptions.
 ```toml
 [dependencies]
 cadence-gpui = { path = "../cadence-engine/crates/cadence-gpui" }
+gpui = "0.3"            # the same 0.3 line as cadence-gpui
+gpui_platform = "0.3"   # gpui_platform::application() starts the app
 ```
 
 ```rust
