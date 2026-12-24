@@ -13,6 +13,7 @@
 mod bgra;
 mod semiplanar;
 pub mod tonemap;
+pub mod view;
 
 pub use bgra::{ColorMatrix, fill_alpha, rotate_bgra, to_bgra};
 pub use engine_core::{
@@ -20,6 +21,7 @@ pub use engine_core::{
     Rotation, TransferFunction,
 };
 pub use semiplanar::{SemiPlanar, to_semi_planar};
+pub use view::{Camera, Eye, Projection, StereoLayout, ViewMode};
 
 use std::any::Any;
 use std::sync::Arc;

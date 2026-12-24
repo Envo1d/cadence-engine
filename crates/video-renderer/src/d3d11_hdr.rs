@@ -39,7 +39,7 @@ type Result<T> = std::result::Result<T, RenderError>;
 /// Format of the intermediate picture.
 pub(crate) const INTERMEDIATE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-const VERTEX_SHADER: &str = r"
+pub(crate) const VERTEX_SHADER: &str = r"
 float4 main(uint id : SV_VertexID) : SV_Position {
     // One triangle covering the viewport.
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -157,12 +157,12 @@ pub(crate) struct HdrPass {
     target: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
 }
 
-fn api(call: &'static str) -> impl Fn(windows::core::Error) -> RenderError {
+pub(crate) fn api(call: &'static str) -> impl Fn(windows::core::Error) -> RenderError {
     move |e| RenderError::Api(format!("{call}: {e}"))
 }
 
 /// The bytes of a blob.
-fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+pub(crate) fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     // SAFETY: the blob owns `GetBufferSize` bytes at `GetBufferPointer`
     // for as long as it lives; the slice borrows the blob.
     unsafe {
@@ -170,7 +170,7 @@ fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     }
 }
 
-fn compile(source: &str, target: PCSTR) -> Result<ID3DBlob> {
+pub(crate) fn compile(source: &str, target: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
     let mut errors = None;
     // SAFETY: the source pointer and length describe `source`, which
@@ -179,7 +179,7 @@ fn compile(source: &str, target: PCSTR) -> Result<ID3DBlob> {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("cadence-tonemap"),
+            s!("cadence-shader"),
             None,
             None,
             s!("main"),

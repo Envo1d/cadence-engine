@@ -47,6 +47,21 @@
 //! `VideoPlayer::subtitles` and the picture's rectangle from
 //! `VideoPlayer::picture_bounds`.
 //!
+//! # Stereo and VR videos
+//!
+//! `VideoPlayer::set_view_mode` shows a side-by-side (SBS) or top-bottom
+//! video as an ordinary flat one: one eye of a 3D film, or a VR180/VR360
+//! video through a camera that `VideoPlayer::drag_camera` turns and
+//! `VideoPlayer::zoom_camera` zooms.
+//!
+//! ```ignore
+//! use cadence::{Projection, StereoLayout, ViewMode};
+//! let vr180 = ViewMode::new(Projection::HalfEquirectangular, StereoLayout::SideBySide);
+//! video.update(cx, |v, cx| v.set_view_mode(vr180, cx));
+//! // in the element around the video, while the button is held:
+//! v.drag_camera(event.position - last_position, cx);
+//! ```
+//!
 //! The crate is for Windows and macOS; on Linux it contains nothing but this
 //! documentation (gpui 0.3 has not been tried there).
 //!

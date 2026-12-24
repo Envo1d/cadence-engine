@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use engine_video::tonemap::{DEFAULT_HDR_PEAK_NITS, Eetf, SDR_WHITE_NITS, ToneMapper};
 use engine_video::{
     ColorInfo, ColorRange, FrameData, MatrixCoefficients, PixelFormat, Rotation, TransferFunction,
-    VideoFrame, to_semi_planar,
+    VideoFrame, ViewMode, to_semi_planar,
 };
 use platform_windows::{D3D11Surface, GpuContext};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -68,6 +68,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 use crate::d3d11_hdr::{HdrPass, INTERMEDIATE_FORMAT, PassOutput, SCRGB_NITS, Scene};
+use crate::d3d11_view::ViewPass;
 use crate::{ColorMatrix, Rect, RenderError, fit_rect};
 
 type Result<T> = std::result::Result<T, RenderError>;
@@ -145,6 +146,18 @@ impl UploadedFrame {
     }
 }
 
+/// What the picture of the VR pass was drawn from.
+#[derive(Clone, PartialEq)]
+struct EyePicture {
+    texture: ID3D11Texture2D,
+    slice: u32,
+    pts: Option<i64>,
+    /// Pixels of the frame shown (left, top, right, bottom).
+    source: Rect,
+    rotation: Rotation,
+    hdr: Option<HdrOutput>,
+}
+
 /// Draws decoded frames into BGRA textures with the D3D11 video processor.
 pub struct VideoRenderer {
     device: ID3D11Device,
@@ -174,6 +187,13 @@ pub struct VideoRenderer {
     aspect: Option<f64>,
     rotation: Rotation,
     background: [f32; 3],
+    view: ViewMode,
+    /// Fill the target instead of fitting the picture into it.
+    stretch: bool,
+    /// Looks into VR pictures, created on the first one.
+    view_pass: Option<ViewPass>,
+    /// What the pass's picture holds; `None` when it is out of date.
+    eye_picture: Option<EyePicture>,
 }
 
 impl std::fmt::Debug for VideoRenderer {
@@ -219,6 +239,10 @@ impl VideoRenderer {
             aspect: None,
             rotation: Rotation::None,
             background: [0.0; 3],
+            view: ViewMode::default(),
+            stretch: false,
+            view_pass: None,
+            eye_picture: None,
         })
     }
 
@@ -235,6 +259,14 @@ impl VideoRenderer {
     /// video processor cannot rotate.
     pub fn set_rotation(&mut self, rotation: Rotation) {
         self.rotation = rotation;
+    }
+
+    /// How the frames are laid out and what of them to show: one eye of a
+    /// stereo picture, or what a camera sees inside a VR picture. A VR view
+    /// fills the whole target, black where the picture shows nothing. The
+    /// aspect ratio and rotation stay those of the whole frame.
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
     }
 
     /// Describes the HDR display that `R16G16B16A16_FLOAT` targets are
@@ -293,7 +325,91 @@ impl VideoRenderer {
         let Some(frame) = frame.filter(|f| f.width > 0 && f.height > 0) else {
             return self.clear(target);
         };
-        let (texture, slice) = self.input_texture(frame)?;
+        let input = self.input_texture(frame)?;
+        let aspect = out_size.0 as f32 / out_size.1 as f32;
+        let Some(rays) = self.view.rays(aspect) else {
+            return self.draw_flat(frame, input, target, self.stretch);
+        };
+        let format = if self.hdr_output.is_some() && texture_format(target) == INTERMEDIATE_FORMAT {
+            INTERMEDIATE_FORMAT
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
+        let mut pass = match self.view_pass.take() {
+            Some(p) => p,
+            None => ViewPass::new(&self.device, &self.context)?,
+        };
+        let result = self
+            .draw_eye(frame, input, &mut pass, format)
+            .and_then(|()| pass.run(&rays, target, out_size));
+        self.view_pass = Some(pass);
+        result
+    }
+
+    /// Draws the shown eye's picture at its own size for the VR pass,
+    /// unless the pass still has it from the previous draw of this frame
+    /// (only the camera moved).
+    fn draw_eye(
+        &mut self,
+        frame: &VideoFrame,
+        input: (ID3D11Texture2D, u32),
+        pass: &mut ViewPass,
+        format: DXGI_FORMAT,
+    ) -> Result<()> {
+        let shown = self.rotation.apply((frame.width, frame.height));
+        let (_, _, width, height) = self.view.eye_rect(shown);
+        let (picture, new) = pass.picture((width, height), format)?;
+        let wanted = EyePicture {
+            texture: input.0.clone(),
+            slice: input.1,
+            pts: frame.pts,
+            source: self.source_rect(frame),
+            rotation: self.rotation,
+            hdr: self.hdr_output.filter(|_| format == INTERMEDIATE_FORMAT),
+        };
+        if !new && self.drawing_again && self.eye_picture.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        self.eye_picture = None;
+        self.draw_flat(frame, input, &picture, true)?;
+        pass.picture_drawn();
+        self.eye_picture = Some(wanted);
+        Ok(())
+    }
+
+    /// The part of the frame, as stored (before the rotation), that the
+    /// view shows.
+    fn source_rect(&self, frame: &VideoFrame) -> Rect {
+        let (w, h) = (frame.width, frame.height);
+        let (left, top, width, height) = self.view.eye_rect(self.rotation.apply((w, h)));
+        let (right, bottom) = (left + width, top + height);
+        let (left, top, right, bottom) = match self.rotation {
+            Rotation::None => (left, top, right, bottom),
+            // Turned clockwise, the frame's left edge is on top and its
+            // bottom edge on the left.
+            Rotation::Cw90 => (top, h - right, bottom, h - left),
+            Rotation::Cw180 => (w - right, h - bottom, w - left, h - top),
+            Rotation::Cw270 => (w - bottom, left, w - top, right),
+        };
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Draws the shown part of `frame`, whose pixels are in `input`,
+    /// without a camera: fitted into `target`, or filling it with
+    /// `stretch`.
+    fn draw_flat(
+        &mut self,
+        frame: &VideoFrame,
+        (texture, slice): (ID3D11Texture2D, u32),
+        target: &ID3D11Texture2D,
+        stretch: bool,
+    ) -> Result<()> {
+        let out_size = texture_size(target);
         let key = ProcessorKey {
             input: (frame.width, frame.height),
             output: out_size,
@@ -349,25 +465,19 @@ impl VideoRenderer {
         let aspect = self
             .aspect
             .unwrap_or(f64::from(shown.0) / f64::from(shown.1));
-        let dest = fit_rect(aspect, out_size).unwrap_or(Rect {
+        let full = Rect {
             left: 0,
             top: 0,
             right: out_size.0,
             bottom: out_size.1,
-        });
-        let src = win_rect(Rect {
-            left: 0,
-            top: 0,
-            right: frame.width,
-            bottom: frame.height,
-        });
-        let dest = win_rect(dest);
-        let full = win_rect(Rect {
-            left: 0,
-            top: 0,
-            right: out_size.0,
-            bottom: out_size.1,
-        });
+        };
+        let dest = if stretch {
+            full
+        } else {
+            fit_rect(self.view.eye_aspect(aspect), out_size).unwrap_or(full)
+        };
+        let src = win_rect(self.source_rect(frame));
+        let (dest, full) = (win_rect(dest), win_rect(full));
         // Without ID3D11VideoContext1, the colour space bitfield
         // (D3D11_VIDEO_PROCESSOR_COLOR_SPACE): bit 0 usage (0 = playback),
         // bit 1 RGB range (0 = full 0-255), bit 2 YCbCr matrix (0 = BT.601,
@@ -611,6 +721,8 @@ impl VideoRenderer {
             );
         }
         upload.source = UploadedFrame::of(frame);
+        // Other pixels in the same texture.
+        self.eye_picture = None;
         Ok((upload.texture.clone(), 0))
     }
 
@@ -772,6 +884,9 @@ impl VideoRenderer {
         self.output = None;
         if let Some(h) = &mut self.hdr {
             h.release_target();
+        }
+        if let Some(v) = &mut self.view_pass {
+            v.release_target();
         }
     }
 }
@@ -1226,21 +1341,54 @@ impl FrameConverter {
     pub fn new(gpu: &GpuContext) -> Result<Self> {
         Ok(Self {
             gpu: gpu.clone(),
-            renderer: VideoRenderer::new(gpu)?,
+            // The target has the picture's aspect; let the picture fill it.
+            renderer: VideoRenderer {
+                stretch: true,
+                ..VideoRenderer::new(gpu)?
+            },
             target: None,
         })
     }
 
+    /// What to show of the frames (see [`VideoRenderer::set_view`]).
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.renderer.set_view(view);
+    }
+
     /// `frame` turned by `rotation` and scaled to exactly `width` x `height`
     /// (the size as shown: pass one with the display aspect ratio, e.g.
-    /// from [`crate::output_size`]), as rows of `width * 4` BGRA bytes.
-    /// Waits for the GPU.
+    /// from [`crate::output_size`]; for a view, one that suits it), as rows
+    /// of `width * 4` BGRA bytes. Waits for the GPU.
     pub fn convert(
         &mut self,
         frame: &VideoFrame,
         rotation: Rotation,
         width: u32,
         height: u32,
+    ) -> Result<Vec<u8>> {
+        self.convert_inner(frame, rotation, (width, height), false)
+    }
+
+    /// Like [`convert`](Self::convert), for the frame the previous call
+    /// converted, unchanged, at another size or after
+    /// [`set_view`](Self::set_view): skips what was done already (see
+    /// [`VideoRenderer::draw_again`]).
+    pub fn convert_again(
+        &mut self,
+        frame: &VideoFrame,
+        rotation: Rotation,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        self.convert_inner(frame, rotation, (width, height), true)
+    }
+
+    fn convert_inner(
+        &mut self,
+        frame: &VideoFrame,
+        rotation: Rotation,
+        (width, height): (u32, u32),
+        again: bool,
     ) -> Result<Vec<u8>> {
         if width == 0 || height == 0 {
             return Err(RenderError::Frame("zero output size".into()));
@@ -1255,11 +1403,12 @@ impl FrameConverter {
         let Some(target) = &self.target else {
             return Err(RenderError::Api("offscreen target missing".into()));
         };
-        // The target has the picture's aspect; let the picture fill it.
-        self.renderer
-            .set_aspect_ratio(Some(f64::from(width) / f64::from(height)));
         self.renderer.set_rotation(rotation);
-        self.renderer.draw(Some(frame), target.texture())?;
+        if again {
+            self.renderer.draw_again(Some(frame), target.texture())?;
+        } else {
+            self.renderer.draw(Some(frame), target.texture())?;
+        }
         target.read_bgra()
     }
 }

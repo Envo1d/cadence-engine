@@ -34,7 +34,8 @@ pub use engine_player::{
     SubtitleTrack, TagKey, Tags, Text, TrackId, VAlign, Waker, release_audio_device,
 };
 pub use engine_video::{
-    ChromaSubsampling, ColorMatrix, FrameData, GpuSurface, PixelFormat, Plane, VideoFrame,
+    Camera, ChromaSubsampling, ColorMatrix, Eye, FrameData, GpuSurface, PixelFormat, Plane,
+    Projection, StereoLayout, VideoFrame, ViewMode,
 };
 pub use video_renderer::{Rect, RenderError, fit_rect, output_size};
 
@@ -264,6 +265,7 @@ impl std::fmt::Debug for BgraFrame {
 pub struct FrameConverter {
     #[cfg(windows)]
     gpu: Option<video_renderer::d3d11::FrameConverter>,
+    view: ViewMode,
 }
 
 impl FrameConverter {
@@ -277,12 +279,17 @@ impl FrameConverter {
                 .cloned()
                 .or_else(|| platform_windows::GpuContext::shared().ok())
                 .and_then(|g| video_renderer::d3d11::FrameConverter::new(&g).ok());
-            Self { gpu }
+            Self {
+                gpu,
+                view: ViewMode::default(),
+            }
         }
         #[cfg(not(windows))]
         {
             let _ = player;
-            Self {}
+            Self {
+                view: ViewMode::default(),
+            }
         }
     }
 
@@ -291,7 +298,43 @@ impl FrameConverter {
         Self {
             #[cfg(windows)]
             gpu: None,
+            view: ViewMode::default(),
         }
+    }
+
+    /// What to show of the frames: the default shows them as they are,
+    /// others show one eye of a stereo (side-by-side or top-bottom) video
+    /// or what a camera sees inside a VR video. The picture is then opaque
+    /// even if the video has alpha.
+    pub fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
+    }
+
+    pub fn view(&self) -> ViewMode {
+        self.view
+    }
+
+    /// The size [`convert`](Self::convert) produces with the current
+    /// [view](Self::set_view): `max` itself for a VR view, which has no
+    /// shape of its own, otherwise [`output_size`](Self::output_size) of
+    /// the shown part.
+    pub fn view_size(
+        &self,
+        frame: &VideoFrame,
+        aspect: Option<f64>,
+        rotation: Rotation,
+        max: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let whole = rotation.apply((frame.width, frame.height));
+        if whole.0 == 0 || whole.1 == 0 {
+            return None;
+        }
+        if self.view.is_projected() {
+            return (max.0 > 0 && max.1 > 0).then_some(max);
+        }
+        let aspect = aspect.unwrap_or(f64::from(whole.0) / f64::from(whole.1));
+        let (_, _, w, h) = self.view.eye_rect(whole);
+        output_size(self.view.eye_aspect(aspect), (w, h), max)
     }
 
     pub fn uses_gpu(&self) -> bool {
@@ -301,7 +344,8 @@ impl FrameConverter {
         false
     }
 
-    /// The size [`convert`](Self::convert) produces for `frame` turned by
+    /// The size [`convert`](Self::convert) produces without a
+    /// [view](Self::view_size) for `frame` turned by
     /// `rotation` and shown with `aspect` (width / height as shown; `None` =
     /// square pixels) in a box of `max` device pixels. Pass the player's
     /// [`display_aspect`](Player::display_aspect) and
@@ -319,7 +363,8 @@ impl FrameConverter {
 
     /// Converts `frame`, turned upright by `rotation`, to the largest size
     /// with the display aspect that fits in `max` device pixels, never
-    /// above the native size. See [`output_size`](Self::output_size).
+    /// above the native size. See [`output_size`](Self::output_size), and
+    /// [`view_size`](Self::view_size) once a [view](Self::set_view) is set.
     pub fn convert(
         &mut self,
         frame: &VideoFrame,
@@ -327,9 +372,36 @@ impl FrameConverter {
         rotation: Rotation,
         max: (u32, u32),
     ) -> Result<BgraFrame, RenderError> {
-        let (width, height) = Self::output_size(frame, aspect, rotation, max)
+        self.convert_inner(frame, aspect, rotation, max, false)
+    }
+
+    /// Like [`convert`](Self::convert), for the frame the previous call
+    /// converted, unchanged, when only the view or the size differ. Cheaper
+    /// on the GPU: looking around in a paused VR video neither uploads nor
+    /// converts the frame again. The caller must know that the frame is the
+    /// same (e.g. from the player's `frames_shown`).
+    pub fn convert_again(
+        &mut self,
+        frame: &VideoFrame,
+        aspect: Option<f64>,
+        rotation: Rotation,
+        max: (u32, u32),
+    ) -> Result<BgraFrame, RenderError> {
+        self.convert_inner(frame, aspect, rotation, max, true)
+    }
+
+    fn convert_inner(
+        &mut self,
+        frame: &VideoFrame,
+        aspect: Option<f64>,
+        rotation: Rotation,
+        max: (u32, u32),
+        again: bool,
+    ) -> Result<BgraFrame, RenderError> {
+        let (width, height) = self
+            .view_size(frame, aspect, rotation, max)
             .ok_or_else(|| RenderError::Frame("empty frame or output size".into()))?;
-        let data = self.convert_exact(frame, rotation, width, height)?;
+        let data = self.convert_exact(frame, rotation, (width, height), again)?;
         Ok(BgraFrame {
             width,
             height,
@@ -343,12 +415,21 @@ impl FrameConverter {
         &mut self,
         frame: &VideoFrame,
         rotation: Rotation,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        again: bool,
     ) -> Result<Vec<u8>, RenderError> {
+        #[cfg(not(windows))]
+        let _ = again;
         #[cfg(windows)]
         if let Some(gpu) = &mut self.gpu {
-            match gpu.convert(frame, rotation, width, height) {
+            gpu.set_view(self.view);
+            let converted = if again {
+                gpu.convert_again(frame, rotation, width, height)
+            } else {
+                gpu.convert(frame, rotation, width, height)
+            };
+            match converted {
+                Ok(data) if !self.view.is_plain() => return Ok(data),
                 // The video processor drops alpha; it comes from the
                 // frame's alpha plane, sampled like the CPU path does.
                 Ok(mut data) => {
@@ -368,9 +449,45 @@ impl FrameConverter {
         } else {
             frame
         };
-        // Scale in the frame's own orientation, then turn.
-        let (w, h) = rotation.apply((width, height));
-        let scaled = engine_video::to_bgra(frame, w, h).map_err(RenderError::Frame)?;
-        engine_video::rotate_bgra(scaled, w, h, rotation).map_err(RenderError::Frame)
+        convert_on_cpu(frame, rotation, &self.view, (width, height)).map_err(RenderError::Frame)
+    }
+}
+
+/// What `view` shows of a frame in system memory, as `size` pixels of BGRA.
+fn convert_on_cpu(
+    frame: &VideoFrame,
+    rotation: Rotation,
+    view: &ViewMode,
+    size: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let whole = rotation.apply((frame.width, frame.height));
+    let (_, _, eye_w, eye_h) = view.eye_rect(whole);
+    let rays = view.rays(size.0 as f32 / size.1.max(1) as f32);
+    // The size to convert the shown eye's picture at, and from it that of
+    // the whole one.
+    let (w, h) = match &rays {
+        Some(r) => r.picture_size(size.0, (eye_w, eye_h)),
+        None => size,
+    };
+    let whole = (
+        w * if eye_w < whole.0 { 2 } else { 1 },
+        h * if eye_h < whole.1 { 2 } else { 1 },
+    );
+    // Scale in the frame's own orientation, then turn.
+    let (stored_w, stored_h) = rotation.apply(whole);
+    let scaled = engine_video::to_bgra(frame, stored_w, stored_h)?;
+    let upright = engine_video::rotate_bgra(scaled, stored_w, stored_h, rotation)?;
+    if view.is_plain() {
+        return Ok(upright);
+    }
+    let mut eye = engine_video::view::crop_eye(view, upright, whole)?;
+    match rays {
+        Some(r) => engine_video::view::project_bgra(&r, &eye, (w, h), size),
+        None => {
+            for pixel in eye.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            Ok(eye)
+        }
     }
 }

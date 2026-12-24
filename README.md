@@ -25,6 +25,7 @@ What works today:
 | Audio | PCM, MP3, AAC, Vorbis, FLAC, Opus; resampling, channel mixing, WASAPI output through cpal; several audio tracks: listed with language/title/codec/channels, chosen by language at open, switched during playback (`A` in the example players) |
 | Playback | play/pause, frame-accurate seek, A/V sync on the audio clock, speed 0.25x–4x with pitch kept (WSOLA), FrameReady waker for on-demand redraw |
 | Picture | 10/12-bit and 4:2:2/4:4:4 formats, 4K, rotation from container metadata, colour metadata, HDR10 tone mapping to SDR |
+| Stereo and VR | side-by-side and top-bottom 3D shown as one flat picture; VR180/VR360 (equirectangular, fisheye) through a camera with look-around and zoom; the mode is chosen by the app, not detected |
 | Subtitles | SRT, ASS/SSA, WebVTT, mov_text from MKV/MP4 and sidecar files (UTF-8, UTF-16 or a detected legacy code page such as CP1251); track switching; adjustable delay; drawing in `cadence-gpui` with an app-set style (font, size, colours, outline, shadow, background box, margins) or by the app itself |
 | Metadata | tags and cover art (FLAC, Ogg, MP3 ID3v2, MP4, Matroska attachments) |
 | Integration | `cadence` facade, `cadence-gpui` element, command-line tools |
@@ -168,6 +169,23 @@ switches at the current position, keeping play or pause.
 `VideoPlayerEvent::AudioTrackChanged(id)` follows. To prefer a language at
 open, set `PlayerConfig::audio_language` (e.g. `Some("rus".into())`) and
 open with `Player::open_with`.
+
+Side-by-side (SBS) and VR videos: `set_view_mode` shows them as an ordinary
+flat video.
+
+```rust
+use cadence_gpui::cadence::{Projection, StereoLayout, ViewMode};
+// VR180, side by side. For a 3D film: Projection::Flat with
+// StereoLayout::HalfSideBySide (or SideBySide for a double-width file).
+let vr180 = ViewMode::new(Projection::HalfEquirectangular, StereoLayout::SideBySide);
+video.update(cx, |v, cx| v.set_view_mode(vr180, cx));
+// From your mouse handlers:
+video.update(cx, |v, cx| v.drag_camera(event.position - last_position, cx));
+video.update(cx, |v, cx| v.zoom_camera(0.95, cx));
+```
+
+In the example player `V` steps through the modes, `E` switches the eye,
+dragging looks around, the wheel zooms and `R` resets the camera.
 
 Closing: dropping the entity takes milliseconds, also with a disk that does
 not answer. To keep even that off the UI thread, take the player out and drop

@@ -8,6 +8,9 @@
 //! -/+0.25x, S next subtitle track (then none), T next subtitle look
 //! (outline, shadow, outline and shadow, boxed yellow), Z and X subtitle
 //! delay -/+100 ms, A next audio track, Esc quit.
+//! V next way to show a stereo or VR video (3D side by side, VR180, ...),
+//! E other eye; in VR drag with the left button to look around, scroll to
+//! zoom, R to look straight ahead again.
 //! With several audio tracks a row of buttons picks one.
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -25,11 +28,14 @@ mod app {
     use std::time::Duration;
 
     use cadence_gpui::{
-        SubtitleShadow, SubtitleStyle, VideoPlayer, VideoPlayerEvent, cadence, video_view,
+        SubtitleShadow, SubtitleStyle, VideoPlayer, VideoPlayerEvent,
+        cadence::{self, Camera, Eye, Projection, StereoLayout, ViewMode},
+        video_view,
     };
     use gpui::{
-        App, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding, SharedString,
-        Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+        App, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding, MouseButton,
+        MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, SharedString, Subscription,
+        Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
     };
 
     actions!(
@@ -47,6 +53,9 @@ mod app {
             SubtitlesEarlier,
             SubtitlesLater,
             CycleAudio,
+            CycleView,
+            SwitchEye,
+            ResetCamera,
             Quit
         ]
     );
@@ -89,10 +98,33 @@ mod app {
         ]
     }
 
+    /// The ways to show a video V steps through, as it is first.
+    fn view_modes() -> [(&'static str, ViewMode); 9] {
+        use Projection::{Equirectangular, Fisheye, Flat, HalfEquirectangular};
+        use StereoLayout::{HalfSideBySide, HalfTopBottom, Mono, SideBySide, TopBottom};
+        let fisheye = Fisheye { fov: 190.0 };
+        [
+            ("as it is", ViewMode::default()),
+            ("3D half SBS", ViewMode::new(Flat, HalfSideBySide)),
+            ("3D full SBS", ViewMode::new(Flat, SideBySide)),
+            ("3D half top-bottom", ViewMode::new(Flat, HalfTopBottom)),
+            ("VR180 SBS", ViewMode::new(HalfEquirectangular, SideBySide)),
+            ("VR180 fisheye SBS", ViewMode::new(fisheye, SideBySide)),
+            ("VR360", ViewMode::new(Equirectangular, Mono)),
+            (
+                "VR360 top-bottom",
+                ViewMode::new(Equirectangular, TopBottom),
+            ),
+            ("VR360 SBS", ViewMode::new(Equirectangular, SideBySide)),
+        ]
+    }
+
     struct PlayerWindow {
         video: Entity<VideoPlayer>,
         focus: FocusHandle,
         status: SharedString,
+        /// Where the pointer was while it drags the VR camera.
+        dragging: Option<Point<Pixels>>,
         _subscriptions: Vec<Subscription>,
     }
 
@@ -131,6 +163,7 @@ mod app {
                 video,
                 focus,
                 status: SharedString::default(),
+                dragging: None,
                 _subscriptions: subscriptions,
             }
         }
@@ -158,6 +191,43 @@ mod app {
             let (name, style) = looks[next].clone();
             self.status = format!("subtitle look: {name}").into();
             self.with_video(cx, |v, cx| v.set_subtitle_style(style, cx));
+        }
+
+        /// Shows the video in the next of [`view_modes`], keeping the eye.
+        fn cycle_view(&mut self, cx: &mut Context<Self>) {
+            let modes = view_modes();
+            let current = self.video.read(cx).view_mode();
+            let shown = modes.iter().position(|(_, m)| {
+                (m.projection, m.layout) == (current.projection, current.layout)
+            });
+            let (name, mode) = modes[shown.map_or(0, |i| (i + 1) % modes.len())];
+            self.status = format!("view: {name}").into();
+            let mode = ViewMode {
+                eye: current.eye,
+                ..mode
+            };
+            self.with_video(cx, |v, cx| v.set_view_mode(mode, cx));
+        }
+
+        fn switch_eye(&mut self, cx: &mut Context<Self>) {
+            self.with_video(cx, |v, cx| {
+                let view = v.view_mode();
+                let eye = match view.eye {
+                    Eye::Left => Eye::Right,
+                    Eye::Right => Eye::Left,
+                };
+                v.set_view_mode(ViewMode { eye, ..view }, cx);
+            });
+        }
+
+        fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+            let Some(last) = self.dragging else { return };
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.dragging = None;
+                return;
+            }
+            self.dragging = Some(event.position);
+            self.with_video(cx, |v, cx| v.drag_camera(event.position - last, cx));
         }
 
         fn shift_subtitles(&mut self, by_ms: i64, cx: &mut Context<Self>) {
@@ -329,13 +399,37 @@ mod app {
                 .on_action(cx.listener(|this, _: &CycleAudio, _, cx| {
                     this.select_audio(None, cx);
                 }))
+                .on_action(cx.listener(|this, _: &CycleView, _, cx| this.cycle_view(cx)))
+                .on_action(cx.listener(|this, _: &SwitchEye, _, cx| this.switch_eye(cx)))
+                .on_action(cx.listener(|this, _: &ResetCamera, _, cx| {
+                    this.with_video(cx, |v, cx| v.set_camera(Camera::default(), cx));
+                }))
                 .on_action(|_: &Quit, _, cx| cx.quit())
                 .size_full()
                 .flex()
                 .flex_col()
                 .bg(rgb(0x101010))
                 .text_color(rgb(0xe0e0e0))
-                .child(video_view(self.video.clone()).flex_grow(1.0).w_full())
+                .child(
+                    div()
+                        .flex()
+                        .flex_grow(1.0)
+                        .w_full()
+                        .child(video_view(self.video.clone()).size_full())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _, _| {
+                                this.dragging = Some(event.position);
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                            this.drag(event, cx);
+                        }))
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                            let lines = f32::from(event.delta.pixel_delta(px(20.0)).y) / 20.0;
+                            this.with_video(cx, |v, cx| v.zoom_camera(0.95f32.powf(lines), cx));
+                        })),
+                )
                 .child(
                     div()
                         .flex()
@@ -419,6 +513,9 @@ mod app {
                 KeyBinding::new("z", SubtitlesEarlier, None),
                 KeyBinding::new("x", SubtitlesLater, None),
                 KeyBinding::new("a", CycleAudio, None),
+                KeyBinding::new("v", CycleView, None),
+                KeyBinding::new("e", SwitchEye, None),
+                KeyBinding::new("r", ResetCamera, None),
                 KeyBinding::new("escape", Quit, None),
             ]);
             cx.on_window_closed(|cx, _| {

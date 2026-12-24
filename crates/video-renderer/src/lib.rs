@@ -15,9 +15,10 @@
 //! follow each frame's `ColorInfo`; HDR10 and HLG pictures are tone mapped
 //! to SDR with the curve of `engine_video::tonemap`, in a shader pass after
 //! the video processor (ADR 0016), or shown as HDR in an scRGB swap chain
-//! on an HDR display (ADR 0019).
+//! on an HDR display (ADR 0019). A `ViewMode` shows one eye of a stereo
+//! picture, and VR pictures through a virtual camera (ADR 0032).
 
-pub use engine_video::ColorMatrix;
+pub use engine_video::{Camera, ColorMatrix, Eye, Projection, StereoLayout, ViewMode};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -25,6 +26,9 @@ pub mod d3d11;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod d3d11_hdr;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod d3d11_view;
 
 /// A pixel rectangle, `left`/`top` inclusive, `right`/`bottom` exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

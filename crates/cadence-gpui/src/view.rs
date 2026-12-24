@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 
 use crate::subtitles::{Placed, SubtitleStyle};
 use cadence::{
-    AudioTrack, Cue, FrameConverter, PipelineError, Player, PlayerEvent, PlayerState,
-    SubtitleTrack, Timestamp, TrackId,
+    AudioTrack, Camera, Cue, FrameConverter, PipelineError, Player, PlayerEvent, PlayerState,
+    SubtitleTrack, Timestamp, TrackId, ViewMode,
 };
 use gpui::{
-    App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels,
+    App, Bounds, Context, Corners, Entity, EventEmitter, IntoElement, ParentElement, Pixels, Point,
     Render, RenderImage, Styled, Task, Window, black, canvas, div, fill, point, px, size,
 };
 
@@ -57,11 +57,19 @@ pub enum VideoPlayerEvent {
 }
 
 /// Which frame an image was made from, and at what size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct ImageKey {
     pts: Option<Timestamp>,
     shown: u64,
     size: (u32, u32),
+    view: ViewMode,
+}
+
+impl ImageKey {
+    /// Whether both images show the same frame, maybe seen differently.
+    fn same_frame(&self, other: &Self) -> bool {
+        (self.pts, self.shown) == (other.pts, other.shown)
+    }
 }
 
 /// A gpui entity that plays a media file.
@@ -391,6 +399,67 @@ impl VideoPlayer {
         self.picture_bounds
     }
 
+    /// How the video's frames are laid out and what of them is shown (see
+    /// [`set_view_mode`](Self::set_view_mode)).
+    pub fn view_mode(&self) -> ViewMode {
+        self.converter.view()
+    }
+
+    /// Shows a stereo (side-by-side or top-bottom) or VR video as an
+    /// ordinary flat one: one eye's picture, and for VR what a camera
+    /// inside it sees. The default mode shows the frames as they are. Also
+    /// works while paused.
+    ///
+    /// A VR view fills the whole element. To look around, call
+    /// [`drag_camera`](Self::drag_camera) from a mouse handler and
+    /// [`zoom_camera`](Self::zoom_camera) from a scroll handler: which
+    /// buttons and keys do so is the application's choice.
+    pub fn set_view_mode(&mut self, view: ViewMode, cx: &mut Context<Self>) {
+        let view = ViewMode {
+            camera: view.camera.normalized(),
+            ..view
+        };
+        if view != self.view_mode() {
+            self.converter.set_view(view);
+            cx.notify();
+        }
+    }
+
+    /// Where the camera in a VR video looks.
+    pub fn camera(&self) -> Camera {
+        self.view_mode().camera
+    }
+
+    /// Points the camera of a VR view, keeping the rest of the mode.
+    pub fn set_camera(&mut self, camera: Camera, cx: &mut Context<Self>) {
+        let view = self.view_mode();
+        self.set_view_mode(ViewMode { camera, ..view }, cx);
+    }
+
+    /// Turns the camera of a VR view as if the scene was dragged by
+    /// `delta`, the way the pointer moved since the last call: the scene
+    /// follows the pointer. Does nothing in a flat view.
+    pub fn drag_camera(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(bounds) = self.picture_bounds
+            && self.view_mode().is_projected()
+        {
+            let camera = self.camera().dragged(
+                f32::from(delta.x),
+                f32::from(delta.y),
+                f32::from(bounds.size.width),
+            );
+            self.set_camera(camera, cx);
+        }
+    }
+
+    /// Zooms a VR view: multiplies the field of view by `factor`, so a
+    /// factor below 1 zooms in. Does nothing in a flat view.
+    pub fn zoom_camera(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if self.view_mode().is_projected() {
+            self.set_camera(self.camera().zoomed(factor), cx);
+        }
+    }
+
     /// Loads a subtitle file as a new track and shows it. Reads the file on
     /// this thread and so blocks for as long as the disk takes: prefer
     /// [`load_subtitle_file`](Self::load_subtitle_file).
@@ -496,14 +565,21 @@ impl VideoPlayer {
         {
             let aspect = player.display_aspect();
             let rotation = player.video_rotation();
-            if let Some(out) = FrameConverter::output_size(frame, aspect, rotation, max) {
+            if let Some(out) = self.converter.view_size(frame, aspect, rotation, max) {
                 let key = ImageKey {
                     pts: frame.pts_timestamp(),
                     shown: player.stats().frames_shown,
                     size: out,
+                    view: self.converter.view(),
                 };
-                if self.image.as_ref().is_none_or(|(k, _)| *k != key) {
-                    match self.converter.convert(frame, aspect, rotation, max) {
+                let old = self.image.as_ref().map(|(k, _)| *k);
+                if old != Some(key) {
+                    let converted = if old.is_some_and(|o| o.same_frame(&key)) {
+                        self.converter.convert_again(frame, aspect, rotation, max)
+                    } else {
+                        self.converter.convert(frame, aspect, rotation, max)
+                    };
+                    match converted {
                         Ok(bgra) => {
                             self.last_error = None;
                             if let Some(image) = to_render_image(bgra)

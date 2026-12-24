@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use engine_codec::{DecoderOptions, HardwarePolicy, Registry};
 use engine_core::Rational;
 use engine_media::MediaType;
-use engine_video::{FrameData, PixelFormat, Plane, VideoFrame};
+use engine_video::{
+    Camera, Eye, FrameData, PixelFormat, Plane, Projection, Rotation, StereoLayout, VideoFrame,
+    ViewMode,
+};
 use platform_windows::GpuContext;
 use video_renderer::d3d11::{OffscreenTarget, VideoRenderer};
 
@@ -334,4 +337,162 @@ fn draw_again_reuses_only_the_same_frame() {
         let f = flat(64, 48, y, 128, 128);
         assert!(near(centre(&mut r, &f, false), rgb, 3), "Y {y}");
     }
+}
+
+/// An NV12 frame with the luma `y(x, y)`, grey.
+fn grey(width: u32, height: u32, y: impl Fn(u32, u32) -> u8) -> VideoFrame {
+    let mut frame = flat(width, height, 0, 128, 128);
+    if let FrameData::Cpu(planes) = &mut frame.data {
+        planes[0].data = (0..height)
+            .flat_map(|row| (0..width).map(move |x| (x, row)))
+            .map(|(x, row)| y(x, row))
+            .collect();
+    }
+    frame
+}
+
+/// One eye of a side-by-side frame, with its own shape, in every rotation.
+#[test]
+fn side_by_side_shows_one_eye() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    let mut view = ViewMode::new(Projection::Flat, StereoLayout::SideBySide);
+    // Upright 128x32, left eye white, right eye black; stored turned.
+    let stored = [
+        (
+            Rotation::None,
+            grey(128, 32, |x, _| if x < 64 { 235 } else { 16 }),
+        ),
+        (
+            Rotation::Cw90,
+            grey(32, 128, |_, y| if y >= 64 { 235 } else { 16 }),
+        ),
+        (
+            Rotation::Cw180,
+            grey(128, 32, |x, _| if x >= 64 { 235 } else { 16 }),
+        ),
+        (
+            Rotation::Cw270,
+            grey(32, 128, |_, y| if y < 64 { 235 } else { 16 }),
+        ),
+    ];
+    r.set_background([0.0, 0.0, 1.0]);
+    for (rotation, frame) in &stored {
+        r.set_rotation(*rotation);
+        for (eye, level) in [(Eye::Left, 255), (Eye::Right, 0)] {
+            view.eye = eye;
+            r.set_view(view);
+            let out = render(&mut r, &gpu, Some(frame), (64, 64));
+            // 2:1 in a square: bars above and below, the eye edge to edge.
+            for (x, y, want) in [
+                (32, 4, (255, 0, 0)),
+                (32, 60, (255, 0, 0)),
+                (4, 32, (level, level, level)),
+                (32, 32, (level, level, level)),
+                (59, 32, (level, level, level)),
+            ] {
+                let got = px(&out, 64, x, y);
+                assert!(near(got, want, 4), "{rotation:?} {eye:?} {x},{y}: {got:?}");
+            }
+        }
+    }
+}
+
+/// The VR shader sees what `Rays::source` says, and moving the camera with
+/// `draw_again` gives the same picture as drawing anew.
+#[test]
+fn vr_view_matches_the_mapping() {
+    let Some((gpu, mut r)) = gpu() else { return };
+    // Smooth, so that filtering does not matter: brighter to the right and
+    // down within each eye. The right eye is the left one mirrored.
+    let level = |x: u32, y: u32| 16.0 + x as f32 * 0.5 + y as f32 * 0.3;
+    let frame = grey(512, 256, |x, y| {
+        let x = if x < 256 { x } else { 511 - x };
+        level(x, y) as u8
+    });
+    let size = (160u32, 90u32);
+    for projection in [
+        Projection::HalfEquirectangular,
+        Projection::Equirectangular,
+        Projection::Fisheye { fov: 190.0 },
+    ] {
+        for (yaw, pitch, roll, fov) in [
+            (0.0, 0.0, 0.0, 90.0),
+            (40.0, -30.0, 10.0, 60.0),
+            (-60.0, 80.0, 0.0, 120.0),
+        ] {
+            for eye in [Eye::Left, Eye::Right] {
+                let view = ViewMode {
+                    projection,
+                    layout: StereoLayout::SideBySide,
+                    eye,
+                    camera: Camera {
+                        yaw,
+                        pitch,
+                        roll,
+                        fov,
+                    },
+                };
+                r.set_view(view);
+                let out = render(&mut r, &gpu, Some(&frame), size);
+                let Some(rays) = view.rays(size.0 as f32 / size.1 as f32) else {
+                    panic!("no rays");
+                };
+                for (x, y) in [(80, 45), (5, 5), (150, 10), (20, 80), (140, 70), (100, 30)] {
+                    let source = rays.source(
+                        (x as f32 + 0.5) / 160.0 * 2.0 - 1.0,
+                        (y as f32 + 0.5) / 90.0 * 2.0 - 1.0,
+                    );
+                    let got = px(&out, size.0, x, y);
+                    let want = match source {
+                        // The seam of a 360° picture is a hard edge here.
+                        Some((u, v))
+                            if !(0.03..0.97).contains(&u) || !(0.03..0.97).contains(&v) =>
+                        {
+                            continue;
+                        }
+                        Some((u, v)) => {
+                            let u = if eye == Eye::Left { u } else { 1.0 - u };
+                            let y = 16.0 + (u * 256.0 - 0.5) * 0.5 + (v * 256.0 - 0.5) * 0.3;
+                            ((y - 16.0) * 255.0 / 219.0).clamp(0.0, 255.0) as u8
+                        }
+                        None => 0,
+                    };
+                    assert!(
+                        near(got, (want, want, want), 5),
+                        "{view:?} at {x},{y}: {got:?}, expected {want}"
+                    );
+                }
+
+                // The same frame again, from another camera.
+                let moved = ViewMode {
+                    camera: view.camera.turned(15.0, 5.0),
+                    ..view
+                };
+                r.set_view(moved);
+                let fresh = render(&mut r, &gpu, Some(&frame), size);
+                r.set_view(view);
+                render(&mut r, &gpu, Some(&frame), size);
+                r.set_view(moved);
+                let target =
+                    OffscreenTarget::new(&gpu, size.0, size.1).unwrap_or_else(|e| panic!("{e}"));
+                r.draw_again(Some(&frame), target.texture())
+                    .unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(target.read_bgra().ok(), Some(fresh));
+            }
+        }
+    }
+    // Another frame in the same texture replaces the picture.
+    r.draw_again(
+        Some(&flat(512, 256, 235, 128, 128)),
+        OffscreenTarget::new(&gpu, 8, 8)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .texture(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    r.set_view(ViewMode::new(
+        Projection::HalfEquirectangular,
+        StereoLayout::SideBySide,
+    ));
+    let out = render(&mut r, &gpu, Some(&flat(512, 256, 235, 128, 128)), (64, 64));
+    assert!(near(px(&out, 64, 32, 32), (255, 255, 255), 3));
 }

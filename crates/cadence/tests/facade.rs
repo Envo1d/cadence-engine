@@ -452,3 +452,90 @@ fn drops_at_once_while_the_disk_does_not_answer() {
     assert!(took < Duration::from_millis(300), "{took:?}");
     drop(gate);
 }
+
+/// Every view mode gives the same size and picture on the GPU and the CPU.
+#[cfg(windows)]
+#[test]
+fn views_gpu_match_cpu() {
+    use cadence::{
+        Camera, Eye, FrameConverter, FrameData, PixelFormat, Plane, Projection, Rational,
+        StereoLayout, VideoFrame, ViewMode,
+    };
+    let p = match Player::open_with(fixture("h264-aac.mp4"), silent()) {
+        Ok(p) => p,
+        Err(e) => panic!("open: {e}"),
+    };
+    let (w, h) = (512u32, 256u32);
+    let frame = VideoFrame {
+        pts: Some(0),
+        time_base: Rational::NANOSECOND,
+        width: w,
+        height: h,
+        format: PixelFormat::Nv12,
+        color: Default::default(),
+        data: FrameData::Cpu(vec![
+            Plane {
+                data: (0..w * h)
+                    .map(|i| (40 + (i % w) / 4 + (i / w) / 4) as u8)
+                    .collect(),
+                stride: w as usize,
+            },
+            Plane {
+                data: [100u8, 150].repeat((w * h / 4) as usize),
+                stride: w as usize,
+            },
+        ]),
+    };
+    let mut gpu = FrameConverter::new(&p);
+    let mut cpu = FrameConverter::cpu_only();
+    let on_gpu = gpu.uses_gpu();
+    let max = (200, 100);
+    let sizes = [
+        (Projection::Flat, StereoLayout::Mono, (200, 100)),
+        (Projection::Flat, StereoLayout::SideBySide, (100, 100)),
+        (Projection::Flat, StereoLayout::HalfSideBySide, (200, 100)),
+        (Projection::Flat, StereoLayout::TopBottom, (200, 50)),
+        (Projection::Flat, StereoLayout::HalfTopBottom, (200, 100)),
+        (
+            Projection::HalfEquirectangular,
+            StereoLayout::SideBySide,
+            max,
+        ),
+        (Projection::Equirectangular, StereoLayout::TopBottom, max),
+        (
+            Projection::Fisheye { fov: 200.0 },
+            StereoLayout::SideBySide,
+            max,
+        ),
+    ];
+    for (projection, layout, size) in sizes {
+        for eye in [Eye::Left, Eye::Right] {
+            for rotation in [Rotation::None, Rotation::Cw180] {
+                let view = ViewMode {
+                    projection,
+                    layout,
+                    eye,
+                    camera: Camera::default().turned(20.0, 10.0),
+                };
+                let convert = |c: &mut FrameConverter| {
+                    c.set_view(view);
+                    c.convert(&frame, None, rotation, max)
+                        .unwrap_or_else(|e| panic!("{view:?}: {e}"))
+                };
+                let (a, b) = (convert(&mut gpu), convert(&mut cpu));
+                assert_eq!((a.width, a.height), size, "{view:?}");
+                assert_eq!((b.width, b.height), size, "{view:?}");
+                assert_eq!(a.data.len(), b.data.len());
+                let total: u64 = a
+                    .data
+                    .iter()
+                    .zip(&b.data)
+                    .map(|(x, y)| u64::from(x.abs_diff(*y)))
+                    .sum();
+                let mean = total as f64 / a.data.len() as f64;
+                assert!(mean < 2.0, "{view:?} {rotation:?}: mean difference {mean}");
+            }
+        }
+    }
+    assert_eq!(gpu.uses_gpu(), on_gpu, "the GPU path failed");
+}
